@@ -178,6 +178,7 @@ using YAML
 using HDF5
 using LinearAlgebra
 using Random
+using STADE
 
 # =====================================================================
 # package-free part: begins
@@ -190,6 +191,9 @@ _dirs() = ("x", "y", "z")
 _structured_types() = ("gridsplit", "equilateral", "kuhn")
 _delaunay_types() = ("triangle", "tetra")
 _mesh_types() = ("gridsplit", "equilateral", "kuhn", "triangle", "tetra")
+
+# The modes of the derivative file.
+_diff_modes() = ("adjoint", "tangent")
 
 # The obstacle shapes that each dimension accepts.
 _obstacle_shapes_2d() = ("circle", "rectangle")
@@ -830,7 +834,8 @@ function fix_orientation_kernel(meas, n, cellSize, cells)
     last = cellSize
     secondLast = cellSize - 1
     for c = 1:n
-        if meas[c] < 0
+        # compare with a float, so that STADE reads meas as a float array
+        if meas[c] < 0.0
             tmp = cells[c, secondLast]
             cells[c, secondLast] = cells[c, last]
             cells[c, last] = tmp
@@ -2311,6 +2316,173 @@ function smooth_accept_3d_kernel(oldPts, avgPts, ptMk, v2cOff, v2cIdx, cells, n,
         newPts[v, 2] = qy
         newPts[v, 3] = qz
     end
+    return nothing
+end
+
+# ── Scaling kernel and root kernels ─────────────────────────────────────
+
+# scale_positions_kernel(pos, n, nd, scale)
+#
+# Multiply the coordinates of every point by one factor for each axis.
+# Row i of pos holds one point. Column j holds axis j.
+#
+# pos: n-by-nd array of coordinates, scaled in place. A vector counts as
+#      an array with one column.
+# n: number of points
+# nd: number of axes to scale
+# scale: array of length nd with the factor of each axis
+function scale_positions_kernel(pos, n, nd, scale)
+    # one independent update for each coordinate
+    for idx = 1:n * nd
+        i = div(idx - 1, nd) + 1
+        j = mod(idx - 1, nd) + 1
+        pos[i, j] = pos[i, j] * scale[j]
+    end
+    return nothing
+end
+
+# root_gridsplit_areas(nx, ny, lx, ly, ratioX, ratioY, symmetric, diagonalMode, posX, posY, px, py, pts, cells, meas)
+#
+# Root kernel of the mesh type gridsplit. It maps the box lengths and the
+# grading ratios to the signed area of each triangle. A root kernel is the
+# entry point of the derivative file. It may call other kernels.
+#
+# nx, ny: number of cells along x, y
+# lx, ly: box lengths
+# ratioX, ratioY: grading ratios
+# symmetric: 0 one-sided grading, 1 grading from both ends
+# diagonalMode: 0 backslash, 1 slash, 2 alternate
+# posX, posY: work arrays for the breakpoints in [0,1]
+# px, py: work arrays for the breakpoints in [0,L]
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-2*nx*ny output array of signed areas
+function root_gridsplit_areas(nx, ny, lx, ly, ratioX, ratioY, symmetric, diagonalMode, posX, posY, px, py, pts, cells, meas)
+    # breakpoints in [0,1] for each axis
+    stretch_positions_kernel(nx, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, ratioY, symmetric, posY)
+    # scale the breakpoints to the box
+    for i = 1:nx + 1
+        px[i] = lx * posX[i]
+    end
+    for j = 1:ny + 1
+        py[j] = ly * posY[j]
+    end
+    grid_points_2d_kernel(nx, ny, px, py, pts)
+    grid_triangles_2d_kernel(nx, ny, diagonalMode, cells)
+    signed_measure_2d_kernel(cells, pts, 2 * nx * ny, meas)
+    return nothing
+end
+
+# root_kuhn_volumes(nx, ny, nz, lx, ly, lz, ratioX, ratioY, ratioZ, symmetric, diagonalMode, permAxis, permParity, posX, posY, posZ, px, py, pz, pts, cells, meas)
+#
+# Root kernel of the mesh type kuhn. It maps the box lengths and the
+# grading ratios to the signed volume of each tetrahedron.
+#
+# nx, ny, nz: number of cubes along x, y, z
+# lx, ly, lz: box lengths
+# ratioX, ratioY, ratioZ: grading ratios
+# symmetric: 0 one-sided grading, 1 grading from both ends
+# diagonalMode: 0 main, 1 flip_x, 2 flip_y, 3 flip_z, 4 alternate_layers
+# permAxis: 6-by-3 permutation array of kuhn_tets_kernel
+# permParity: length-6 permutation parity array
+# posX, posY, posZ: work arrays for the breakpoints in [0,1]
+# px, py, pz: work arrays for the breakpoints in [0,L]
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-6*nx*ny*nz output array of signed volumes
+function root_kuhn_volumes(nx, ny, nz, lx, ly, lz, ratioX, ratioY, ratioZ, symmetric, diagonalMode, permAxis, permParity, posX, posY, posZ, px, py, pz, pts, cells, meas)
+    # breakpoints in [0,1] for each axis
+    stretch_positions_kernel(nx, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, ratioY, symmetric, posY)
+    stretch_positions_kernel(nz, ratioZ, symmetric, posZ)
+    # scale the breakpoints to the box
+    for i = 1:nx + 1
+        px[i] = lx * posX[i]
+    end
+    for j = 1:ny + 1
+        py[j] = ly * posY[j]
+    end
+    for k = 1:nz + 1
+        pz[k] = lz * posZ[k]
+    end
+    grid_points_3d_kernel(nx, ny, nz, px, py, pz, pts)
+    kuhn_tets_kernel(nx, ny, nz, diagonalMode, permAxis, permParity, cells)
+    signed_measure_3d_kernel(cells, pts, nx * ny * nz * 6, meas)
+    return nothing
+end
+
+# root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
+#
+# Root kernel of the mesh type equilateral. It maps the box lengths to the
+# signed area of each triangle. The areas are positive after the
+# orientation fix, as in the builder.
+#
+# nx, ny: number of cells along x, y
+# lx, ly: box lengths
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-ny*(2*nx+1) output array of signed areas
+function root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
+    equilateral_points_kernel(nx, ny, lx, ly, pts)
+    equilateral_triangles_kernel(nx, ny, cells)
+    # measure, turn the negative cells, and measure again
+    signed_measure_2d_kernel(cells, pts, ny * (2 * nx + 1), meas)
+    fix_orientation_kernel(meas, ny * (2 * nx + 1), 3, cells)
+    signed_measure_2d_kernel(cells, pts, ny * (2 * nx + 1), meas)
+    return nothing
+end
+
+# root_triangle_areas(pts0, cells, nPts, nCells, scale, pts, meas)
+#
+# Root kernel of the mesh type triangle. It scales the x and y
+# coordinates of the points of the mesh by one factor for each axis. It
+# returns the signed area of each triangle. The connectivity is fixed.
+# The derivative at scale = 1 gives the sensitivity of each area to the
+# stretch of the box.
+#
+# pts0: nPts-by-3 array with the points of the mesh
+# cells: nCells-by-3 cell-to-vertex array, 1-based
+# nPts: number of points
+# nCells: number of cells
+# scale: length-2 array with the factor of x and y
+# pts: nPts-by-3 work array for the scaled points
+# meas: length-nCells output array of signed areas
+function root_triangle_areas(pts0, cells, nPts, nCells, scale, pts, meas)
+    # copy the points of the mesh
+    for idx = 1:nPts * 3
+        i = div(idx - 1, 3) + 1
+        j = mod(idx - 1, 3) + 1
+        pts[i, j] = pts0[i, j]
+    end
+    scale_positions_kernel(pts, nPts, 2, scale)
+    signed_measure_2d_kernel(cells, pts, nCells, meas)
+    return nothing
+end
+
+# root_tetra_volumes(pts0, cells, nPts, nCells, scale, pts, meas)
+#
+# Root kernel of the mesh type tetra. It scales the coordinates of the
+# points of the mesh by one factor for each axis. It returns the signed
+# volume of each tetrahedron. The connectivity is fixed. The derivative at
+# scale = 1 gives the sensitivity of each volume to the stretch of the box.
+#
+# pts0: nPts-by-3 array with the points of the mesh
+# cells: nCells-by-4 cell-to-vertex array, 1-based
+# nPts: number of points
+# nCells: number of cells
+# scale: length-3 array with the factor of x, y and z
+# pts: nPts-by-3 work array for the scaled points
+# meas: length-nCells output array of signed volumes
+function root_tetra_volumes(pts0, cells, nPts, nCells, scale, pts, meas)
+    # copy the points of the mesh
+    for idx = 1:nPts * 3
+        i = div(idx - 1, 3) + 1
+        j = mod(idx - 1, 3) + 1
+        pts[i, j] = pts0[i, j]
+    end
+    scale_positions_kernel(pts, nPts, 3, scale)
+    signed_measure_3d_kernel(cells, pts, nCells, meas)
     return nothing
 end
 
@@ -6362,9 +6534,7 @@ function _axis_positions(logBuf::IOBuffer, cfg::Dict, d::Int, n::Int, L::Float64
              "small kink at the center; use an even value for a perfectly symmetric grid")
     end
     stretch_positions_kernel(n, ratio, symmetric, pos)
-    for i in 1:n + 1
-        pos[i] *= L
-    end
+    scale_positions_kernel(pos, n + 1, 1, [L])
     return pos
 end
 
@@ -7129,6 +7299,13 @@ function _check_config(cfg)
     end
     dim = (mt == "kuhn" || mt == "tetra") ? 3 : 2
     structured = mt in _structured_types()
+
+    # ---- The mode of the derivative file. The default is the adjoint.
+    dm = get(cfg, "diff_mode", "adjoint")
+    if !(dm isa AbstractString) || !(dm in _diff_modes())
+        error("diff_mode must be one of $(join(_diff_modes(), ", ")), got '$dm'")
+    end
+    cfg["diff_mode"] = dm
 
     # ---- Keys that no type accepts, and keys that one family rejects.
     haskey(cfg, "gmsh_options") &&
@@ -8001,9 +8178,76 @@ function writer_write_text(path::AbstractString, text::AbstractString)
     return true
 end
 
-# Generate the mesh program for one YAML file, or for every YAML file of
-# a folder. For the file dir/name.yaml, the function writes the folder
-# dir/name-writer-gen. The folder holds the program name.jl. A folder
+# Return the name of the root kernel of a mesh type. The derivative file
+# of a config differentiates this kernel.
+function writer_root_name(meshType::AbstractString)
+    meshType == "gridsplit" && return "root_gridsplit_areas"
+    meshType == "equilateral" && return "root_equilateral_areas"
+    meshType == "kuhn" && return "root_kuhn_volumes"
+    meshType == "triangle" && return "root_triangle_areas"
+    meshType == "tetra" && return "root_tetra_volumes"
+    error("writer_file: no root kernel for the mesh type $meshType")
+end
+
+# Return the text of stage 1 of the derivative file. The text holds the
+# root kernel and the kernels that it calls. STADE needs the root kernel
+# at the end of the file. The first line is a stamp. It changes when the
+# STADE version, the mode or the root kernel changes.
+function writer_root_text(rootName::AbstractString, mode::AbstractString)
+    exprs, texts = writer_split_items(writer_body_text())
+    rootSym = Symbol(rootName)
+    keep = writer_needed_items(exprs, [rootSym])
+    rootIdx = findfirst(k -> writer_defined_name(exprs[k]) === rootSym, eachindex(exprs))
+    rootIdx === nothing && error("writer_file: the root kernel $rootName is not in the source")
+    parts = [writer_clean_text(texts[k]) for k in eachindex(texts) if keep[k] && k != rootIdx]
+    push!(parts, writer_clean_text(texts[rootIdx]))
+    stamp = "# Stage 1 of the $mode of $rootName. STADE $(pkgversion(STADE))."
+    return stamp * "\n\n" * join(parts, "\n\n") * "\n"
+end
+
+# Make the derivative file of one config with STADE. For a config
+# dir/name.yaml, the file is name_adjoint.jl or name_tangent.jl in the
+# folder dir/name-writer-gen. The folder also holds stage 1, a file with
+# the name of the root kernel. STADE needs this name. If stage 1 has not
+# changed and the derivative file exists, STADE does not run. Return true
+# when STADE ran.
+function writer_make_derivative(cfg::Dict, outDir::AbstractString, base::AbstractString)
+    rootName = writer_root_name(cfg["mesh_type"])
+    mode = cfg["diff_mode"]
+    stage1 = joinpath(outDir, rootName * ".jl")
+    stage2 = joinpath(outDir, base * "_" * mode * ".jl")
+    text = writer_root_text(rootName, mode)
+    isfile(stage1) && isfile(stage2) && read(stage1, String) == text && return false
+    writer_write_text(stage1, text)
+    tmp = joinpath(outDir, base * "_" * mode * ".tmp" * string(getpid()) * ".jl")
+    if mode == "adjoint"
+        STADE.stade_adjoint_file(stage1, tmp)
+    else
+        STADE.stade_tangent_file(stage1, tmp)
+    end
+    mv(tmp, stage2; force = true)
+    return true
+end
+
+# Make the mesh program of one YAML file. Return the path of the program,
+# the checked config, the output folder and the basename.
+function writer_make_program(pathStr::AbstractString)
+    isfile(pathStr) || error("writer_file: path not found: $pathStr")
+    cfg = load_config(pathStr)
+    base = replace(basename(pathStr), r"\.ya?ml$" => "")
+    outDir = joinpath(dirname(abspath(pathStr)), base * "-writer-gen")
+    mkpath(outDir)
+    program = joinpath(outDir, base * ".jl")
+    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String)))
+    println("  program $(changed ? "written" : "unchanged"): $program")
+    return program, cfg, outDir, base
+end
+
+# Generate the files of one YAML file, or of every YAML file of a folder.
+# For the file dir/name.yaml, the function writes the folder
+# dir/name-writer-gen. The folder holds the mesh program name.jl and the
+# derivative file name_adjoint.jl. The key diff_mode of the config can
+# select name_tangent.jl. STADE makes the derivative file. A folder
 # argument gives one such folder for each YAML file that lies directly in
 # it. A config with an error does not stop the others. The function
 # stops with an error at the end and lists the failed configs.
@@ -8026,14 +8270,9 @@ function writer_file(pathStr::AbstractString)
         isempty(failures) || error("writer_file: $(length(failures)) config(s) failed: $(join(failures, ", "))")
         return paths
     end
-    isfile(pathStr) || error("writer_file: path not found: $pathStr")
-    cfg = load_config(pathStr)
-    base = replace(basename(pathStr), r"\.ya?ml$" => "")
-    outDir = joinpath(dirname(abspath(pathStr)), base * "-writer-gen")
-    mkpath(outDir)
-    program = joinpath(outDir, base * ".jl")
-    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String)))
-    println("  program $(changed ? "written" : "unchanged"): $program")
+    program, cfg, outDir, base = writer_make_program(pathStr)
+    ran = writer_make_derivative(cfg, outDir, base)
+    println("  derivative file $(ran ? "written" : "unchanged"): $(joinpath(outDir, base * "_" * cfg["diff_mode"] * ".jl"))")
     return program
 end
 

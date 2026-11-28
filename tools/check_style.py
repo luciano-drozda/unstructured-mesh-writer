@@ -63,6 +63,7 @@ def check_function(name, header, body):
     for m in re.finditer(r"(?<![A-Za-z0-9_.])([A-Za-z_][A-Za-z0-9_!]*)\(", ctext):
         n = m.group(1)
         if n in KEYWORDS or n in ALLOWED: continue
+        if name.startswith("root_") and n.endswith("_kernel"): continue  # a root kernel calls kernels
         errs.append(f"call to non-whitelisted function '{n}'")
     if re.search(r"\bifelse\b", ctext): errs.append("ifelse")
     # 11 integer division
@@ -89,9 +90,10 @@ def check_function(name, header, body):
             rest = [s for s in code[ei+1:eo] if s.strip()]
             if not rest:
                 errs.append(f"unfused rectangular nest at: {l.strip()}")
-    # a kernel must not call another kernel
-    for m in re.finditer(r"\b([A-Za-z_]\w*_kernel)\(", ctext):
-        errs.append(f"calls kernel {m.group(1)}")
+    # a kernel must not call another kernel. A root kernel (name starts with root_) may.
+    if not name.startswith("root_"):
+        for m in re.finditer(r"\b([A-Za-z_]\w*_kernel)\(", ctext):
+            errs.append(f"calls kernel {m.group(1)}")
     return errs
 
 bad = 0

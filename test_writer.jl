@@ -26,9 +26,10 @@ W = Writer
 repoRoot = @__DIR__
 
 # Generate the mesh program of one YAML file, load it in a new module and
-# run it. The output files go next to the YAML file.
+# run it. The output files go next to the YAML file. The derivative file
+# is not made here, because STADE takes some seconds.
 function genmain(yamlPath)
-    program = Writer.writer_file(yamlPath)
+    program = Writer.writer_make_program(yamlPath)[1]
     mod = Module(:Program)
     Base.include(mod, program)
     stem = replace(yamlPath, r"\.ya?ml$" => "")
@@ -2107,8 +2108,8 @@ begin
     cp(joinpath(repoRoot, "gallery", "step_triangle.yaml"), stepYaml)
     genYamls = vcat([joinpath(dirMode, "$n.yaml") for (n, _...) in cases[1:5]], [hierYaml, stepYaml])
     redirect_stdout(devnull) do
-        Writer.writer_file(hierYaml)
-        Writer.writer_file(stepYaml)
+        Writer.writer_make_program(hierYaml)
+        Writer.writer_make_program(stepYaml)
     end
     exprsW, _ = Writer.writer_split_items(Writer.writer_body_text())
     defsW = Set(Writer.writer_defined_name(e) for e in exprsW if Writer.writer_defined_name(e) !== nothing)
@@ -2143,13 +2144,13 @@ begin
         check("config literal $base: the YAML text is the text of the file", Base.invokelatest(mod._program_yaml) == read(yf, String))
         # The generator writes the same bytes at the next call and leaves the file alone.
         redirect_stdout(devnull) do
-            Writer.writer_file(yf)
+            Writer.writer_make_program(yf)
         end
         check("determinism $base: a second call gives the same program", read(prog, String) == ptxt)
         check("determinism $base: writer_write_text leaves an identical file alone", !Writer.writer_write_text(prog, ptxt))
     end
     # Placement: one subfolder next to the YAML file, with the program only.
-    check("placement: the subfolder of a config holds the program only",
+    check("placement: writer_make_program writes the program only",
           readdir(joinpath(genDir, "hier_kuhn-writer-gen")) == ["hier_kuhn.jl"])
     check("placement: the folder of the YAML file holds the YAML files and the subfolders only",
           sort(readdir(genDir)) == ["hier_kuhn-writer-gen", "hier_kuhn.yaml", "step_triangle-writer-gen", "step_triangle.yaml"])
@@ -2178,6 +2179,10 @@ begin
     redirect_stdout(devnull) do
         Writer.writer_file(standDir)
     end
+    for n in ("kuhn", "triangle")
+        check("standalone $n: the subfolder holds the program, stage 1 of the derivative and the derivative file",
+              sort(readdir(joinpath(standDir, "$n-writer-gen"))) == sort(["$n.jl", Writer.writer_root_name(n == "kuhn" ? "kuhn" : "triangle") * ".jl", "$(n)_adjoint.jl"]))
+    end
     elsewhere = mktempdir()
     for n in ("kuhn", "triangle")
         prog = joinpath(standDir, "$n-writer-gen", "$n.jl")
@@ -2189,6 +2194,192 @@ begin
               isfile(joinpath(standDir, "$n.h5")) && isfile(joinpath(standDir, "$n.xdmf")))
         check("standalone $n: the run writes no file in the current folder", isempty(readdir(elsewhere)))
     end
+
+    # ── Derivative files (step 3 of the plan) ────────────────────────
+    println("Derivative files")
+    argnames_of(f) = Symbol[s for s in Base.method_argnames(first(methods(f)))[2:end]]
+    # The function check_derivative tests one root kernel. The tangent must agree
+    # with central differences. The adjoint must pass the dot-product identity.
+    # args: the arguments by name. ins: the active inputs. outs: the outputs.
+    # tan_ and adj: the functions of the derivative files.
+    # initStacks: the function that makes the stacks of the adjoint.
+    function check_derivative(label, prim, tan_, adj, initStacks, args, ins, outs; h = 1e-7, ntry = 4)
+        pn = argnames_of(prim)
+        tn = argnames_of(tan_)
+        order = [(p, Symbol(string(p) * "d") in tn) for p in pn]
+        isarr(x) = x isa AbstractArray
+        fresh() = Dict(k => (isarr(v) ? copy(v) : v) for (k, v) in args)
+        function run_primal(a)
+            prim([a[p] for p in pn]...)
+            return vcat([vec(copy(a[o])) for o in outs]...)
+        end
+        rng = MersenneTwister(11)
+        worstFD = 0.0
+        worstDot = 0.0
+        normTan = 0.0
+        for _ in 1:ntry
+            dir = Dict(i => (isarr(args[i]) ? randn(rng, size(args[i])...) : randn(rng)) for i in ins)
+            a = fresh()
+            ad = Dict(p => (isarr(args[p]) ? zeros(size(args[p])...) : 0.0) for (p, act) in order if act)
+            for i in ins
+                ad[i] = isarr(dir[i]) ? copy(dir[i]) : dir[i]
+            end
+            call = Any[]
+            for (p, act) in order
+                push!(call, a[p])
+                act && push!(call, ad[p])
+            end
+            Base.invokelatest(tan_, call...)
+            tv = vcat([vec(copy(ad[o])) for o in outs]...)
+            ap = fresh()
+            am = fresh()
+            for i in ins
+                ap[i] = isarr(args[i]) ? args[i] .+ h .* dir[i] : args[i] + h * dir[i]
+                am[i] = isarr(args[i]) ? args[i] .- h .* dir[i] : args[i] - h * dir[i]
+            end
+            fd = (Base.invokelatest(run_primal, ap) .- Base.invokelatest(run_primal, am)) ./ (2h)
+            worstFD = max(worstFD, norm(tv - fd) / max(norm(fd), 1e-300))
+            normTan = max(normTan, norm(tv))
+            a2 = fresh()
+            bar = Dict(p => (isarr(args[p]) ? zeros(size(args[p])...) : 0.0) for (p, act) in order if act)
+            seed = Dict(o => randn(rng, size(args[o])...) for o in outs)
+            for o in outs
+                bar[o] = copy(seed[o])
+            end
+            callb = Any[]
+            for (p, act) in order
+                push!(callb, a2[p])
+                act && push!(callb, bar[p])
+            end
+            st = Base.invokelatest(initStacks)
+            res = Base.invokelatest(adj, callb..., (st isa Tuple ? st : (st === nothing ? () : (st,)))...)
+            rhs = 0.0
+            scal = [p for (p, act) in order if act && !isarr(args[p])]
+            for i in ins
+                isarr(args[i]) && (rhs += dot(vec(bar[i]), vec(dir[i])))
+            end
+            if res !== nothing
+                rv = res isa Tuple ? collect(res) : [res]
+                for (j, p) in enumerate(scal)
+                    p in ins && (rhs += rv[j] * dir[p])
+                end
+            end
+            lhs = sum(dot(vec(seed[o]), vec(ad[o])) for o in outs)
+            worstDot = max(worstDot, abs(lhs - rhs) / max(abs(lhs), 1e-300))
+        end
+        check("derivative $label: the tangent is not zero", normTan > 0)
+        check("derivative $label: the tangent agrees with central differences (worst $(round(worstFD, sigdigits = 3)))", worstFD < 1e-5)
+        check("derivative $label: the adjoint passes the dot-product identity (worst $(round(worstDot, sigdigits = 3)))", worstDot < 1e-9)
+    end
+    derDir = joinpath(dir, "deriv")
+    mkpath(derDir)
+    derCases = [
+        ("gridsplit", "mesh_type: gridsplit\nbox_length: [2.0, 1.5]\nn_divisions: [4, 3]\nstretching_ratio: [1.3, 1.2]\n"),
+        ("equilateral", "mesh_type: equilateral\nbox_length: [2.0, 1.7]\nn_divisions: [4, 4]\n"),
+        ("kuhn", "mesh_type: kuhn\nbox_length: [1.0, 1.2, 0.8]\nn_divisions: [3, 2, 2]\nstretching_ratio: [1.2, 1.1, 1.3]\n"),
+        ("triangle", "mesh_type: triangle\nbox_length: [1.0, 1.0]\nmesh_options:\n  mesh_size: 0.3\n"),
+        ("tetra", "mesh_type: tetra\nbox_length: [1.0, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.6\n"),
+    ]
+    # The arguments of each root kernel, from the mesh of the config. The
+    # builder gives the sizes of the arrays.
+    function derivative_args(name, cfg)
+        res = redirect_stdout(devnull) do
+            Writer._build_mesh(IOBuffer(), cfg)
+        end
+        nPts = size(res.pts, 1)
+        nCells = size(res.cells, 1)
+        ncol = size(res.pts, 2)
+        ccol = size(res.cells, 2)
+        if name == "gridsplit"
+            nx, ny = cfg["n_divisions"]
+            L = cfg["box_length"]
+            r = cfg["stretching_ratio"]
+            return Dict{Symbol,Any}(:nx => nx, :ny => ny, :lx => L[1], :ly => L[2], :ratioX => r[1], :ratioY => r[2],
+                        :symmetric => 0, :diagonalMode => 0, :posX => zeros(nx + 1), :posY => zeros(ny + 1),
+                        :px => zeros(nx + 1), :py => zeros(ny + 1), :pts => zeros(nPts, ncol),
+                        :cells => zeros(Int, nCells, ccol), :meas => zeros(nCells)), [:lx, :ly, :ratioX, :ratioY]
+        elseif name == "equilateral"
+            nx, ny = cfg["n_divisions"]
+            L = cfg["box_length"]
+            return Dict{Symbol,Any}(:nx => nx, :ny => ny, :lx => L[1], :ly => L[2],
+                        :pts => zeros(nPts, ncol), :cells => zeros(Int, nCells, ccol), :meas => zeros(nCells)), [:lx, :ly]
+        elseif name == "kuhn"
+            nx, ny, nz = cfg["n_divisions"]
+            L = cfg["box_length"]
+            r = cfg["stretching_ratio"]
+            return Dict{Symbol,Any}(:nx => nx, :ny => ny, :nz => nz, :lx => L[1], :ly => L[2], :lz => L[3],
+                        :ratioX => r[1], :ratioY => r[2], :ratioZ => r[3], :symmetric => 0, :diagonalMode => 0,
+                        :permAxis => Writer._kuhn_perm_axis(), :permParity => Writer._kuhn_perm_parity(),
+                        :posX => zeros(nx + 1), :posY => zeros(ny + 1), :posZ => zeros(nz + 1),
+                        :px => zeros(nx + 1), :py => zeros(ny + 1), :pz => zeros(nz + 1),
+                        :pts => zeros(nPts, ncol), :cells => zeros(Int, nCells, ccol),
+                        :meas => zeros(nCells)), [:lx, :ly, :lz, :ratioX, :ratioY, :ratioZ]
+        else
+            nd = name == "triangle" ? 2 : 3
+            pts0 = zeros(nPts, 3)
+            pts0[:, 1:size(res.pts, 2)] .= res.pts
+            return Dict{Symbol,Any}(:pts0 => pts0, :cells => copy(res.cells), :nPts => nPts, :nCells => nCells,
+                        :scale => [1.1, 0.9, 1.2][1:nd], :pts => zeros(nPts, 3), :meas => zeros(nCells)), [:scale]
+        end
+    end
+    for (name, yamlText) in derCases
+        rootName = Writer.writer_root_name(name)
+        check("derivative $name: the root kernel of the mesh type is $rootName", rootName == Writer.writer_root_name(name) && occursin(name, rootName))
+        yA = joinpath(derDir, "$name.yaml")
+        yT = joinpath(derDir, "$(name)_t.yaml")
+        write(yA, yamlText)
+        write(yT, yamlText * "diff_mode: tangent\n")
+        redirect_stdout(devnull) do
+            Writer.writer_file(yA)
+            Writer.writer_file(yT)
+        end
+        fA = joinpath(derDir, "$name-writer-gen", "$(name)_adjoint.jl")
+        fT = joinpath(derDir, "$(name)_t-writer-gen", "$(name)_t_tangent.jl")
+        check("derivative $name: the default mode writes the adjoint file", isfile(fA) && !isfile(joinpath(derDir, "$name-writer-gen", "$(name)_tangent.jl")))
+        check("derivative $name: diff_mode tangent writes the tangent file", isfile(fT) && !isfile(joinpath(derDir, "$(name)_t-writer-gen", "$(name)_t_adjoint.jl")))
+        stage1 = joinpath(derDir, "$name-writer-gen", rootName * ".jl")
+        check("derivative $name: stage 1 has the name of the root kernel", isfile(stage1))
+        s1 = read(stage1, String)
+        names1 = [Writer.writer_defined_name(e) for e in Writer.writer_split_items(s1)[1] if Writer.writer_defined_name(e) !== nothing]
+        check("derivative $name: the root kernel is the last function of stage 1", last(names1) === Symbol(rootName))
+        check("derivative $name: stage 1 holds only kernels", all(n -> endswith(string(n), "_kernel") || n === Symbol(rootName), names1))
+        check("derivative $name: stage 1 starts with the stamp", startswith(s1, "# Stage 1 of the adjoint of $rootName. STADE "))
+        modA = Module(:DerivA)
+        modT = Module(:DerivT)
+        Base.include(modA, fA)
+        Base.include(modT, fT)
+        modS = Module(:DerivS)       # the kernels of stage 1, for the primal root
+        Base.include(modS, stage1)
+        cfgD = Writer.load_config(yA)
+        args, ins = derivative_args(name, cfgD)
+        outs = [:meas]
+        check_derivative(name, getfield(modS, Symbol(rootName)), getfield(modT, Symbol(rootName * "_d")), getfield(modA, Symbol(rootName * "_b")),
+                         getfield(modA, Symbol("initstacks_" * rootName * "_b")), args, ins, outs)
+        # The skip rule.
+        cfgSkip = Writer.load_config(yA)
+        outSkip = joinpath(derDir, "$name-writer-gen")
+        ranAgain = redirect_stdout(devnull) do
+            Writer.writer_make_derivative(cfgSkip, outSkip, name)
+        end
+        check("skip rule $name: a second call does not run STADE", !ranAgain)
+        write(stage1, s1 * "# changed\n")
+        ranChanged = redirect_stdout(devnull) do
+            Writer.writer_make_derivative(cfgSkip, outSkip, name)
+        end
+        check("skip rule $name: a changed stage 1 runs STADE", ranChanged)
+        check("skip rule $name: the text of stage 1 is the same again", read(stage1, String) == s1)
+        rm(fA)
+        ranMissing = redirect_stdout(devnull) do
+            Writer.writer_make_derivative(cfgSkip, outSkip, name)
+        end
+        check("skip rule $name: a missing derivative file runs STADE", ranMissing)
+        check("skip rule $name: the file is the same again", isfile(fA))
+    end
+    badMode = joinpath(derDir, "bad_mode.yaml")
+    write(badMode, "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [2, 2]\ndiff_mode: hvp\n")
+    check("diff_mode: a value outside the two names is an error that lists them",
+          let m = errmsg(() -> Writer.load_config(badMode)); m !== nothing && occursin("adjoint", m) && occursin("tangent", m) && occursin("hvp", m) end)
+    check("diff_mode: the default is adjoint", Writer.load_config(joinpath(derDir, "gridsplit.yaml"))["diff_mode"] == "adjoint")
 
     # Config errors from files.
     bad1 = joinpath(dir, "bad1.yaml")
