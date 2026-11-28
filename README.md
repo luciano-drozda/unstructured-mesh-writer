@@ -1,12 +1,12 @@
 # unstructured-mesh-writer
 A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 
-`writer.jl` is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
-Run `julia --project=. writer.jl config.yaml` or `julia --project=. writer.jl configs_dir/`.
+The package `Writer` (`src/Writer.jl`) is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
+Run `julia --project=. -e 'using Writer; Writer.process("config.yaml")'` or `Writer.process("configs_dir/")`.
 
 It writes `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
 `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
-The header of `writer.jl` lists the config keys. The 2-D `diagonal` names are
+The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are
 `backslash` (default), `slash` and `alternate`.
 
 ## HDF5 schema
@@ -30,7 +30,7 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
 `box_length`, `n_vertices`, `n_cells`, `n_edges`.
 
-Quality attributes (floats, angles in degrees; `writer.jl` computes them and logs them):
+Quality attributes (floats, angles in degrees; `Writer` computes them and logs them):
 
 | Mesh | Attributes |
 |---|---|
@@ -40,9 +40,9 @@ Quality attributes (floats, angles in degrees; `writer.jl` computes them and log
 A mesh with a backward-facing step also has the group `domain`. It has the attributes `kind` (`backward_facing_step`), `step_length` and `step_height`. A mesh without a step has no such group.
 Adding attributes or groups does not change `schema_version`.
 
-### Sliver removal in `writer.jl` (`tetra` only)
+### Sliver removal in `Writer` (`tetra` only)
 
-After the Delaunay refinement, `writer.jl` flips faces and edges around the cells whose smallest dihedral angle is below the goal.
+After the Delaunay refinement, `Writer` flips faces and edges around the cells whose smallest dihedral angle is below the goal.
 A flip changes the connectivity of 2 or 3 cells and moves no vertex. The boundary, the markers and the periodic pairs do not change.
 The key `mesh_options: min_dihedral` sets the goal in degrees. The default is 10.0. The value 0 turns the flips off.
 The goal is not a guarantee. The log lists, for each pass, the flips done and the candidates rejected, and the number of cells below the goal before and after. A `[warn]` line appears when cells stay below the goal.
@@ -65,13 +65,13 @@ The value 150 is a reasonable choice, but it is not the default. Without the goa
 The goal helps the multigrid solver only a little. For 4 `tetra` hierarchies of 3 levels (a sphere at 2 mesh sizes, a sphere and a box periodic in `y` and `z` at 2 mesh sizes), the V(2,2) factor for 3 levels fell by 0.00 to 0.04 with the goal 150 and by 0.04 to 0.07 with the goal 140. In every case the angles were as good as without the goal or better. This is why the default stays 0: a default must not change the meshes of existing configs for a small gain.
 The mesh `tet_per_ftt` (periodic in `y` and `z`) keeps 2 cells above 160 degrees. A second flip pass after the smoothing sweeps flips at most 2 cells per mesh at the goal 150. The writer does not run this pass.
 
-## Loading a mesh into kernels (`writer.jl`)
+## Loading a mesh into kernels (`Writer`)
 
 `load_mesh(path)` reads a `.h5` file of either writer and returns a `NamedTuple` with the layout that the kernels expect.
 Matrices have the shape `(N, k)`. Every vertex, cell and edge number is 1-based. The file keeps them 0-based.
 
 ```julia
-include("writer.jl")
+import Writer: load_mesh, signed_measure_3d_kernel
 m = load_mesh("tet_box.h5")
 m.pts      # (N, 3) Float64
 m.cells    # (nCells, 4) Int, 1-based
@@ -83,7 +83,7 @@ signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `periodic`, `perPairs`, `allPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
 The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1.
 
-## Mesh hierarchies (`writer.jl`)
+## Mesh hierarchies (`Writer`)
 
 A config with the key `hierarchy` makes a list of nested meshes for geometric multigrid. You give the coarsest mesh and the number of levels. The writer refines the coarsest mesh again and again.
 The writer does not build transfer operators. It writes each level as a normal mesh file and the relation between two levels as two integer arrays. Your kernels can be finite element, vertex-centered finite volume or cell-centered. They build their own operators from the arrays.
@@ -129,7 +129,7 @@ The order is fixed:
 The next example is not a feature of the writer. It shows how a kernel can read the arrays. It interpolates a nodal field to the next finer level and ran as written:
 
 ```julia
-include("writer.jl")
+import Writer: main, load_hierarchy
 main("gallery/hier_triangle_circle.yaml")
 levels = load_hierarchy("gallery/hier_triangle_circle.yaml")
 coarse, fine = levels[1], levels[2]
@@ -231,7 +231,7 @@ The folder `gallery/` holds 4 hierarchy configs (`hier_*`) and one image for eac
 
 `hier_gridsplit_stretched` has 4 levels. Its level 3 image is `hier_gridsplit_stretched_L3.png`.
 
-## Backward-facing step (`writer.jl`)
+## Backward-facing step (`Writer`)
 
 The key `step` removes a block from the lower-left corner of the box. The rest is the domain of a backward-facing step. The flow goes along +x. The inlet is the side x = 0 above the step. The outlet is the side x = Lx.
 
@@ -311,13 +311,13 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 ## Tests
 
-`julia --project=. test_writer.jl [writer.jl]` runs the unit, config, end-to-end and gallery tests of `writer.jl`.
+`julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh writer.jl <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. See `tools/README.md` for the other tools.
 
 ## Gallery
 
-The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `writer.jl` writes.
+The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `Writer` writes.
 The names show the group: `step_*` are backward-facing steps, `hier_*` are hierarchies with one image for each level, and the other names are plain meshes.
 
 ### Triangle

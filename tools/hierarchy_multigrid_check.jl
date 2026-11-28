@@ -1,6 +1,6 @@
 #!/usr/bin/env julia
-# Check a mesh hierarchy of writer.jl with a small geometric multigrid
-# solver. The script reads the files that writer.jl wrote, the same way a
+# Check a mesh hierarchy of the package Writer with a small geometric multigrid
+# solver. The script reads the files that the package Writer wrote, the same way a
 # solver does. It uses only load_hierarchy and the arrays in the files.
 #
 # For each hierarchy the script does these checks:
@@ -28,7 +28,8 @@
 # Usage: julia --project=. tools/hierarchy_multigrid_check.jl [NAME ...]
 # NAME is one of the names that _configs() returns. Without a name, the script runs all.
 using SparseArrays, LinearAlgebra, Random
-include(joinpath(@__DIR__, "..", "writer.jl"))
+using Writer
+import Writer: load_hierarchy, main
 
 # ── Kernels ──────────────────────────────────────────────────────────────
 
@@ -294,7 +295,7 @@ function dirichlet_classes(m, cls, nCls)
 end
 
 # Run the checks on one hierarchy. The argument yamlPath is the config
-# of a hierarchy that writer.jl has already written. Return a vector of
+# of a hierarchy that the package Writer has already written. Return a vector of
 # failed check names. A periodic direction is allowed. Vertices that are
 # periodic images of each other are one unknown.
 function check_hierarchy(name, yamlPath)

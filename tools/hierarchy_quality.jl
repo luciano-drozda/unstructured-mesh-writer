@@ -6,9 +6,8 @@
 # The rules are maxmin (the writer default) and fixed1, fixed2, fixed3.
 # Usage: julia --project=. tools/hierarchy_quality.jl
 using Random, LinearAlgebra
-text = read(joinpath(@__DIR__, "..", "writer.jl"), String)
-i0 = first(findfirst("# package-free part: begins", text)); i1 = last(findfirst("# package-free part: ends", text))
-W = Module(:WG); Base.include_string(W, "using LinearAlgebra\nusing Random\n" * text[i0:i1])
+using Writer
+W = Writer
 
 function level0(cfgDict)
     cfg = W._check_config(cfgDict)

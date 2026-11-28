@@ -1,4 +1,3 @@
-#!/usr/bin/env julia
 #=
 Build a mesh of a box, in 2-D or in 3-D. This file holds five mesh
 types. It needs no other file of this project, and it does not use the
@@ -7,9 +6,9 @@ writer_delaunay.jl, and writer_delaunay_3d.jl. The file writer_gmsh.jl
 stays separate. The YAML schema, the HDF5 layout, and the XDMF layout
 match the layouts of writer_gmsh.jl.
 
-Usage:
-    julia writer.jl config.yaml
-    julia writer.jl configs_dir/
+Usage (step 1 of the package conversion):
+    julia --project=. -e 'using Writer; Writer.process("config.yaml")'
+    julia --project=. -e 'using Writer; Writer.process("configs_dir/")'
 
 The key mesh_type selects the method. The default is gridsplit.
 
@@ -170,6 +169,8 @@ The file has these parts, in this order.
 Parts 1 to 5 lie between the two "package-free part" markers. A test
 script can evaluate that text without the YAML and HDF5 packages.
 =#
+
+module Writer
 
 using YAML
 using HDF5
@@ -7853,10 +7854,8 @@ function _process_yaml_or_dir(pathStr::AbstractString)
     main(pathStr)
 end
 
-if abspath(PROGRAM_FILE) == @__FILE__
-    if length(ARGS) != 1
-        println(stderr, "Usage: julia $(PROGRAM_FILE) config.yaml | config_dir/")
-        exit(1)
-    end
-    _process_yaml_or_dir(ARGS[1])
-end
+# Run one YAML file, or every YAML file of a folder. The old command
+# line called this function.
+process(pathStr::AbstractString) = _process_yaml_or_dir(pathStr)
+
+end # module Writer

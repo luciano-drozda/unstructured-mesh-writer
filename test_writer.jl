@@ -1,16 +1,14 @@
 #!/usr/bin/env julia
 #=
-Test script for writer.jl (the merged writer for all five mesh types).
+Test script for the package Writer (the writer for all five mesh types).
 
 Usage:
-    julia test_writer.jl [path/to/writer.jl]
+    julia --project=. test_writer.jl
 
-The script reads the writer file. It cuts out the package-free part and
-evaluates that part in the module WCore. The tests of the predicates, the
+The script loads the package Writer. The tests of the predicates, the
 mesh invariants, the helper functions, the config check, and the names
-run in WCore. They need no YAML or HDF5 package. The end-to-end tests
-load the whole file in a second module. They run only when the YAML and
-HDF5 packages are present.
+call the functions of the module Writer. The end-to-end tests build the
+meshes and read the files back.
 The environment variable N_RANDOM sets the number of random cases. The
 default is 25 for 2-D and 12 for 3-D.
 The environment variable WRITER_REF_DIR can name a folder that holds
@@ -21,12 +19,13 @@ compares the new files with them, bit by bit.
 using Random
 using LinearAlgebra
 
-writerPath = abspath(length(ARGS) >= 1 ? ARGS[1] : joinpath(@__DIR__, "writer.jl"))
-text = read(writerPath, String)
-i0 = first(findfirst("# package-free part: begins", text))
-i1 = last(findfirst("# package-free part: ends", text))
-WCore = Module(:WCore)
-Base.include_string(WCore, "using LinearAlgebra\nusing Random\n" * text[i0:i1])
+using Writer
+# The module Writer holds every function. The tests use two names for it.
+WCore = Writer
+W = Writer
+repoRoot = @__DIR__
+# The source text of the package, for the tests of the names.
+text = read(joinpath(repoRoot, "src", "Writer.jl"), String)
 
 nFail = 0
 nPass = 0
@@ -1821,17 +1820,9 @@ end
 
 # ── End-to-end tests ─────────────────────────────────────────────────────
 
-haveIO = try
-    @eval using YAML
-    @eval using HDF5
-    true
-catch
-    false
-end
-if haveIO
+using HDF5
+begin
     println("End-to-end tests")
-    W = Module(:W)
-    Base.include(W, writerPath)
     dir = mktempdir()
 
     # One small config for each mesh type. The fields: name, YAML text,
@@ -2056,7 +2047,7 @@ if haveIO
     write(joinpath(dirMode, "zz_bad.yaml"), "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\ndiagonal: flip_w\n")
     outFile = joinpath(dir, "many.out")
     errFile = joinpath(dir, "many.err")
-    proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) $writerPath $dirMode`); stdout = outFile, stderr = errFile))
+    proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot -e "using Writer; Writer.process(ARGS[1])" $dirMode`); stdout = outFile, stderr = errFile))
     outText = read(outFile, String)
     errText = read(errFile, String)
     check("directory mode: the bad config makes the exit code 1", proc.exitcode == 1)
@@ -2178,7 +2169,7 @@ if haveIO
     # gallery case. The names that start with step_ or hier_ belong to the step
     # and hierarchy examples, which the tests below check. Every other config
     # must load, and the names must match the cases above.
-    storedDir = joinpath(dirname(writerPath), "gallery")
+    storedDir = joinpath(repoRoot, "gallery")
     if isdir(storedDir)
         storedNames = sort([splitext(f)[1] for f in readdir(storedDir)
                             if endswith(f, ".yaml") && !startswith(f, "step_") && !startswith(f, "hier_")])
@@ -2522,7 +2513,7 @@ if haveIO
     # examples (names that start with hier_) and one PNG for each level.
     # Every config must load, and each level needs its image.
     let
-        hierGallery = joinpath(dirname(writerPath), "gallery")
+        hierGallery = joinpath(repoRoot, "gallery")
         if isdir(hierGallery)
             names = sort([splitext(f)[1] for f in readdir(hierGallery) if endswith(f, ".yaml") && startswith(f, "hier_")])
             check("gallery: the folder holds the 4 hierarchy example configs", length(names) == 4)
@@ -2544,7 +2535,7 @@ if haveIO
     # step_) and one PNG for each mesh type. Every config must load and must
     # have the key step.
     let
-        stepGallery = joinpath(dirname(writerPath), "gallery")
+        stepGallery = joinpath(repoRoot, "gallery")
         if isdir(stepGallery)
             names = sort([splitext(f)[1] for f in readdir(stepGallery) if endswith(f, ".yaml") && startswith(f, "step_")])
             check("gallery: the folder holds one step config for each of the 4 mesh types",
@@ -2566,10 +2557,10 @@ if haveIO
     # V-cycle. The test runs it on 2-D and 3-D hierarchies, with and without
     # periodic directions.
     let
-        script = joinpath(dirname(writerPath), "tools", "hierarchy_multigrid_check.jl")
-        if isfile(script) && writerPath == abspath(joinpath(@__DIR__, "writer.jl"))
+        script = joinpath(repoRoot, "tools", "hierarchy_multigrid_check.jl")
+        if isfile(script)
             outFile = joinpath(hierDir, "mg_check.out")
-            proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$(dirname(writerPath)) $script kuhn_box gridsplit_stretched gridsplit_step kuhn_step triangle_step tetra_step tetra_step_periodic kuhn_periodic triangle_periodic kuhn_fully_periodic`);
+            proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot $script kuhn_box gridsplit_stretched gridsplit_step kuhn_step triangle_step tetra_step tetra_step_periodic kuhn_periodic triangle_periodic kuhn_fully_periodic`);
                                 stdout = outFile, stderr = devnull))
             text = read(outFile, String)
             check("multigrid check: the script exits with code 0", proc.exitcode == 0)
@@ -2615,8 +2606,6 @@ if haveIO
     else
         println("Regression skipped: set WRITER_REF_DIR to a folder of reference outputs")
     end
-else
-    println("End-to-end tests skipped: the YAML or HDF5 package is missing")
 end
 
 println()
