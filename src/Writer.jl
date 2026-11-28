@@ -195,6 +195,9 @@ _mesh_types() = ("gridsplit", "equilateral", "kuhn", "triangle", "tetra")
 # The modes of the derivative file.
 _diff_modes() = ("adjoint", "tangent")
 
+# The GPU backends that the key gpu_backend accepts.
+_gpu_backends() = ("cuda", "amdgpu", "metal", "jacc")
+
 # The obstacle shapes that each dimension accepts.
 _obstacle_shapes_2d() = ("circle", "rectangle")
 _obstacle_shapes_3d() = ("sphere", "box")
@@ -7307,6 +7310,13 @@ function _check_config(cfg)
     end
     cfg["diff_mode"] = dm
 
+    # ---- The GPU backend. No value means that no GPU code is made.
+    gb = get(cfg, "gpu_backend", nothing)
+    if gb !== nothing && (!(gb isa AbstractString) || !(gb in _gpu_backends()))
+        error("gpu_backend must be one of $(join(_gpu_backends(), ", ")), got '$gb'")
+    end
+    cfg["gpu_backend"] = gb === nothing ? nothing : String(gb)
+
     # ---- Keys that no type accepts, and keys that one family rejects.
     haskey(cfg, "gmsh_options") &&
         error("'gmsh_options' is not valid for mesh_type='$mt'. This file does not use Gmsh.")
@@ -8100,22 +8110,173 @@ function writer_clean_text(text::AbstractString)
     return strip(t, '\n')
 end
 
-# Return the code that the mesh program copies from this file. The entry
-# names are the builder of the mesh type and the function that writes
-# one level. For a hierarchy, they also hold the function that writes
-# all levels.
-function writer_engine_text(cfg::Dict)
-    exprs, texts = writer_split_items(writer_body_text())
+# Return the names of the functions that the mesh program needs first.
+# These are the builder of the mesh type and the function that writes one
+# level. For a hierarchy, they also hold the function that writes all
+# levels.
+function writer_engine_entries(cfg::Dict)
     entries = [Symbol("_build_" * cfg["mesh_type"]), :_write_level]
     cfg["hierarchy"] === nothing || push!(entries, :_write_hierarchy)
-    keep = writer_needed_items(exprs, entries)
-    return join([writer_clean_text(texts[k]) for k in eachindex(texts) if keep[k]], "\n\n")
+    return entries
+end
+
+# Return true when the name is the name of a computing kernel.
+writer_is_kernel_name(name) = name !== nothing && endswith(string(name), "_kernel")
+
+# Return the text of stage 1 of the GPU kernels. The text holds the
+# kernels that the mesh program uses. The first line is a stamp. It
+# changes when the STADE version or the backend changes.
+function writer_kernel_text(cfg::Dict)
+    exprs, texts = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    parts = String[]
+    for k in eachindex(exprs)
+        keep[k] && writer_is_kernel_name(writer_defined_name(exprs[k])) &&
+            push!(parts, writer_clean_text(texts[k]))
+    end
+    stamp = "# Stage 1 of the GPU kernels. Backend: $(cfg["gpu_backend"]). STADE $(pkgversion(STADE))."
+    return stamp * "\n\n" * join(parts, "\n\n") * "\n"
+end
+
+# Return the names of the kernels that the mesh program uses.
+function writer_kernel_names(cfg::Dict)
+    exprs, _ = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    names = Symbol[]
+    for k in eachindex(exprs)
+        nm = writer_defined_name(exprs[k])
+        keep[k] && writer_is_kernel_name(nm) && push!(names, nm)
+    end
+    return names
+end
+
+# Count the calls of the kernels in one item. Stop with an error when the
+# item uses a kernel name in another way, for example as a value.
+function writer_count_kernel_calls(ex, kernels::Set{Symbol}, where_::AbstractString)
+    n = 0
+    function walk(x, isCallee)
+        if x isa Symbol
+            if x in kernels && !isCallee
+                error("writer_file: the function $where_ uses the kernel $x as a value. " *
+                      "The GPU block can only replace a call of a kernel.")
+            end
+        elseif x isa Expr
+            if x.head === :call && !isempty(x.args) && x.args[1] isa Symbol && x.args[1] in kernels
+                n += 1
+                for a in x.args[2:end]
+                    walk(a, false)
+                end
+            else
+                for a in x.args
+                    walk(a, false)
+                end
+            end
+        end
+        return nothing
+    end
+    walk(ex, false)
+    return n
+end
+
+# Return the text of one item with each call of a kernel changed. The call
+# name(args) becomes _dev_call(name_backend, args). The function stops with
+# an error when the number of changes differs from the number of calls.
+function writer_rewrite_calls(text::AbstractString, ex, kernels::Set{Symbol},
+                              backend::AbstractString, where_::AbstractString)
+    expected = writer_count_kernel_calls(ex, kernels, where_)
+    expected == 0 && return String(text)
+    pattern = Regex("(?<![\\w.!\"])(" * join(sort([string(k) for k in kernels]), "|") * ")\\(")
+    changed = 0
+    lines = String[]
+    for line in split(text, "\n")
+        # Keep the comment of the line as it is.
+        cut = findfirst('#', line)
+        code = cut === nothing ? line : line[1:prevind(line, cut)]
+        rest = cut === nothing ? "" : line[cut:end]
+        newCode = replace(code, pattern => m -> begin
+            changed += 1
+            "_dev_call(" * m[1:end-1] * "_" * backend * ", "
+        end)
+        push!(lines, newCode * rest)
+    end
+    changed == expected ||
+        error("writer_file: the function $where_ has $expected kernel calls, and the GPU block changed $changed")
+    return join(lines, "\n")
+end
+
+# Return the code that the mesh program copies from this file. The
+# argument backend is nothing, or the GPU backend. With a backend, each
+# call of a kernel in the other functions goes through _dev_call.
+function writer_engine_text(cfg::Dict, backend = nothing)
+    exprs, texts = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    kernels = backend === nothing ? Set{Symbol}() : Set(writer_kernel_names(cfg))
+    parts = String[]
+    for k in eachindex(texts)
+        keep[k] || continue
+        text = writer_clean_text(texts[k])
+        nm = writer_defined_name(exprs[k])
+        if backend !== nothing && !writer_is_kernel_name(nm)
+            text = writer_rewrite_calls(text, exprs[k], kernels, backend, nm === nothing ? "(top level)" : string(nm))
+        end
+        push!(parts, text)
+    end
+    return join(parts, "\n\n")
+end
+
+# Return the text of the function _dev_call for a backend. The function
+# copies each array to the device, calls the port of the kernel, and
+# copies each array back. The device array has the element type Int64 or
+# Float64, as the STADE ports expect. An array that appears twice in the
+# arguments has one device copy.
+function writer_dev_call_text(backend::AbstractString)
+    ctor = backend == "cuda" ? "CuArray" : backend == "amdgpu" ? "ROCArray" :
+           backend == "metal" ? "MtlArray" : backend == "jacc" ? "JACC.array" :
+           error("writer_file: unknown GPU backend $backend")
+    return join([
+        "# Return the device copy of an array.",
+        "function _dev_array(a)",
+        "    T = eltype(a) <: Integer ? Int64 : Float64",
+        "    return $ctor(convert(Array{T}, a))",
+        "end",
+        "",
+        "# Call the port of a kernel on the device. The function copies each array",
+        "# to the device before the call and back after it.",
+        "function _dev_call(f, args...)",
+        "    host = IdDict{Any,Any}()",
+        "    dev = map(a -> a isa Array ? get!(() -> _dev_array(a), host, a) : a, args)",
+        "    f(dev...)",
+        "    for (a, d) in host",
+        "        copyto!(a, Array(d))",
+        "    end",
+        "    return nothing",
+        "end"], "\n")
+end
+
+# Return the GPU block of the mesh program, or an empty text. The block
+# holds the STADE text of the kernels with no change. The two marker lines
+# show where it starts and ends. The block also holds _dev_call.
+function writer_gpu_block(backend, stage2)
+    backend === nothing && return ""
+    return join([
+        "# ---- GPU block: start. The next lines are the text of the file with the STADE ports.",
+        "# The header of the text can add the package of the backend to the active project.",
+        chomp(stage2),
+        "# ---- GPU block: end.",
+        "",
+        writer_dev_call_text(backend),
+        "",
+        ""], "\n")
 end
 
 # Return the text of the mesh program. The argument cfg is the checked
 # config. The argument base is the basename of the YAML file. The
 # argument yamlText is the text of the YAML file.
-function writer_program_text(cfg::Dict, base::AbstractString, yamlText::AbstractString)
+function writer_program_text(cfg::Dict, base::AbstractString, yamlText::AbstractString,
+                             gpuStage2::Union{Nothing,AbstractString} = nothing)
+    backend = cfg["gpu_backend"]
+    backend === nothing || gpuStage2 !== nothing ||
+        error("writer_file: the config has gpu_backend, and the program needs the STADE text of the kernels")
     version = pkgversion(Writer)
     versionText = version === nothing ? "unknown" : string(version)
     yamlName = base * ".yaml"
@@ -8126,7 +8287,7 @@ function writer_program_text(cfg::Dict, base::AbstractString, yamlText::Abstract
     return join([
         "# Mesh program for the config $yamlName.",
         "# Generated by Writer $versionText. Do not edit this file. Generate it again.",
-        "# Mesh type: $(cfg["mesh_type"]). GPU backend: none.",
+        "# Mesh type: $(cfg["mesh_type"]). GPU backend: $(backend === nothing ? "none" : backend).",
         "# Run: julia $base.jl [stem]. The stem is the path of the output files",
         "# without extension. The default puts them next to the YAML file.",
         "",
@@ -8134,8 +8295,9 @@ function writer_program_text(cfg::Dict, base::AbstractString, yamlText::Abstract
         "using LinearAlgebra",
         "using Random",
         "",
-        writer_engine_text(cfg),
+        writer_engine_text(cfg, backend),
         "",
+        writer_gpu_block(backend, gpuStage2),
         "# The config of the YAML file, after the config check.",
         "function _program_config()",
         "    return $(repr(cfg))",
@@ -8205,6 +8367,24 @@ function writer_root_text(rootName::AbstractString, mode::AbstractString)
     return stamp * "\n\n" * join(parts, "\n\n") * "\n"
 end
 
+# Return the STADE function that makes the GPU port for a backend.
+function writer_port_function(backend::AbstractString)
+    backend == "cuda" && return STADE.stade_cuda_file
+    backend == "amdgpu" && return STADE.stade_amdgpu_file
+    backend == "metal" && return STADE.stade_metal_file
+    backend == "jacc" && return STADE.stade_jacc_file
+    error("writer_file: unknown GPU backend $backend")
+end
+
+# Run STADE on the file stage1 and write the result to the file stage2.
+# The function writes through a temporary name.
+function writer_run_stade(runner, stage1::AbstractString, stage2::AbstractString)
+    tmp = replace(stage2, r"\.jl$" => "") * ".tmp" * string(getpid()) * ".jl"
+    runner(stage1, tmp)
+    mv(tmp, stage2; force = true)
+    return nothing
+end
+
 # Make the derivative file of one config with STADE. For a config
 # dir/name.yaml, the file is name_adjoint.jl or name_tangent.jl in the
 # folder dir/name-writer-gen. The folder also holds stage 1, a file with
@@ -8219,18 +8399,46 @@ function writer_make_derivative(cfg::Dict, outDir::AbstractString, base::Abstrac
     text = writer_root_text(rootName, mode)
     isfile(stage1) && isfile(stage2) && read(stage1, String) == text && return false
     writer_write_text(stage1, text)
-    tmp = joinpath(outDir, base * "_" * mode * ".tmp" * string(getpid()) * ".jl")
-    if mode == "adjoint"
-        STADE.stade_adjoint_file(stage1, tmp)
-    else
-        STADE.stade_tangent_file(stage1, tmp)
+    runner = mode == "adjoint" ? STADE.stade_adjoint_file : STADE.stade_tangent_file
+    writer_run_stade(runner, stage1, stage2)
+    return true
+end
+
+# Make the STADE text of the GPU kernels of one config. The stage-1 file
+# is base_kernels.jl. The stage-2 file is base_kernels_backend.jl. If
+# stage 1 has not changed and stage 2 exists, STADE does not run. Return
+# the text of stage 2 and true when STADE ran.
+function writer_make_gpu_kernels(cfg::Dict, outDir::AbstractString, base::AbstractString)
+    backend = cfg["gpu_backend"]
+    stage1 = joinpath(outDir, base * "_kernels.jl")
+    stage2 = joinpath(outDir, base * "_kernels_" * backend * ".jl")
+    text = writer_kernel_text(cfg)
+    ran = !(isfile(stage1) && isfile(stage2) && read(stage1, String) == text)
+    if ran
+        writer_write_text(stage1, text)
+        writer_run_stade(writer_port_function(backend), stage1, stage2)
     end
-    mv(tmp, stage2; force = true)
+    return read(stage2, String), ran
+end
+
+# Make the GPU port of the derivative file. The input is the derivative
+# file. STADE runs when the derivative file was made again in this call,
+# or when the port file does not exist. Return true when STADE ran.
+function writer_make_derivative_port(cfg::Dict, outDir::AbstractString, base::AbstractString,
+                                     derivativeRan::Bool)
+    backend = cfg["gpu_backend"]
+    mode = cfg["diff_mode"]
+    input = joinpath(outDir, base * "_" * mode * ".jl")
+    output = joinpath(outDir, base * "_" * mode * "_" * backend * ".jl")
+    !derivativeRan && isfile(output) && return false
+    writer_run_stade(writer_port_function(backend), input, output)
     return true
 end
 
 # Make the mesh program of one YAML file. Return the path of the program,
-# the checked config, the output folder and the basename.
+# the checked config, the output folder and the basename. A config with
+# gpu_backend needs the STADE text of the kernels, so this function runs
+# STADE for them.
 function writer_make_program(pathStr::AbstractString)
     isfile(pathStr) || error("writer_file: path not found: $pathStr")
     cfg = load_config(pathStr)
@@ -8238,7 +8446,12 @@ function writer_make_program(pathStr::AbstractString)
     outDir = joinpath(dirname(abspath(pathStr)), base * "-writer-gen")
     mkpath(outDir)
     program = joinpath(outDir, base * ".jl")
-    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String)))
+    gpuStage2 = nothing
+    if cfg["gpu_backend"] !== nothing
+        gpuStage2, ran = writer_make_gpu_kernels(cfg, outDir, base)
+        println("  GPU kernels $(ran ? "written" : "unchanged"): $(joinpath(outDir, base * "_kernels_" * cfg["gpu_backend"] * ".jl"))")
+    end
+    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String), gpuStage2))
     println("  program $(changed ? "written" : "unchanged"): $program")
     return program, cfg, outDir, base
 end
@@ -8273,6 +8486,11 @@ function writer_file(pathStr::AbstractString)
     program, cfg, outDir, base = writer_make_program(pathStr)
     ran = writer_make_derivative(cfg, outDir, base)
     println("  derivative file $(ran ? "written" : "unchanged"): $(joinpath(outDir, base * "_" * cfg["diff_mode"] * ".jl"))")
+    if cfg["gpu_backend"] !== nothing
+        portRan = writer_make_derivative_port(cfg, outDir, base, ran)
+        println("  derivative port $(portRan ? "written" : "unchanged"): " *
+                joinpath(outDir, base * "_" * cfg["diff_mode"] * "_" * cfg["gpu_backend"] * ".jl"))
+    end
     return program
 end
 

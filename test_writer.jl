@@ -2381,6 +2381,156 @@ begin
           let m = errmsg(() -> Writer.load_config(badMode)); m !== nothing && occursin("adjoint", m) && occursin("tangent", m) && occursin("hvp", m) end)
     check("diff_mode: the default is adjoint", Writer.load_config(joinpath(derDir, "gridsplit.yaml"))["diff_mode"] == "adjoint")
 
+    # ── GPU backend (step 4 of the plan) ─────────────────────────────
+    println("GPU backend")
+    gbBase = Dict{Any,Any}("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [2, 2])
+    gbCheck(v) = errmsg(() -> WCore._check_config(merge(copy(gbBase), Dict{Any,Any}("gpu_backend" => v))))
+    check("gpu_backend: no key means no GPU code", WCore._check_config(copy(gbBase))["gpu_backend"] === nothing)
+    check("gpu_backend: the YAML null means no GPU code", gbCheck(nothing) === nothing)
+    for b in ("cuda", "amdgpu", "metal", "jacc")
+        check("gpu_backend: $b is accepted", gbCheck(b) === nothing)
+    end
+    for bad in ("opencl", "CUDA", 3)
+        msg = gbCheck(bad)
+        check("gpu_backend: $(repr(bad)) is an error that lists the four names",
+              msg !== nothing && all(n -> occursin(n, msg), ("cuda", "amdgpu", "metal", "jacc")) && occursin(string(bad), msg))
+    end
+    # A kernel name used as a value stops the generator and names the function.
+    valueEx = Meta.parse("function uses_value(x)\n    return map(stretch_positions_kernel, x)\nend")
+    msgV = errmsg(() -> Writer.writer_rewrite_calls("function uses_value(x)\n    return map(stretch_positions_kernel, x)\nend",
+                                                    valueEx, Set([:stretch_positions_kernel]), "cuda", "uses_value"))
+    check("call rewrite: a kernel used as a value is an error that names the function",
+          msgV !== nothing && occursin("uses_value", msgV) && occursin("stretch_positions_kernel", msgV))
+    # The comment and the string of a line stay as they are. Only the call changes.
+    rwText = "function g(n, p)\n    # stretch_positions_kernel(n) is in this comment\n    stretch_positions_kernel(n,\n        p)\n    return nothing\nend"
+    rw = Writer.writer_rewrite_calls(rwText, Meta.parse(rwText), Set([:stretch_positions_kernel]), "metal", "g")
+    check("call rewrite: the call has _dev_call and the metal port", occursin("_dev_call(stretch_positions_kernel_metal, n,\n", rw))
+    check("call rewrite: the comment is unchanged", occursin("# stretch_positions_kernel(n) is in this comment", rw))
+    check("call rewrite: no other change", count("_dev_call", rw) == 1)
+
+    gpuDir = joinpath(dir, "gpu")
+    mkpath(gpuDir)
+    ctors = Dict("cuda" => "CuArray(", "amdgpu" => "ROCArray(", "metal" => "MtlArray(", "jacc" => "JACC.array(")
+    headers = Dict("cuda" => "using CUDA", "amdgpu" => "using AMDGPU", "metal" => "using Metal", "jacc" => "import JACC")
+    for b in ("cuda", "amdgpu", "metal", "jacc")
+        yg = joinpath(gpuDir, "g_$b.yaml")
+        write(yg, "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [3, 2]\ngpu_backend: $b\n")
+        redirect_stdout(devnull) do
+            Writer.writer_file(yg)
+        end
+        sub = joinpath(gpuDir, "g_$b-writer-gen")
+        files = readdir(sub)
+        check("gpu $b: the subfolder holds the eight files",
+              sort(files) == sort(["g_$b.jl", "g_$(b)_kernels.jl", "g_$(b)_kernels_$b.jl", "root_gridsplit_areas.jl",
+                                   "g_$(b)_adjoint.jl", "g_$(b)_adjoint_$b.jl"]))
+        prog = read(joinpath(sub, "g_$b.jl"), String)
+        stage2 = read(joinpath(sub, "g_$(b)_kernels_$b.jl"), String)
+        check("gpu $b: the program parses", !any(a -> a isa Expr && a.head === :error, Meta.parseall(prog).args))
+        check("gpu $b: the header names the backend", occursin("GPU backend: $b.", prog))
+        a1 = findfirst("# ---- GPU block: start.", prog)
+        a2 = findfirst("# ---- GPU block: end.", prog)
+        blockLines = split(prog[last(a1)+1:first(a2)-1], "\n")
+        block = join(blockLines[3:end-1], "\n")
+        check("gpu $b: the GPU block equals the stage-2 file", block == chomp(stage2))
+        check("gpu $b: the stage-2 file has the STADE header of the backend", occursin(headers[b], stage2) && startswith(stage2, "import Pkg"))
+        check("gpu $b: _dev_call uses the array type of the backend", occursin(ctors[b], prog))
+        # The calls of the kernels in the other functions go through _dev_call.
+        names = Writer.writer_kernel_names(WCore.load_config(yg))
+        progExprs = Meta.parseall(prog).args
+        nBare = Ref(0)
+        nDev = Ref(0)
+        function scan(x, inKernel)
+            x isa Expr || return
+            if x.head === :call && x.args[1] === :_dev_call
+                nDev[] += 1
+            elseif !inKernel && x.head === :call && x.args[1] in names
+                nBare[] += 1
+            end
+            for a in x.args
+                scan(a, inKernel)
+            end
+        end
+        for ex in progExprs
+            nm = Writer.writer_defined_name(ex)
+            nm !== nothing && endswith(string(nm), "_kernel") && continue
+            nm !== nothing && endswith(string(nm), "_" * b) && continue
+            scan(ex, false)
+        end
+        check("gpu $b: no kernel call is left in the other functions", nBare[] == 0)
+        check("gpu $b: the program has _dev_call calls", nDev[] >= 10)
+        check("gpu $b: the derivative port has the header of the backend", occursin(headers[b], read(joinpath(sub, "g_$(b)_adjoint_$b.jl"), String)))
+        # The skip rule.
+        cfgG = WCore.load_config(yg)
+        t2 = redirect_stdout(devnull) do
+            Writer.writer_make_gpu_kernels(cfgG, sub, "g_$b")
+        end
+        check("gpu $b: a second call does not run STADE for the kernels", t2[2] == false && t2[1] == stage2)
+        check("gpu $b: a second call does not run STADE for the derivative port",
+              !redirect_stdout(devnull) do
+                  Writer.writer_make_derivative_port(cfgG, sub, "g_$b", false)
+              end)
+        k1 = joinpath(sub, "g_$(b)_kernels.jl")
+        write(k1, read(k1, String) * "# changed\n")
+        t3 = redirect_stdout(devnull) do
+            Writer.writer_make_gpu_kernels(cfgG, sub, "g_$b")
+        end
+        check("gpu $b: a change in stage 1 runs STADE again, with the same result", t3[2] == true && t3[1] == stage2)
+        check("gpu $b: the derivative port runs when the derivative ran",
+              redirect_stdout(devnull) do
+                  Writer.writer_make_derivative_port(cfgG, sub, "g_$b", true)
+              end)
+    end
+    # A GPU program runs the same as the CPU program. The mock device is the text
+    # of _dev_call with a copy in place of the device array. The mock ports check
+    # the type of each argument. This test needs no GPU.
+    function mock_program(cfg, base, yamlText)
+        cfg = deepcopy(cfg)
+        cfg["gpu_backend"] = "cuda"
+        names = Writer.writer_kernel_names(cfg)
+        stage2 = join(["const _MOCK_CALLS = Ref(0)";
+            "function _mock_check(f, args...)";
+            "    _MOCK_CALLS[] += 1";
+            "    for (k, a) in enumerate(args)";
+            "        a isa Array ? (eltype(a) in (Int64, Float64) || error(\"argument \$k of \$f has the element type \$(eltype(a))\")) :";
+            "        (a isa Int64 || a isa Float64 || error(\"argument \$k of \$f has the type \$(typeof(a))\"))";
+            "    end";
+            "end";
+            ["$(k)_cuda(args...) = (_mock_check($(k), args...); $(k)(args...))" for k in names]], "\n") * "\n"
+        text = Writer.writer_program_text(cfg, base, yamlText, stage2)
+        return replace(text, "CuArray(" => "copy(")
+    end
+    mockDir = joinpath(dir, "mock")
+    mkpath(mockDir)
+    mockCases = [(n, t) for (n, t, _...) in cases[[1, 2, 3, 6, 7]]]
+    push!(mockCases, ("hier_kuhn", "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [4, 4, 4]\nhierarchy:\n  levels: 3\n"))
+    for (name, yamlText) in mockCases
+        ym = joinpath(mockDir, "$name.yaml")
+        write(ym, yamlText)
+        redirect_stdout(devnull) do
+            Writer.writer_make_program(ym)
+        end
+        cpu = Module(:MockCpu)
+        Base.include(cpu, joinpath(mockDir, "$name-writer-gen", "$name.jl"))
+        redirect_stdout(devnull) do
+            Base.invokelatest(cpu.main, joinpath(mockDir, "$(name)_cpu"))
+        end
+        pf = joinpath(mockDir, "$(name)_mock.jl")
+        write(pf, mock_program(WCore.load_config(ym), name, yamlText))
+        gpu = Module(:MockGpu)
+        Base.include(gpu, pf)
+        redirect_stdout(devnull) do
+            Base.invokelatest(gpu.main, joinpath(mockDir, "$(name)_gpu"))
+        end
+        outs = sort(filter(f -> startswith(f, "$(name)_cpu") && endswith(f, ".h5"), readdir(mockDir)))
+        same = !isempty(outs) && all(outs) do f
+            a = read_all(joinpath(mockDir, f))
+            b = read_all(joinpath(mockDir, replace(f, "$(name)_cpu" => "$(name)_gpu")))
+            keys(a) == keys(b) && all(k -> a[k] == b[k], keys(a))
+        end
+        check("mock device $name: the GPU program writes the same datasets as the CPU program", same)
+        check("mock device $name: the GPU program calls the ports", Base.invokelatest(() -> gpu._MOCK_CALLS[]) > 5)
+    end
+
     # Config errors from files.
     bad1 = joinpath(dir, "bad1.yaml")
     write(bad1, "box_length: [1.0, 1.0]\ngmsh_options:\n  Mesh.MeshSizeMax: 0.1\nn_divisions: [2, 2]\n")
