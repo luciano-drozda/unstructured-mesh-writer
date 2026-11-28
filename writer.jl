@@ -33,6 +33,9 @@ Keys in the YAML file:
     stretching_symmetric  gridsplit and kuhn.   Error.
     obstacles           Error if not empty.     Optional.
     mesh_options        Error.                  Required.
+    step                Optional. Not for       Optional.
+                        equilateral.
+    hierarchy           Optional.               Optional.
     gmsh_options        Error.                  Error.
 
 A config that has mesh_options and no mesh_type is an error. An error
@@ -49,6 +52,19 @@ An obstacle record has the keys shape, center, and one more key.
 An obstacle that crosses or touches the box is an error. Two obstacles
 with overlapping bounding boxes are an error.
 
+The key step makes a backward-facing step. It has the keys length (xs)
+and height (h). The step is the block [0, xs] x [0, h] of the box. In 3-D
+the block spans the full width. The flow goes along +x. The inlet is the
+side x = 0 above the step. A step needs periodic false along x and y. The
+z direction can be periodic. The grid types need xs and h on grid lines.
+The type tetra moves xs and h to a lattice point. The change is below
+1e-10 of the box length, and the file keeps the moved values.
+The step adds two boundary markers, which continue the box sides. The
+step floor (y = h, x <= xs) has the marker 5 in 2-D and 7 in 3-D. The
+step face (x = xs, y <= h) has the marker 6 in 2-D and 8 in 3-D. The
+lowest marker wins at a shared vertex. The file gets a group domain with
+the attributes kind, step_length and step_height.
+
 Keys in mesh_options:
     mesh_size           Target edge length far from obstacles. Required.
     mesh_size_obstacle  Target edge length on obstacle boundaries.
@@ -61,9 +77,43 @@ Keys in mesh_options:
     radius_edge_bound   tetra only. Largest allowed ratio of the
                         circumradius to the shortest edge. The value
                         must be 2.0 or more. Default: 2.0.
+    min_dihedral        tetra only. Goal for the smallest dihedral angle,
+                        in degrees. Flips of faces and edges try to
+                        remove the cells below the goal. The goal is not
+                        a guarantee. The value must be in [0, 60]. The
+                        value 0 turns the flips off. Default: 10.0.
+    max_dihedral        tetra only. Goal for the largest dihedral angle,
+                        in degrees. The flips use it in the same way as
+                        min_dihedral. The goal for the smallest angle has
+                        priority. The value must be 0 or in [90, 180).
+                        The value 0 turns the goal off. Default: 0.
     smoothing_sweeps    Number of Jacobi smoothing sweeps. Default: 3.
     max_vertices        Safety limit on the vertex count.
                         Default: 2000000 for triangle, 1000000 for tetra.
+
+Keys in hierarchy (a mesh hierarchy for geometric multigrid):
+    levels              Number of levels, coarsest included. A whole
+                        number, 1 or more. Required.
+    boundary            frozen. The only value for now. The new boundary
+                        vertices are edge midpoints, so an obstacle keeps
+                        the polygon (polyhedron) of level 0.
+    max_cells           Limit on the cells of the finest level. The
+                        writer stops with an error before it refines
+                        when the estimate is above the limit.
+                        Default: 2000000.
+The mesh that the other keys describe is level 0, the coarsest mesh.
+Level k comes from k red refinements. Each triangle gives 4 triangles.
+Each tetrahedron gives 8 tetrahedra.
+The files are stem_L0.h5, stem_L1.h5, and so on, with one XDMF file
+each. Every file has the group hierarchy. A file after level 0 has the
+datasets fine_vertex_parents (n_vertices by 2) and cell_parent
+(n_cells), 0-based. The fine vertices 1 to nV are the coarse vertices.
+The midpoint of coarse edge e is fine vertex nV + e. The children of
+coarse cell k are the rows c (k - 1) + 1 to c k. The number c is 4 in
+2-D and 8 in 3-D. The writer makes no transfer operator. A tetrahedron
+gives 8 tetrahedra (Bey). The writer picks the octahedron diagonal of
+each cell with the max-min rule. It keeps the diagonal whose worst
+interior child has the best mean-ratio shape.
 
 Markers: the 2-D box sides are 1 bottom, 2 right, 3 top, 4 left. The 3-D
 box faces are 1 xmin, 2 xmax, 3 ymin, 4 ymax, 5 zmin, 6 zmax. Obstacle
@@ -73,7 +123,10 @@ shared vertex.
 
 Output: one HDF5 file and one XDMF file next to each YAML file. The
 attribute mesh_type of the HDF5 file names the cell type: triangle for
-every 2-D mesh and tetra for every 3-D mesh, as in writer.py.
+every 2-D mesh and tetra for every 3-D mesh.
+The attribute schema_version is 1: row-major (N, k)
+datasets and 0-based connectivity. It increases when a dataset layout or
+a dataset meaning changes.
 The dataset boundary/edge_markers exists for 2-D meshes only. The group
 obstacles exists only when the config has obstacles.
 
@@ -176,7 +229,7 @@ end
 # pos: length n+1 output array; pos[i] is the i-th breakpoint, 1-based
 function stretch_positions_kernel(n, ratio, symmetric, pos)
     if symmetric == 1 && n >= 2
-        # With an odd n the right half gets the extra cell, as in writer.py.
+        # With an odd n the right half gets the extra cell.
         nLeft = div(n, 2)
         nRight = n - div(n, 2)
         wSumLeft = 0.0
@@ -656,6 +709,63 @@ function point_markers_grid_3d_kernel(nx, ny, nz, ptMk)
     return nothing
 end
 
+# point_markers_3d_step_kernel(pts, n, Lx, Ly, Lz, tol, stepL, stepH, ptMk)
+#
+# Set the marker of each vertex from its coordinates. The markers are
+# 1 xmin, 2 xmax, 3 ymin, 4 ymax, 5 zmin, 6 zmax, 7 step floor and
+# 8 step face. An interior vertex gets 0. Each write replaces the
+# earlier one, and the writes go from the highest marker to the lowest.
+# The lowest marker wins at a shared vertex. A box side wins over the
+# step. The step block spans the full width along z.
+#
+# pts: vertex array with x, y, z in the columns 1 to 3
+# n: number of vertices
+# Lx: box length along x
+# Ly: box length along y
+# Lz: box length along z
+# tol: distance below which a vertex lies on a boundary
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
+# ptMk: length-n output array
+function point_markers_3d_step_kernel(pts, n, Lx, Ly, Lz, tol, stepL, stepH, ptMk)
+    for v = 1:n
+        x = pts[v, 1]
+        y = pts[v, 2]
+        z = pts[v, 3]
+        mk = 0
+        # The step first. The face (8) goes before the floor (7).
+        if stepL > 0.0
+            if abs(x - stepL) < tol && y < stepH + tol
+                mk = 8
+            end
+            if abs(y - stepH) < tol && x < stepL + tol
+                mk = 7
+            end
+        end
+        # Box sides last. Marker 1 is the last write, so it wins.
+        if abs(z - Lz) < tol
+            mk = 6
+        end
+        if abs(z) < tol
+            mk = 5
+        end
+        if abs(y - Ly) < tol
+            mk = 4
+        end
+        if abs(y) < tol
+            mk = 3
+        end
+        if abs(x - Lx) < tol
+            mk = 2
+        end
+        if abs(x) < tol
+            mk = 1
+        end
+        ptMk[v] = mk
+    end
+    return nothing
+end
+
 # ── Shared geometry kernels ───────────────────────────────────────────
 
 # signed_measure_2d_kernel(cells, pts, n, meas)
@@ -781,6 +891,40 @@ function cell_vertex_normal_3d_kernel(cells, pts, n, normal)
     return nothing
 end
 
+# triangle_angle_kernel(cells, pts, n, minAng, maxAng)
+#
+# Fill minAng and maxAng with the smallest and the largest interior angle
+# of each triangle, in degrees. The law of cosines gives each angle from
+# the squared edge lengths. The cosine falls as the angle grows, so the
+# largest cosine gives the smallest angle and the smallest cosine gives
+# the largest angle. Only two acos calls are needed per cell.
+#
+# cells: n-by-3 cell-to-vertex array
+# pts: point array, x then y
+# n: number of cells
+# minAng: length-n output array, smallest angle of each cell
+# maxAng: length-n output array, largest angle of each cell
+function triangle_angle_kernel(cells, pts, n, minAng, maxAng)
+    for c = 1:n
+        i0 = cells[c, 1]; i1 = cells[c, 2]; i2 = cells[c, 3]
+        x0 = pts[i0, 1]; y0 = pts[i0, 2]
+        x1 = pts[i1, 1]; y1 = pts[i1, 2]
+        x2 = pts[i2, 1]; y2 = pts[i2, 2]
+        # squared length of the edge opposite each vertex
+        l0 = (x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1)
+        l1 = (x0 - x2) * (x0 - x2) + (y0 - y2) * (y0 - y2)
+        l2 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0)
+        cos0 = (l1 + l2 - l0) / (2.0 * sqrt(l1 * l2))
+        cos1 = (l0 + l2 - l1) / (2.0 * sqrt(l0 * l2))
+        cos2 = (l0 + l1 - l2) / (2.0 * sqrt(l0 * l1))
+        cosMax = min(1.0, max(cos0, max(cos1, cos2)))
+        cosMin = max(-1.0, min(cos0, min(cos1, cos2)))
+        minAng[c] = 57.29577951308232 * acos(cosMax)
+        maxAng[c] = 57.29577951308232 * acos(cosMin)
+    end
+    return nothing
+end
+
 # vertex_volume_kernel(cells, cellVol, n, nPerCell, vertexVol)
 #
 # Split each cell's volume into an equal share for each of its own
@@ -826,11 +970,11 @@ end
 # ── 2-D Delaunay kernels ──────────────────────────────────────────────
 
 # size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy,
-#                      nObs, hMax, hObs, grading, h)
+#                      nObs, stepL, stepH, hMax, hObs, grading, h)
 #
 # Compute the target size at each query point. The target size is hObs
-# on an obstacle boundary. It grows with the distance to the nearest
-# obstacle boundary. It never exceeds hMax.
+# on an obstacle boundary and on the step. It grows with the distance
+# to the nearest obstacle or step. It never exceeds hMax.
 #
 # px: x coordinate of each query point
 # py: y coordinate of each query point
@@ -841,11 +985,13 @@ end
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
 # nObs: number of obstacles
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
 # hMax: target size far from obstacles
-# hObs: target size on obstacle boundaries
+# hObs: target size on obstacle boundaries and on the step
 # grading: growth of the target size per unit of distance
 # h: length-n output array
-function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, hMax, hObs, grading, h)
+function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, hMax, hObs, grading, h)
     for i = 1:n
         x = px[i]
         y = py[i]
@@ -863,6 +1009,13 @@ function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nO
                 dk = abs(sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0))
             end
             d = min(d, dk)
+        end
+        # The step block is the rectangle [0, stepL] x [0, stepH]. A query
+        # point lies outside it, so the distance uses the clipped offsets.
+        if stepL > 0.0
+            ox = max(x - stepL, 0.0)
+            oy = max(y - stepH, 0.0)
+            d = min(d, sqrt(ox * ox + oy * oy))
         end
         h[i] = min(hMax, hObs + grading * d)
     end
@@ -904,6 +1057,65 @@ function box_side_vertices_kernel(nx, ny, px, py, vx, vy)
         idx = 2 * nx + ny + j
         vx[idx] = px[1]
         vy[idx] = py[ny - j + 2]
+    end
+    return nothing
+end
+
+# step_loop_vertices_kernel(Lx, Ly, stepL, stepH, nb, nr, nt, nl, nf, nh, vx, vy)
+#
+# Fill the vertices on the six sides of a box with a step. The order is
+# counterclockwise. It starts at the foot of the step face, (stepL, 0).
+# Each corner belongs to the side that starts at that corner. The sides
+# are the bottom, the right side, the top, the left side above the
+# step, the step floor and the step face. Each side has equal spacing.
+#
+# Lx: box length along x
+# Ly: box length along y
+# stepL: length of the step block along x
+# stepH: height of the step block along y
+# nb: number of segments on the bottom side, from x = stepL to x = Lx
+# nr: number of segments on the right side
+# nt: number of segments on the top side
+# nl: number of segments on the left side, from y = Ly to y = stepH
+# nf: number of segments on the step floor
+# nh: number of segments on the step face
+# vx: output array for the x coordinates
+# vy: output array for the y coordinates
+function step_loop_vertices_kernel(Lx, Ly, stepL, stepH, nb, nr, nt, nl, nf, nh, vx, vy)
+    # bottom side, from left to right
+    for i = 1:nb
+        vx[i] = stepL + (Lx - stepL) * (i - 1) / nb
+        vy[i] = 0.0
+    end
+    # right side, from bottom to top
+    for j = 1:nr
+        idx = nb + j
+        vx[idx] = Lx
+        vy[idx] = Ly * (j - 1) / nr
+    end
+    # top side, from right to left
+    for i = 1:nt
+        idx = nb + nr + i
+        vx[idx] = Lx - Lx * (i - 1) / nt
+        vy[idx] = Ly
+    end
+    # left side, from top down to the step height
+    for j = 1:nl
+        idx = nb + nr + nt + j
+        vx[idx] = 0.0
+        vy[idx] = Ly - (Ly - stepH) * (j - 1) / nl
+    end
+    # step floor, from left to right
+    for i = 1:nf
+        idx = nb + nr + nt + nl + i
+        vx[idx] = stepL * (i - 1) / nf
+        vy[idx] = stepH
+    end
+    # step face, from the floor down to the bottom
+    for j = 1:nh
+        idx = nb + nr + nt + nl + nf + j
+        vx[idx] = stepL
+        vy[idx] = stepH - stepH * (j - 1) / nh
     end
     return nothing
 end
@@ -1089,14 +1301,14 @@ function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obs
 end
 
 # point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx,
-#                                obsCy, obsHx, obsHy, nObs, ptMk)
+#                                obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
 #
 # Set the marker of each vertex from its coordinates. The markers are
-# 1 bottom, 2 right, 3 top, 4 left, and 10 + i for obstacle number i,
-# counted from 0. An interior vertex gets 0. Each write replaces the
-# earlier one, and the writes go from the highest marker to the lowest.
-# The lowest marker wins at a shared vertex, and a box side wins over
-# an obstacle.
+# 1 bottom, 2 right, 3 top, 4 left, 5 step floor and 6 step face.
+# Obstacle number i, counted from 0, has the marker 10 + i. An interior
+# vertex gets 0. Each write replaces the earlier one, and the writes go from
+# the highest marker to the lowest. The lowest marker wins at a shared
+# vertex. A step wins over an obstacle, and a box side wins over a step.
 #
 # pts: vertex array with x in column 1 and y in column 2
 # n: number of vertices
@@ -1109,8 +1321,10 @@ end
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
 # nObs: number of obstacles
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
 # ptMk: length-n output array
-function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, ptMk)
+function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
     for v = 1:n
         x = pts[v, 1]
         y = pts[v, 2]
@@ -1127,6 +1341,15 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
             end
             if val < tol
                 mk = 9 + i
+            end
+        end
+        # The step after the obstacles. The face (6) goes before the floor (5).
+        if stepL > 0.0
+            if abs(x - stepL) < tol && y < stepH + tol
+                mk = 6
+            end
+            if abs(y - stepH) < tol && x < stepL + tol
+                mk = 5
             end
         end
         # Box sides last. Marker 1 is the last write, so it wins.
@@ -1148,7 +1371,8 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
 end
 
 # edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol,
-#                               obsKind, obsCx, obsCy, obsHx, obsHy, nObs, edgeMk)
+#                               obsKind, obsCx, obsCy, obsHx, obsHy, nObs,
+#                               stepL, stepH, edgeMk)
 #
 # Set the marker of each boundary edge. An edge gets the marker of an
 # entity when both of its end vertices lie on that entity. The order of
@@ -1168,8 +1392,10 @@ end
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
 # nObs: number of obstacles
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
 # edgeMk: length-nEdges output array
-function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, edgeMk)
+function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
     for e = 1:nEdges
         u = edges[e, 1]
         w = edges[e, 2]
@@ -1197,6 +1423,15 @@ function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, o
                     mk = 9 + i
                 end
             end
+            # The step after the obstacles. Both end vertices must lie on it.
+            if stepL > 0.0
+                if max(abs(xu - stepL), abs(xw - stepL)) < tol && max(yu, yw) < stepH + tol
+                    mk = 6
+                end
+                if max(abs(yu - stepH), abs(yw - stepH)) < tol && max(xu, xw) < stepL + tol
+                    mk = 5
+                end
+            end
             if max(abs(xu), abs(xw)) < tol
                 mk = 4
             end
@@ -1218,11 +1453,12 @@ end
 # ── 3-D Delaunay kernels ──────────────────────────────────────────────
 
 # size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz,
-#                      obsHx, obsHy, obsHz, nObs, hMax, hObs, grading, h)
+#                      obsHx, obsHy, obsHz, nObs, stepL, stepH,
+#                      hMax, hObs, grading, h)
 #
 # Compute the target size at each query point. The target size is hObs
-# on an obstacle surface. It grows with the distance to the nearest
-# obstacle surface. It never exceeds hMax.
+# on an obstacle surface and on the step. It grows with the distance to
+# the nearest obstacle or step. It never exceeds hMax.
 #
 # px: x coordinate of each query point
 # py: y coordinate of each query point
@@ -1236,11 +1472,13 @@ end
 # obsHy: radius of a sphere, or half the y extent of a box
 # obsHz: radius of a sphere, or half the z extent of a box
 # nObs: number of obstacles
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
 # hMax: target size far from obstacles
-# hObs: target size on obstacle surfaces
+# hObs: target size on obstacle surfaces and on the step
 # grading: growth of the target size per unit of distance
 # h: length-n output array
-function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz, nObs, hMax, hObs, grading, h)
+function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz, nObs, stepL, stepH, hMax, hObs, grading, h)
     for i = 1:n
         x = px[i]
         y = py[i]
@@ -1262,6 +1500,13 @@ function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx
                 dk = abs(sqrt(ox * ox + oy * oy + oz * oz) + min(max(max(qx, qy), qz), 0.0))
             end
             d = min(d, dk)
+        end
+        # The step block is [0, stepL] x [0, stepH] x all z. A query point
+        # lies outside it, so the distance uses the clipped offsets.
+        if stepL > 0.0
+            sx = max(x - stepL, 0.0)
+            sy = max(y - stepH, 0.0)
+            d = min(d, sqrt(sx * sx + sy * sy))
         end
         h[i] = min(hMax, hObs + grading * d)
     end
@@ -1704,6 +1949,223 @@ function tet_dihedral_kernel(cells, pts, n, minD, maxD)
         cmin = min(min(min(d12, d13), min(d14, d23)), min(d24, d34))
         minD[c] = acos(min(max(cmax, -1.0), 1.0))
         maxD[c] = acos(min(max(cmin, -1.0), 1.0))
+    end
+    return nothing
+end
+
+# group_extrema_kernel(vals, idx, start, count, nG, outMin, outMax, outSum)
+#
+# Reduce each group of numbers to its smallest value, its largest value
+# and its sum. Group g holds the numbers vals[idx[k]], with k from
+# start[g] up to start[g] + count[g] - 1. Each group has at least one
+# member. The groups are independent of each other.
+#
+# vals: array of numbers
+# idx: list of positions in vals, group after group
+# start: length-nG array, position in idx of the first member of each group
+# count: length-nG array, number of members of each group
+# nG: number of groups
+# outMin: length-nG output array for the smallest value of each group
+# outMax: length-nG output array for the largest value of each group
+# outSum: length-nG output array for the sum of each group
+function group_extrema_kernel(vals, idx, start, count, nG, outMin, outMax, outSum)
+    for g = 1:nG
+        k0 = start[g]
+        j0 = idx[k0]
+        lo = vals[j0]
+        hi = vals[j0]
+        total = 0.0
+        # running reduction over the members of one group, carried
+        # between the inner iterations
+        for k = k0:k0 + count[g] - 1
+            j = idx[k]
+            v = vals[j]
+            lo = min(lo, v)
+            hi = max(hi, v)
+            total += v
+        end
+        outMin[g] = lo
+        outMax[g] = hi
+        outSum[g] = total
+    end
+    return nothing
+end
+
+# edge_midpoint_kernel(pts, edges, nV, nE, nd, out)
+#
+# Write the midpoint of every edge into out. The midpoint of edge e goes
+# to row nV + e. The rows 1 to nV of out stay as the caller set them.
+#
+# pts: vertex array with nd columns
+# edges: nE-by-2 edge-to-vertex array, 1-based
+# nV: number of vertices in pts
+# nE: number of edges
+# nd: number of columns of pts, 2 or 3
+# out: (nV + nE)-by-nd output array
+function edge_midpoint_kernel(pts, edges, nV, nE, nd, out)
+    # One fused loop over the edges and the columns.
+    for idx = 1:nE * nd
+        e = div(idx - 1, nd) + 1
+        d = mod(idx - 1, nd) + 1
+        a = edges[e, 1]
+        b = edges[e, 2]
+        out[nV + e, d] = 0.5 * (pts[a, d] + pts[b, d])
+    end
+    return nothing
+end
+
+# refine_triangles_2d_kernel(cells, c2e, nV, nCells, out)
+#
+# Split each triangle into 4 triangles. Three corner triangles and one
+# center triangle make the children. The children of cell k are the rows
+# 4k-3 to 4k of out. A midpoint has the vertex number nV + 1 + c2e[k, j],
+# where c2e holds 0-based edge numbers. The local edges 1, 2 and 3 join
+# the local vertices (1, 2), (1, 3) and (2, 3).
+#
+# cells: nCells-by-3 cell-to-vertex array, 1-based
+# c2e: nCells-by-3 cell-to-edge array, 0-based
+# nV: number of vertices of the coarse mesh
+# nCells: number of coarse cells
+# out: 4 nCells-by-3 output array
+function refine_triangles_2d_kernel(cells, c2e, nV, nCells, out)
+    for k = 1:nCells
+        a = cells[k, 1]
+        b = cells[k, 2]
+        c = cells[k, 3]
+        mab = nV + 1 + c2e[k, 1]
+        mac = nV + 1 + c2e[k, 2]
+        mbc = nV + 1 + c2e[k, 3]
+        r = 4 * (k - 1)
+        # corner at a
+        out[r + 1, 1] = a
+        out[r + 1, 2] = mab
+        out[r + 1, 3] = mac
+        # corner at b
+        out[r + 2, 1] = mab
+        out[r + 2, 2] = b
+        out[r + 2, 3] = mbc
+        # corner at c
+        out[r + 3, 1] = mac
+        out[r + 3, 2] = mbc
+        out[r + 3, 3] = c
+        # center
+        out[r + 4, 1] = mab
+        out[r + 4, 2] = mbc
+        out[r + 4, 3] = mac
+    end
+    return nothing
+end
+
+# tet_shape_kernel(cells, pts, n, out)
+#
+# Write the cube of the mean-ratio shape measure of each tetrahedron.
+# The measure is 12 (3 V)^(2/3) divided by the sum of the squared edge
+# lengths. It is 1 for a regular tetrahedron and goes to 0 for a sliver.
+# The cube is 432 D^2 / S^3. D is the determinant of the 3 edge vectors
+# from vertex 1. S is the sum of the 6 squared edge lengths. The cube
+# keeps the order of the measure and needs no fractional power. The sign
+# of D does not matter.
+#
+# cells: n-by-4 cell-to-vertex array, 1-based
+# pts: vertex array with x, y, z in columns 1 to 3
+# n: number of cells
+# out: length-n output array
+function tet_shape_kernel(cells, pts, n, out)
+    for c = 1:n
+        a = cells[c, 1]
+        b = cells[c, 2]
+        d = cells[c, 3]
+        e = cells[c, 4]
+        # edge vectors from vertex 1
+        ux = pts[b, 1] - pts[a, 1]
+        uy = pts[b, 2] - pts[a, 2]
+        uz = pts[b, 3] - pts[a, 3]
+        vx = pts[d, 1] - pts[a, 1]
+        vy = pts[d, 2] - pts[a, 2]
+        vz = pts[d, 3] - pts[a, 3]
+        wx = pts[e, 1] - pts[a, 1]
+        wy = pts[e, 2] - pts[a, 2]
+        wz = pts[e, 3] - pts[a, 3]
+        det = ux * (vy * wz - vz * wy) - uy * (vx * wz - vz * wx) + uz * (vx * wy - vy * wx)
+        # sum of the 6 squared edge lengths
+        s = ux * ux + uy * uy + uz * uz
+        s += vx * vx + vy * vy + vz * vz
+        s += wx * wx + wy * wy + wz * wz
+        s += (vx - ux) * (vx - ux) + (vy - uy) * (vy - uy) + (vz - uz) * (vz - uz)
+        s += (wx - ux) * (wx - ux) + (wy - uy) * (wy - uy) + (wz - uz) * (wz - uz)
+        s += (wx - vx) * (wx - vx) + (wy - vy) * (wy - vy) + (wz - vz) * (wz - vz)
+        out[c] = 432.0 * det * det / (s * s * s)
+    end
+    return nothing
+end
+
+# refine_tets_3d_kernel(cells, c2e, bey, dgSel, nV, nCells, out)
+#
+# Split each tetrahedron into 8 tetrahedra (the method of Bey). Four
+# corner children keep one vertex of the parent each. An octahedron stays
+# between them. The diagonal dgSel[k] cuts it into 4 children. The
+# children of cell k are the rows 8k-7 to 8k of out. The table bey holds
+# a code for each vertex of each child. The codes 1 to 4 are the vertices
+# of the parent. The codes 5 to 10 are the midpoints of the local edges 1
+# to 6. A midpoint has the vertex number nV + 1 + c2e[k, code - 4].
+# The orientation of a child is not fixed here.
+#
+# cells: nCells-by-4 cell-to-vertex array, 1-based
+# c2e: nCells-by-6 cell-to-edge array, 0-based
+# bey: 3-by-8-by-4 table of codes (diagonal, child, vertex)
+# dgSel: diagonal (1, 2 or 3) of each cell
+# nV: number of vertices of the coarse mesh
+# nCells: number of coarse cells
+# out: 8 nCells-by-4 output array
+function refine_tets_3d_kernel(cells, c2e, bey, dgSel, nV, nCells, out)
+    # One fused loop over the cells, the 8 children and the 4 vertices.
+    for idx = 1:nCells * 32
+        k = div(idx - 1, 32) + 1
+        r = mod(idx - 1, 32)
+        j = div(r, 4) + 1
+        i = mod(r, 4) + 1
+        dg = dgSel[k]
+        code = bey[dg, j, i]
+        # 0 for a vertex code, 1 for a midpoint code
+        isMid = min(div(code - 1, 4), 1)
+        cv = min(code, 4)
+        cm = max(code - 4, 1)
+        va = cells[k, cv]
+        me = c2e[k, cm]
+        out[8 * (k - 1) + j, i] = (1 - isMid) * va + isMid * (nV + 1 + me)
+    end
+    return nothing
+end
+
+# diagonal_choice_kernel(eta1, eta2, eta3, nCells, dgSel)
+#
+# Choose the diagonal of each octahedron by the max-min rule. For each
+# diagonal, take the smallest shape value of the 4 interior children.
+# Keep the diagonal with the largest of these values. A tie goes to the
+# lowest diagonal number.
+#
+# eta1: shape values of the 8 children of each cell, for diagonal 1
+# eta2: the same for diagonal 2
+# eta3: the same for diagonal 3
+# nCells: number of coarse cells
+# dgSel: length-nCells output array with the chosen diagonal
+function diagonal_choice_kernel(eta1, eta2, eta3, nCells, dgSel)
+    for k = 1:nCells
+        r = 8 * (k - 1)
+        # the children 5 to 8 are the interior children
+        w1 = min(min(eta1[r + 5], eta1[r + 6]), min(eta1[r + 7], eta1[r + 8]))
+        w2 = min(min(eta2[r + 5], eta2[r + 6]), min(eta2[r + 7], eta2[r + 8]))
+        w3 = min(min(eta3[r + 5], eta3[r + 6]), min(eta3[r + 7], eta3[r + 8]))
+        best = 1
+        wBest = w1
+        if w2 > wBest
+            best = 2
+            wBest = w2
+        end
+        if w3 > wBest
+            best = 3
+        end
+        dgSel[k] = best
     end
     return nothing
 end
@@ -2306,6 +2768,8 @@ function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        stepL = Ref{Float64}(0.0),
+        stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
         ratioBound = Ref{Float64}(1.0),
         doBad = Ref{Bool}(false),
@@ -2715,7 +3179,7 @@ end
 function _bad_cells2!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccx, M.ccy, M.ccR)
     size_field_2d_kernel(M.ccx, M.ccy, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsHx[], M.obsHy[],
-                         M.nObs[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+                         M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
     cell_quality_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     for k in 1:n
@@ -3058,7 +3522,7 @@ end
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
-function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64)
+function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing)
     isempty(obstacles) && return
     lo = Vector{Vector{Float64}}()
     hi = Vector{Vector{Float64}}()
@@ -3097,6 +3561,17 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             error("obstacles $(i-1) and $(j-1): the bounding boxes overlap")
         elseif separation < hObs
             _log(logBuf, "  [warn] obstacles $(i-1) and $(j-1): the gap is smaller than mesh_size_obstacle")
+        end
+    end
+    # The step block [0, length] x [0, height] is one more bounding box.
+    if step !== nothing
+        for i in 1:n
+            separation = max(lo[i][1] - step.length, lo[i][2] - step.height)
+            if separation <= 0
+                error("obstacle $(i-1): the bounding box overlaps or touches the step")
+            elseif separation < hObs
+                _log(logBuf, "  [warn] obstacle $(i-1): the gap to the step is smaller than mesh_size_obstacle")
+            end
         end
     end
 end
@@ -3140,14 +3615,24 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
                              obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64},
                              obsHx::Vector{Float64}, obsHy::Vector{Float64},
                              hMax::Float64, hObs::Float64, grading::Float64,
-                             minAngle::Float64, sweeps::Int, maxVertices::Int)
+                             minAngle::Float64, sweeps::Int, maxVertices::Int,
+                             stepL::Float64 = 0.0, stepH::Float64 = 0.0)
     nObs = length(obsKind)
-    hObsUsed = nObs == 0 ? hMax : hObs
+    hasStep = stepL > 0.0
+    hasStep && (perX || perY) && error("internal error: a step needs a domain that is not periodic along x and y")
+    hObsUsed = (nObs == 0 && !hasStep) ? hMax : hObs
 
     # ---- Count the boundary vertices.
     nx = max(1, ceil(Int, Lx / hMax))
     ny = max(1, ceil(Int, Ly / hMax))
     nBox = 2 * nx + 2 * ny
+    # A box with a step has six sides. The right side and the top side keep
+    # the counts ny and nx.
+    nsb = hasStep ? max(1, ceil(Int, (Lx - stepL) / hMax)) : 0
+    nsl = hasStep ? max(1, ceil(Int, (Ly - stepH) / hMax)) : 0
+    nsf = hasStep ? max(1, ceil(Int, stepL / hMax)) : 0
+    nsh = hasStep ? max(1, ceil(Int, stepH / hMax)) : 0
+    hasStep && (nBox = nsb + ny + nx + nsl + nsf + nsh)
     nPer = zeros(Int, nObs)
     mxs = zeros(Int, nObs)
     mys = zeros(Int, nObs)
@@ -3175,7 +3660,11 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     end
     bx = zeros(Float64, nBnd)
     by = zeros(Float64, nBnd)
-    box_side_vertices_kernel(nx, ny, px, py, bx, by)
+    if hasStep
+        step_loop_vertices_kernel(Lx, Ly, stepL, stepH, nsb, ny, nx, nsl, nsf, nsh, bx, by)
+    else
+        box_side_vertices_kernel(nx, ny, px, py, bx, by)
+    end
     offset = nBox
     for k in 1:nObs
         if obsKind[k] == 1
@@ -3191,6 +3680,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsHx[] = obsHx; M.obsHy[] = obsHy
     M.nObs[] = nObs
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading
+    M.stepL[] = stepL; M.stepH[] = stepH
     M.ratioBound[] = 1.0 / (2.0 * sind(minAngle))
     ccx = 0.5 * Lx
     ccy = 0.5 * Ly
@@ -3214,6 +3704,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
         a = 3 + k
         b = 3 + (k == nBox ? 1 : k + 1)
         axis = (k <= nx || (k > nx + ny && k <= 2 * nx + ny)) ? 1 : 2
+        # In a box with a step the sides have other counts. A horizontal
+        # side has equal y at its two ends.
+        hasStep && (axis = abs(by[k] - by[k == nBox ? 1 : k + 1]) <= 1.0e-12 * Ly ? 1 : 2)
         _add_segment2!(M, a, b, 0, axis)
     end
     if perY
@@ -3297,7 +3790,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     end
     tol = 1.0e-9 * max(Lx, Ly)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
 
     # ---- Smooth the interior vertices with Jacobi sweeps. A sweep stays
     # only when no cell flips and the worst radius-edge ratio does not grow.
@@ -3337,7 +3830,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
 
     # ---- Edge markers.
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
 
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = sweepsDone)
@@ -3426,6 +3919,8 @@ function _new_mesher3(capV::Int, capC::Int, capS::Int, capSF::Int, maxVertices::
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        stepL = Ref{Float64}(0.0),
+        stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
         ratioBound = Ref{Float64}(2.0),
         doBad = Ref{Bool}(false),
@@ -4421,6 +4916,88 @@ function _build_box_plc3!(M::NamedTuple, lo::NTuple{3,Float64}, delta::NTuple{3,
     return hi
 end
 
+# Return the number of cells and the cell width of one piece of a lattice
+# axis. The piece has the length len. The width is a multiple of qLat, so
+# that every lattice coordinate is exact.
+function _lattice_piece3(len::Float64, hMax::Float64, qLat::Float64)
+    n = max(1, ceil(Int, len / hMax))
+    return n, round(len / n / qLat) * qLat
+end
+
+# Build the lattice coordinates of a box with a step. Each axis has the
+# coordinate array X, Y or Z. The step corner lies on the lattice. Return
+# the three arrays and the lattice indices ix0 and jy0 of the corner. The
+# box size changes by less than 1e-11 of its length.
+function _step_lattice3(qLat::Float64, L::NTuple{3,Float64}, xs::Float64, h::Float64, hMax::Float64)
+    nx1, dx1 = _lattice_piece3(xs, hMax, qLat)
+    xsq = nx1 * dx1
+    nx2, dx2 = _lattice_piece3(L[1] - xsq, hMax, qLat)
+    ny1, dy1 = _lattice_piece3(h, hMax, qLat)
+    hq = ny1 * dy1
+    ny2, dy2 = _lattice_piece3(L[2] - hq, hMax, qLat)
+    nz, dz = _lattice_piece3(L[3], hMax, qLat)
+    X = vcat([i * dx1 for i in 0:nx1], [xsq + k * dx2 for k in 1:nx2])
+    Y = vcat([j * dy1 for j in 0:ny1], [hq + k * dy2 for k in 1:ny2])
+    Z = [k * dz for k in 0:nz]
+    return X, Y, Z, nx1, ny1
+end
+
+# Build the vertices, the facets, and the segments of a box with a step.
+# The domain is the box minus the block [0, xs] x [0, h] x all z. The
+# lattice has the coordinates X, Y and Z. The corner of the step has the
+# lattice indices ix0 and jy0. The boundary has 10 rectangular facets. The
+# front and the back each have 2 facets, because an L shape is not
+# convex. The labels are 1 to 6 for the box sides, 7 for the step floor
+# and 8 for the step face. A vertex gets the lowest label of the facets
+# that it lies on. The function does not insert the vertices into the
+# 3-D triangulation.
+function _build_step_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}, Z::Vector{Float64}, ix0::Int, jy0::Int)
+    nn = (length(X) - 1, length(Y) - 1, length(Z) - 1)
+    ax = (X, Y, Z)
+    NX, NY, NZ = nn
+    # One facet: the normal axis a, its lattice index ia, the ranges b0:b1
+    # and c0:c1 along the two other axes, and the label.
+    facets = [(1, 0, jy0, NY, 0, NZ, 1),       # xmin, above the step
+              (1, NX, 0, NY, 0, NZ, 2),        # xmax
+              (2, 0, ix0, NX, 0, NZ, 3),       # ymin, behind the step
+              (2, NY, 0, NX, 0, NZ, 4),        # ymax
+              (3, 0, ix0, NX, 0, NY, 5),       # zmin, rectangle behind the step
+              (3, 0, 0, ix0, jy0, NY, 5),      # zmin, rectangle above the step
+              (3, NZ, ix0, NX, 0, NY, 6),      # zmax, rectangle behind the step
+              (3, NZ, 0, ix0, jy0, NY, 6),     # zmax, rectangle above the step
+              (2, jy0, 0, ix0, 0, NZ, 7),      # step floor
+              (1, ix0, 0, jy0, 0, NZ, 8)]      # step face
+    function lattice_index(a::Int, ia::Int, ib::Int, ic::Int)
+        b, c = _plane_axes(a)
+        idx = [0, 0, 0]
+        idx[a] = ia; idx[b] = ib; idx[c] = ic
+        return (idx[1], idx[2], idx[3])
+    end
+    # The label of a lattice point is the lowest label of its facets.
+    label = Dict{NTuple{3,Int},Int}()
+    for (a, ia, b0, b1, c0, c1, lab) in facets
+        for ic in c0:c1, ib in b0:b1
+            key = lattice_index(a, ia, ib, ic)
+            label[key] = min(get(label, key, typemax(Int)), lab)
+        end
+    end
+    lattice = Dict{NTuple{3,Int},Int}()
+    for key in sort(collect(keys(label)))
+        lattice[key] = _add_vertex3!(M, X[key[1] + 1], Y[key[2] + 1], Z[key[3] + 1], label[key], 0)
+    end
+    for (a, ia, b0, b1, c0, c1, lab) in facets
+        fid = _add_facet3!(M, lab, a)
+        tris = NTuple{3,Int}[]
+        vid(ib, ic) = lattice[lattice_index(a, ia, ib, ic)]
+        for jc in c0:c1 - 1, ib in b0:b1 - 1
+            push!(tris, (vid(ib, jc), vid(ib + 1, jc), vid(ib + 1, jc + 1)))
+            push!(tris, (vid(ib, jc), vid(ib + 1, jc + 1), vid(ib, jc + 1)))
+        end
+        _facet_build3!(M, fid, tris)
+    end
+    return nothing
+end
+
 # Build an icosphere with the given number of subdivisions. Return the
 # direction vectors of the vertices (n-by-3) and the triangles.
 function _icosphere3(level::Int)
@@ -4508,25 +5085,39 @@ function _build_sphere_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float6
     return nothing
 end
 
-# Link the opposite faces and the box edges of the outer box that mirror
-# each other. The outer box facets have the numbers 1 to 6. Each
-# periodic axis links the two faces that are normal to it. Segments on
-# the box edges that map onto each other form a group.
-function _setup_periodic3!(M::NamedTuple, lo::NTuple{3,Float64}, hi::NTuple{3,Float64}, per::NTuple{3,Bool})
-    for a in 1:3
-        per[a] || continue
-        f0 = 2 * (a - 1) + 1
-        f1 = f0 + 1
-        M.facMate[f0] = f1; M.facMate[f1] = f0
-        M.facMateAxis[f0] = a; M.facMateAxis[f1] = a
-        M.facMateCoord[f0] = hi[a]; M.facMateCoord[f1] = lo[a]
+# Link the opposite faces and the box edges of the outer boundary that
+# mirror each other. A plain box has the outer facets 1 to 6. Each
+# periodic axis links the two faces that are normal to it. A box with a
+# step (withStep true) has the outer facets 1 to 10, and only the axis z
+# can be periodic. The facets 5 and 6 at z = lo link to the facets 7 and 8
+# at z = hi. Segments on the outer edges that map onto each other form a
+# group.
+function _setup_periodic3!(M::NamedTuple, lo::NTuple{3,Float64}, hi::NTuple{3,Float64}, per::NTuple{3,Bool}, withStep::Bool = false)
+    nOuter = withStep ? 10 : 6
+    if withStep
+        if per[3]
+            for (f0, f1) in ((5, 7), (6, 8))
+                M.facMate[f0] = f1; M.facMate[f1] = f0
+                M.facMateAxis[f0] = 3; M.facMateAxis[f1] = 3
+                M.facMateCoord[f0] = hi[3]; M.facMateCoord[f1] = lo[3]
+            end
+        end
+    else
+        for a in 1:3
+            per[a] || continue
+            f0 = 2 * (a - 1) + 1
+            f1 = f0 + 1
+            M.facMate[f0] = f1; M.facMate[f1] = f0
+            M.facMateAxis[f0] = a; M.facMateAxis[f1] = a
+            M.facMateCoord[f0] = hi[a]; M.facMateCoord[f1] = lo[a]
+        end
     end
     keyOf = Dict{NTuple{5,Float64},Int}()
     empty!(M.groups)
     for s in 1:M.nS[]
         ax = M.segAxis[s]
         ax == 0 && continue
-        (M.segFac[][s, 1] in 1:6 && M.segFac[][s, 2] in 1:6) || continue
+        (M.segFac[][s, 1] in 1:nOuter && M.segFac[][s, 2] in 1:nOuter) || continue
         a = M.segV[][s, 1]; b = M.segV[][s, 2]
         pa = (M.vx[a], M.vy[a], M.vz[a])
         pb = (M.vx[b], M.vy[b], M.vz[b])
@@ -4613,7 +5204,7 @@ end
 function _bad_cells3!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccx, M.ccy, M.ccz, M.ccR)
     size_field_3d_kernel(M.ccx, M.ccy, M.ccz, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsCz[],
-                         M.obsHx[], M.obsHy[], M.obsHz[], M.nObs[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+                         M.obsHx[], M.obsHy[], M.obsHz[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
     cell_quality_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     for k in 1:n
@@ -5050,7 +5641,7 @@ end
 # Check the mesh_options record. Set the defaults. Return a NamedTuple.
 function _resolve_mesh_options3(raw)
     raw isa AbstractDict || error("'mesh_options' must be a mapping")
-    known = ("mesh_size", "mesh_size_obstacle", "grading", "radius_edge_bound", "smoothing_sweeps", "max_vertices")
+    known = ("mesh_size", "mesh_size_obstacle", "grading", "radius_edge_bound", "smoothing_sweeps", "max_vertices", "min_dihedral", "max_dihedral")
     for k in keys(raw)
         k in known || error("mesh_options: unknown key '$k'. Valid keys: $(join(known, ", "))")
     end
@@ -5072,14 +5663,19 @@ function _resolve_mesh_options3(raw)
     (sweeps >= 0 && sweeps == floor(sweeps)) || error("mesh_options['smoothing_sweeps'] must be a whole number, 0 or more")
     maxVertices = num("max_vertices", 1000000)
     (maxVertices >= 100 && maxVertices == floor(maxVertices)) || error("mesh_options['max_vertices'] must be a whole number, 100 or more")
+    minDihedral = num("min_dihedral", 10.0)
+    (minDihedral >= 0 && minDihedral <= 60) || error("mesh_options['min_dihedral'] must be in [0, 60]")
+    maxDihedral = num("max_dihedral", 0.0)
+    (maxDihedral == 0 || (maxDihedral >= 90 && maxDihedral < 180)) || error("mesh_options['max_dihedral'] must be 0 (off) or in [90, 180)")
     return (meshSize = meshSize, meshSizeObstacle = meshSizeObs, grading = grading,
-            radiusEdgeBound = bound, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices))
+            radiusEdgeBound = bound, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices),
+            minDihedral = minDihedral, maxDihedral = maxDihedral)
 end
 
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
-function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64)
+function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing)
     isempty(obstacles) && return
     lo = Vector{Vector{Float64}}()
     hi = Vector{Vector{Float64}}()
@@ -5118,6 +5714,18 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             error("obstacles $(i-1) and $(j-1): the bounding boxes overlap")
         elseif separation < hObs
             _log(logBuf, "  [warn] obstacles $(i-1) and $(j-1): the gap is smaller than mesh_size_obstacle")
+        end
+    end
+    # The step block [0, length] x [0, height] x all z is one more bounding
+    # box. It spans the full width, so only x and y can separate it.
+    if step !== nothing
+        for i in 1:n
+            separation = max(lo[i][1] - step.length, lo[i][2] - step.height)
+            if separation <= 0
+                error("obstacle $(i-1): the bounding box overlaps or touches the step")
+            elseif separation < hObs
+                _log(logBuf, "  [warn] obstacle $(i-1): the gap to the step is smaller than mesh_size_obstacle")
+            end
         end
     end
 end
@@ -5191,14 +5799,297 @@ function _max_ratio3(pts::Matrix{Float64}, cells::Matrix{Int})
 end
 
 # Return the smallest and the largest dihedral angle of all cells, in
-# degrees, and the number of cells with a dihedral angle below 10 degrees.
-function _dihedral_stats3(pts::Matrix{Float64}, cells::Matrix{Int})
+# degrees. Also return the number of cells with a dihedral angle below
+# goalRad. The goal is in radians.
+function _dihedral_stats3(pts::Matrix{Float64}, cells::Matrix{Int}, goalRad::Float64, goalMaxRad::Float64 = Inf)
     m = size(cells, 1)
     minD = zeros(Float64, m)
     maxD = zeros(Float64, m)
     tet_dihedral_kernel(cells, pts, m, minD, maxD)
-    nLow = count(<(deg2rad(10.0)), minD)
-    return rad2deg(minimum(minD)), rad2deg(maximum(maxD)), nLow
+    nLow = count(<(goalRad), minD)
+    nHigh = count(>(goalMaxRad), maxD)
+    return rad2deg(minimum(minD)), rad2deg(maximum(maxD)), nLow, nHigh
+end
+
+# Compute four numbers for each tetrahedron: the smallest and the largest
+# dihedral angle in radians, the signed volume, and the radius-edge ratio.
+# The function calls the kernels that the writer uses everywhere.
+function _cell_numbers3(pts::Matrix{Float64}, cells::Matrix{Int})
+    n = size(cells, 1)
+    minD = zeros(Float64, n)
+    maxD = zeros(Float64, n)
+    vol = zeros(Float64, n)
+    tet_dihedral_kernel(cells, pts, n, minD, maxD)
+    signed_measure_3d_kernel(cells, pts, n, vol)
+    ids = collect(1:n)
+    vx = pts[:, 1]; vy = pts[:, 2]; vz = pts[:, 3]
+    ccx = zeros(Float64, n); ccy = zeros(Float64, n); ccz = zeros(Float64, n); ccR = zeros(Float64, n)
+    cell_circumcenter_3d_kernel(cells, vx, vy, vz, ids, n, ccx, ccy, ccz, ccR)
+    ratio = zeros(Float64, n)
+    sizeRatio = zeros(Float64, n)
+    cell_quality_3d_kernel(cells, vx, vy, vz, ids, n, ccR, ones(Float64, n), ratio, sizeRatio)
+    return minD, maxD, vol, ratio
+end
+
+# Pack the three vertex numbers of a face into one integer. The integer
+# does not depend on the order of the numbers. Each number must be below 2^21.
+function _face_key3(a::Int, b::Int, c::Int)
+    lo = min(a, min(b, c))
+    hi = max(a, max(b, c))
+    mid = a + b + c - lo - hi
+    return (lo << 42) | (mid << 21) | hi
+end
+
+# Return the neighbor array of a cell list. Entry [c, f] is the cell on the
+# other side of local face f of cell c. It is 0 for a boundary face.
+function _cell_neighbors3(cells::Matrix{Int})
+    n = size(cells, 1)
+    keys = Vector{Int}(undef, 4 * n)
+    for c in 1:n, f in 1:4
+        fv = _face3(f)
+        keys[4 * (c - 1) + f] = _face_key3(cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]])
+    end
+    perm = sortperm(keys)
+    nbr = zeros(Int, n, 4)
+    j = 1
+    while j < 4 * n
+        if keys[perm[j]] == keys[perm[j + 1]]
+            p = perm[j]; q = perm[j + 1]
+            cp = div(p - 1, 4) + 1; fp = mod(p - 1, 4) + 1
+            cq = div(q - 1, 4) + 1; fq = mod(q - 1, 4) + 1
+            nbr[cp, fp] = cq
+            nbr[cq, fq] = cp
+            j += 2
+        else
+            j += 1
+        end
+    end
+    return nbr
+end
+
+# Walk around the edge between local vertices i and j of cell c. Return
+# the cells around the edge when they form a closed ring of exactly 3
+# cells. Otherwise return an empty list. A boundary face or a longer ring
+# gives an empty list.
+function _edge_ring3(cells::Matrix{Int}, nbr::Matrix{Int}, c::Int, i::Int, j::Int)
+    u = cells[c, i]; w = cells[c, j]
+    keep = 0; leave = 0
+    for t in 1:4
+        (t == i || t == j) && continue
+        keep == 0 ? (keep = cells[c, t]) : (leave = cells[c, t])
+    end
+    ring = Int[c]
+    cur = c
+    for step in 1:3
+        # leave the cell through the face opposite the vertex `leave`
+        fl = 0
+        for t in 1:4
+            cells[cur, t] == leave && (fl = t)
+        end
+        nxt = nbr[cur, fl]
+        nxt == 0 && return Int[]
+        if nxt == c
+            return step == 3 ? ring : Int[]
+        end
+        step == 3 && return Int[]
+        push!(ring, nxt)
+        # the new cell holds the vertex `keep` and one new vertex z
+        z = 0
+        for t in 1:4
+            v = cells[nxt, t]
+            (v != u && v != w && v != keep) && (z = v)
+        end
+        leave = keep
+        keep = z
+        cur = nxt
+    end
+    return Int[]
+end
+
+# Return the score of each cell for the flip pass. Without a goal for the
+# largest angle (goalMaxRad is Inf), the score is the smallest dihedral
+# angle. With a goal, a cell that is below the goal for the smallest
+# angle has the score (smallest angle - goal - 4). The offset 4 puts every
+# such cell below every other cell, so the goal for the smallest angle
+# has priority. A flip then cannot make a small angle smaller to gain on
+# a large angle. Any other cell has the smaller of two margins. The first
+# margin is the smallest angle minus its goal. The second margin is the
+# goal of the largest angle minus the largest angle. A score below 0
+# means that a goal is not met. When goalRad is 0, only the second margin
+# counts.
+function _angle_score3(minD::Vector{Float64}, maxD::Vector{Float64}, goalRad::Float64, goalMaxRad::Float64)
+    isfinite(goalMaxRad) || return minD
+    n = length(minD)
+    score = zeros(Float64, n)
+    for c in 1:n
+        hi = goalMaxRad - maxD[c]
+        if goalRad > 0 && minD[c] < goalRad
+            score[c] = minD[c] - goalRad - 4.0
+        else
+            score[c] = goalRad > 0 ? min(minD[c] - goalRad, hi) : hi
+        end
+    end
+    return score
+end
+
+# Make one pass of flips on a cell list. A flip changes the cells around
+# one face (2 cells become 3) or around one edge (3 cells become 2). It
+# does not move a vertex. The pass tries each flip that touches a cell
+# with a dihedral angle below the goal.
+# The pass keeps a flip only when all of these are true:
+#   1. The new cells have a positive volume and fill the same space.
+#   2. The smallest dihedral angle is at least gainMin higher.
+#   3. The radius-edge ratio stays within the larger of the old ratio
+#      and ratioBound.
+# Flips that share a cell do not run in the same pass. Return the new
+# cell list, the number of candidates and the number of flips done.
+# The vector why counts the failed candidates by test. Entry 1 is for
+# test 1. Entry 2 is for test 3. Entry 3 is for test 2.
+function _flip_pass3(pts::Matrix{Float64}, cells::Matrix{Int}, goalRad::Float64, ratioBound::Float64, gainMin::Float64,
+                     why::Vector{Int} = zeros(Int, 4), goalMaxRad::Float64 = Inf)
+    nC = size(cells, 1)
+    size(pts, 1) < 2^21 || return cells, 0, 0
+    minD, maxD, vol, ratio = _cell_numbers3(pts, cells)
+    bad = Int[c for c in 1:nC if minD[c] < goalRad || maxD[c] > goalMaxRad]
+    isempty(bad) && return cells, 0, 0
+    nbr = _cell_neighbors3(cells)
+
+    # ---- List the candidates. Kind 1 is a 2-3 flip. Kind 3 is a 3-2 flip.
+    newRows = Vector{NTuple{4,Int}}()
+    newStart = Int[]; newCount = Int[]
+    oldIdx = Int[]; oldStart = Int[]; oldCount = Int[]
+    kind = Int[]
+    addCand(k, tets, olds) = begin
+        push!(kind, k)
+        push!(newStart, length(newRows) + 1); push!(newCount, length(tets))
+        append!(newRows, tets)
+        push!(oldStart, length(oldIdx) + 1); push!(oldCount, length(olds))
+        append!(oldIdx, olds)
+    end
+    for c in bad
+        for f in 1:4
+            d = nbr[c, f]
+            d == 0 && continue
+            fv = _face3(f)
+            a = cells[c, f]
+            p = cells[c, fv[1]]; q = cells[c, fv[2]]; r = cells[c, fv[3]]
+            b = 0
+            for t in 1:4
+                v = cells[d, t]
+                (v != p && v != q && v != r) && (b = v)
+            end
+            addCand(1, [(p, q, a, b), (q, r, a, b), (r, p, a, b)], [c, d])
+        end
+        for (i, j) in _tet_local_edges()
+            ring = _edge_ring3(cells, nbr, c, i, j)
+            isempty(ring) && continue
+            u = cells[c, i]; w = cells[c, j]
+            rv = Int[]
+            for cc in ring, t in 1:4
+                v = cells[cc, t]
+                (v != u && v != w && !(v in rv)) && push!(rv, v)
+            end
+            length(rv) == 3 || continue
+            addCand(3, [(rv[1], rv[2], rv[3], u), (rv[1], rv[2], rv[3], w)], ring)
+        end
+    end
+    nG = length(kind)
+    nG == 0 && return cells, 0, 0
+    nNew = length(newRows)
+    cand = Matrix{Int}(undef, nNew, 4)
+    for k in 1:nNew
+        cand[k, 1], cand[k, 2], cand[k, 3], cand[k, 4] = newRows[k]
+    end
+
+    # ---- Give each new cell a positive orientation. A candidate can fill
+    # a different space than the old cells. Then the sum of the positive
+    # volumes differs from the old sum, and the volume test below fails it.
+    cvol = zeros(Float64, nNew)
+    signed_measure_3d_kernel(cand, pts, nNew, cvol)
+    for k in 1:nNew
+        if cvol[k] < 0
+            cand[k, 3], cand[k, 4] = cand[k, 4], cand[k, 3]
+        end
+    end
+    cD, cDmax, cvol, cratio = _cell_numbers3(pts, cand)
+    # The score of a cell is its smallest dihedral angle. With a goal for
+    # the largest angle, see _angle_score3.
+    scoreOld = _angle_score3(minD, maxD, goalRad, goalMaxRad)
+    scoreNew = _angle_score3(cD, cDmax, goalRad, goalMaxRad)
+
+    # ---- Reduce the numbers of the new and of the old cells.
+    idNew = collect(1:nNew)
+    lo = zeros(Float64, nG); hi = zeros(Float64, nG); sm = zeros(Float64, nG)
+    newVolMin = zeros(Float64, nG); newVolSum = zeros(Float64, nG)
+    group_extrema_kernel(cvol, idNew, newStart, newCount, nG, newVolMin, hi, newVolSum)
+    newDMin = zeros(Float64, nG)
+    group_extrema_kernel(scoreNew, idNew, newStart, newCount, nG, newDMin, hi, sm)
+    newRatioMax = zeros(Float64, nG)
+    group_extrema_kernel(cratio, idNew, newStart, newCount, nG, lo, newRatioMax, sm)
+    oldVolSum = zeros(Float64, nG)
+    group_extrema_kernel(vol, oldIdx, oldStart, oldCount, nG, lo, hi, oldVolSum)
+    oldDMin = zeros(Float64, nG)
+    group_extrema_kernel(scoreOld, oldIdx, oldStart, oldCount, nG, oldDMin, hi, sm)
+    oldRatioMax = zeros(Float64, nG)
+    group_extrema_kernel(ratio, oldIdx, oldStart, oldCount, nG, lo, oldRatioMax, sm)
+
+    # ---- Accept the good candidates. Sort them by gain.
+    gain = fill(-Inf, nG)
+    for g in 1:nG
+        if !(newVolMin[g] > 1e-10 * oldVolSum[g] && abs(newVolSum[g] - oldVolSum[g]) <= 1e-9 * oldVolSum[g])
+            why[1] += 1
+            continue
+        end
+        if newRatioMax[g] > max(oldRatioMax[g], ratioBound)
+            why[2] += 1
+            continue
+        end
+        gn = newDMin[g] - oldDMin[g]
+        if gn >= gainMin
+            gain[g] = gn
+        else
+            why[3] += 1
+        end
+    end
+    order = sortperm(gain; rev = true)
+
+    # ---- Do the flips that do not share a cell.
+    locked = falses(nC)
+    dead = falses(nC)
+    out = copy(cells)
+    extra = Vector{NTuple{4,Int}}()
+    nDone = 0
+    for g in order
+        gain[g] == -Inf && break
+        olds = oldIdx[oldStart[g]:oldStart[g] + oldCount[g] - 1]
+        any(locked[o] for o in olds) && continue
+        for o in olds
+            locked[o] = true
+        end
+        rows = newStart[g]:newStart[g] + newCount[g] - 1
+        for (n, o) in enumerate(olds)
+            if n <= length(rows)
+                out[o, :] = cand[rows[n], :]
+            else
+                dead[o] = true
+            end
+        end
+        if kind[g] == 1
+            k = rows[3]
+            push!(extra, (cand[k, 1], cand[k, 2], cand[k, 3], cand[k, 4]))
+        end
+        nDone += 1
+    end
+    keepRows = Int[c for c in 1:nC if !dead[c]]
+    out = out[keepRows, :]
+    if !isempty(extra)
+        add = Matrix{Int}(undef, length(extra), 4)
+        for (k, t) in enumerate(extra)
+            add[k, 1], add[k, 2], add[k, 3], add[k, 4] = t
+        end
+        out = vcat(out, add)
+    end
+    return out, nG, nDone
 end
 
 # Build the tetrahedral mesh of a box with obstacles. Return the vertex
@@ -5209,18 +6100,26 @@ end
 # obsKind, obsCx, ..., obsHz: flat obstacle arrays. Kind 1 is a sphere.
 #   Kind 2 is a box.
 # hMax, hObs, grading, ratioBound, sweeps, maxVertices: the mesh options
+# minDihedral: goal for the smallest dihedral angle, in degrees. The flip
+#   pass runs when it is above 0.
+# maxDihedral: goal for the largest dihedral angle, in degrees. 0 is off.
+#   The flip pass runs when it is above 0.
 function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTuple{3,Bool},
                               obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
                               obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
-                              sweeps::Int, maxVertices::Int)
+                              sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
+                              stepL::Float64 = 0.0, stepH::Float64 = 0.0)
     nObs = length(obsKind)
-    hObsUsed = nObs == 0 ? hMax : hObs
+    hasStep = stepL > 0.0
+    hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
+    hObsUsed = (nObs == 0 && !hasStep) ? hMax : hObs
     M = _new_mesher3(4096, 16384, 1024, 1024, maxVertices)
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsCz[] = obsCz
     M.obsHx[] = obsHx; M.obsHy[] = obsHy; M.obsHz[] = obsHz
     M.nObs[] = nObs
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading; M.ratioBound[] = ratioBound
+    M.stepL[] = stepL; M.stepH[] = stepH
     # The lattice quantum and the fine quantum are powers of two.
     e = ceil(Int, log2(max(L[1], L[2], L[3])))
     qLat = 2.0^(e - 38)
@@ -5231,8 +6130,17 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
     nBox = (max(1, ceil(Int, L[1] / hMax)), max(1, ceil(Int, L[2] / hMax)), max(1, ceil(Int, L[3] / hMax)))
     dBox = (round(L[1] / nBox[1] / qLat) * qLat, round(L[2] / nBox[2] / qLat) * qLat, round(L[3] / nBox[3] / qLat) * qLat)
     Lq = (nBox[1] * dBox[1], nBox[2] * dBox[2], nBox[3] * dBox[3])
-    c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
-    _build_box_plc3!(M, (0.0, 0.0, 0.0), dBox, nBox, (1, 2, 3, 4, 5, 6))
+    stepOut = nothing
+    if hasStep
+        X, Y, Z, ix0, jy0 = _step_lattice3(qLat, L, stepL, stepH, hMax)
+        Lq = (X[end], Y[end], Z[end])
+        stepOut = (length = X[ix0 + 1], height = Y[jy0 + 1])
+        c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
+        _build_step_plc3!(M, X, Y, Z, ix0, jy0)
+    else
+        c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
+        _build_box_plc3!(M, (0.0, 0.0, 0.0), dBox, nBox, (1, 2, 3, 4, 5, 6))
+    end
     for i in 1:nObs
         label = 100 + (i - 1)
         if obsKind[i] == 1
@@ -5248,7 +6156,7 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
             _build_box_plc3!(M, lo, dd, nn, (label, label, label, label, label, label))
         end
     end
-    _setup_periodic3!(M, (0.0, 0.0, 0.0), Lq, per)
+    _setup_periodic3!(M, (0.0, 0.0, 0.0), Lq, per, hasStep)
 
     # ---- Insert the input vertices.
     start = c1
@@ -5304,6 +6212,25 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
         _log(logBuf, "  [warn] tetra: $(nNeg[1]) cells had a negative volume. The writer reordered them.")
         fix_orientation_kernel(meas, nCells, 4, cells)
     end
+
+    # ---- Flip the cells around slivers. Each pass flips faces and edges
+    # of the cells below the goal. The vertices stay where they are.
+    reportRad = deg2rad(minDihedral > 0 ? minDihedral : 10.0)
+    goalMaxRad = maxDihedral > 0 ? deg2rad(maxDihedral) : Inf
+    nBelowStart = _dihedral_stats3(pts, cells, reportRad)[3]
+    nAboveStart = _dihedral_stats3(pts, cells, reportRad, goalMaxRad)[4]
+    flipsDone = 0
+    if minDihedral > 0 || maxDihedral > 0
+        for pass in 1:10
+            why = zeros(Int, 4)
+            cells, nTried, nDone = _flip_pass3(pts, cells, deg2rad(minDihedral), ratioBound, deg2rad(1.0), why, goalMaxRad)
+            _log(logBuf, "  flip pass $pass: $nTried candidates, $nDone flips. Rejected: $(why[1]) by volume, $(why[2]) by radius-edge ratio, $(why[3]) by angle gain")
+            flipsDone += nDone
+            nDone == 0 && break
+        end
+        nCells = size(cells, 1)
+        meas = zeros(Float64, nCells)
+    end
     edges, c2e = _build_edge_registry(cells, 3)
     nEdges = size(edges, 1)
 
@@ -5328,7 +6255,7 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
     avgPts = zeros(Float64, nPts, 3)
     newPts = zeros(Float64, nPts, 3)
     v2cOff, v2cIdx = _vertex_to_cell(nPts, cells)
-    minDeg, maxDeg, nLow = _dihedral_stats3(pts, cells)
+    minDeg, maxDeg, nLow, nHigh = _dihedral_stats3(pts, cells, reportRad, goalMaxRad)
     sweepsDone = 0
     for _ in 1:sweeps
         smooth_jacobi_3d_kernel(pts, nbrOff, nbrIdx, nPts, avgPts)
@@ -5342,10 +6269,12 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
             nNeg[1] = 0
             count_negative_kernel(meas, nCells, nNeg)
             if nNeg[1] == 0
-                minNew, maxNew, nLowNew = _dihedral_stats3(newPts, cells)
-                if minNew >= minDeg
+                minNew, maxNew, nLowNew, nHighNew = _dihedral_stats3(newPts, cells, reportRad, goalMaxRad)
+                # With a goal for the largest angle, neither the largest angle
+                # nor the number of cells above the goal may grow.
+                if minNew >= minDeg && (maxDihedral == 0 || (maxNew <= maxDeg && nHighNew <= nHigh))
                     pts, newPts = newPts, pts
-                    minDeg, maxDeg, nLow = minNew, maxNew, nLowNew
+                    minDeg, maxDeg, nLow, nHigh = minNew, maxNew, nLowNew, nHighNew
                     accepted = true
                     break
                 end
@@ -5358,8 +6287,10 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
     maxRatio = _max_ratio3(pts, cells)
 
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, minDihedralDeg = minDeg,
-            maxDihedralDeg = maxDeg, nBelow10 = nLow, maxRatio = maxRatio,
-            sweepsDone = sweepsDone, exactShare = exactShare, boxSize = Lq)
+            maxDihedralDeg = maxDeg, nBelowGoal = nLow, nBelowStart = nBelowStart,
+            nAboveGoal = nHigh, nAboveStart = nAboveStart,
+            goalDeg = rad2deg(reportRad), flipsDone = flipsDone, maxRatio = maxRatio,
+            sweepsDone = sweepsDone, exactShare = exactShare, boxSize = Lq, step = stepOut)
     return pts, cells, edges, c2e, labels, info
 end
 
@@ -5442,6 +6373,83 @@ function _check_cell_orientation(logBuf::IOBuffer, signedMeasure::Vector{Float64
     end
 end
 
+# ── Step domain helpers ──────────────────────────────────────────────────
+
+# Return the number of grid cells that lie before the grid line at value.
+# The grid lines are the entries of pos. Stop with an error when no grid
+# line lies within tol of value. The error names the two nearest lines.
+function _step_index(pos::Vector{Float64}, value::Float64, tol::Float64, what::AbstractString, axisName::AbstractString)
+    n = length(pos)
+    for k in 1:n
+        abs(pos[k] - value) < tol && return k - 1
+    end
+    below = pos[1]
+    above = pos[n]
+    for k in 1:n
+        pos[k] < value && (below = pos[k])
+    end
+    for k in n:-1:1
+        pos[k] > value && (above = pos[k])
+    end
+    error("step $what $value is not on a grid line along $axisName. The nearest grid lines are $below and $above.")
+end
+
+# Keep the cells that have keep[c] == 1. Renumber the vertices that these
+# cells use and keep their order. Return the new vertex array and the new
+# cell array.
+function _compact_by_cells(pts::Matrix{Float64}, cells::Matrix{Int}, keep::Vector{Int})
+    nCells = size(cells, 1)
+    nc = size(cells, 2)
+    used = zeros(Int, size(pts, 1))
+    nKeep = 0
+    for c in 1:nCells
+        keep[c] == 1 || continue
+        nKeep += 1
+        for k in 1:nc
+            used[cells[c, k]] = 1
+        end
+    end
+    newIdx = zeros(Int, size(pts, 1))
+    nPts = 0
+    for v in 1:size(pts, 1)
+        if used[v] == 1
+            nPts += 1
+            newIdx[v] = nPts
+        end
+    end
+    newPts = zeros(Float64, nPts, size(pts, 2))
+    for v in 1:size(pts, 1)
+        used[v] == 1 || continue
+        for d in 1:size(pts, 2)
+            newPts[newIdx[v], d] = pts[v, d]
+        end
+    end
+    newCells = zeros(Int, nKeep, nc)
+    r = 0
+    for c in 1:nCells
+        keep[c] == 1 || continue
+        r += 1
+        for k in 1:nc
+            newCells[r, k] = newIdx[cells[c, k]]
+        end
+    end
+    return newPts, newCells
+end
+
+# Return the isBnd array of an edge registry. An edge that only one cell
+# uses is a boundary edge. The array holds 1 for such an edge, else 0.
+function _boundary_edge_flags(c2e::Matrix{Int}, nEdges::Int)
+    edgeCount = zeros(Int, nEdges)
+    for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+        edgeCount[c2e[c, k] + 1] += 1
+    end
+    isBnd = zeros(Int, nEdges)
+    for e in 1:nEdges
+        edgeCount[e] == 1 && (isBnd[e] = 1)
+    end
+    return isBnd
+end
+
 # ── Builders ─────────────────────────────────────────────────────────────
 #
 # A builder takes the checked config. It returns one NamedTuple, made by
@@ -5462,11 +6470,13 @@ end
 #                   edge markers of a 2-D grid mesh once the edge array
 #                   exists), or :none (3-D, no edge markers)
 #   edgeMarkerArgs  extra arguments of the rule, a Tuple
+#   step            NamedTuple (length, height) for a domain with a
+#                   backward-facing step, or nothing
 function _builder_result(pts, cells, ptMk, edgeMk, edges, c2e, obstacles, boxSize, info,
-                         edgeMarkerRule::Symbol, edgeMarkerArgs::Tuple)
+                         edgeMarkerRule::Symbol, edgeMarkerArgs::Tuple, step = nothing)
     return (pts = pts, cells = cells, ptMk = ptMk, edgeMk = edgeMk, edges = edges, c2e = c2e,
             obstacles = obstacles, boxSize = boxSize, info = info,
-            edgeMarkerRule = edgeMarkerRule, edgeMarkerArgs = edgeMarkerArgs)
+            edgeMarkerRule = edgeMarkerRule, edgeMarkerArgs = edgeMarkerArgs, step = step)
 end
 
 function _build_gridsplit(logBuf::IOBuffer, cfg::Dict)
@@ -5491,11 +6501,50 @@ function _build_gridsplit(logBuf::IOBuffer, cfg::Dict)
     signed_measure_2d_kernel(cells0, pts, nCells, meas)
     _check_cell_orientation(logBuf, meas, "gridsplit")
 
+    if cfg["step"] !== nothing
+        return _gridsplit_step(pts, cells0, px, py, cfg)
+    end
+
     ptMk = zeros(Int32, nPts)
     point_markers_grid_2d_kernel(nx, ny, ptMk)
 
     return _builder_result(pts, cells0, ptMk, nothing, nothing, nothing, NamedTuple[],
                            cfg["box_length"], nothing, :grid, (nx, ny))
+end
+
+# Cut the step block out of a full gridsplit mesh. The step corner must lie
+# on a grid line. The markers come from the coordinates.
+function _gridsplit_step(pts::Matrix{Float64}, cells0::Matrix{Int}, px::Vector{Float64}, py::Vector{Float64}, cfg::Dict)
+    Lx, Ly = cfg["box_length"]
+    nx = length(px) - 1
+    tol = 1.0e-9 * max(Lx, Ly)
+    ix = _step_index(px, cfg["step"].length, tol, "length", "x")
+    jy = _step_index(py, cfg["step"].height, tol, "height", "y")
+    # Rectangle r (0-based) has the two rows 2r+1 and 2r+2.
+    nCells0 = size(cells0, 1)
+    keep = ones(Int, nCells0)
+    for c in 1:nCells0
+        r = div(c - 1, 2)
+        (mod(r, nx) < ix && div(r, nx) < jy) && (keep[c] = 0)
+    end
+    pts2, cells = _compact_by_cells(pts, cells0, keep)
+    nPts = size(pts2, 1)
+    nCells = size(cells, 1)
+
+    edges, c2e = _build_edge_registry(cells, 2)
+    nEdges = size(edges, 1)
+    isBnd = _boundary_edge_flags(c2e, nEdges)
+    stepL = px[ix + 1]
+    stepH = py[jy + 1]
+    noKind = zeros(Int, 0)
+    noVal = zeros(Float64, 0)
+    ptMk = zeros(Int32, nPts)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, ptMk)
+    edgeMk = zeros(Int32, nEdges)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, edgeMk)
+
+    return _builder_result(pts2, cells, ptMk, edgeMk, edges, c2e, NamedTuple[],
+                           cfg["box_length"], nothing, :given, (), (length = stepL, height = stepH))
 end
 
 function _build_equilateral(logBuf::IOBuffer, cfg::Dict)
@@ -5544,9 +6593,9 @@ function _build_equilateral(logBuf::IOBuffer, cfg::Dict)
     noKind = zeros(Int, 0)
     noVal = zeros(Float64, 0)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, edgeMk)
 
     return _builder_result(pts, cells0, ptMk, edgeMk, edges, c2e, NamedTuple[],
                            cfg["box_length"], nothing, :given, ())
@@ -5575,11 +6624,44 @@ function _build_kuhn(logBuf::IOBuffer, cfg::Dict)
     signed_measure_3d_kernel(cells0, pts, nCells, meas)
     _check_cell_orientation(logBuf, meas, "kuhn")
 
+    if cfg["step"] !== nothing
+        return _kuhn_step(pts, cells0, px, py, cfg)
+    end
+
     ptMk = zeros(Int32, nPts)
     point_markers_grid_3d_kernel(nx, ny, nz, ptMk)
 
     return _builder_result(pts, cells0, ptMk, nothing, nothing, nothing, NamedTuple[],
                            cfg["box_length"], nothing, :none, ())
+end
+
+# Cut the step block out of a full kuhn mesh. The step corner must lie on
+# a grid line. The block spans all layers along z. The markers come from
+# the coordinates.
+function _kuhn_step(pts::Matrix{Float64}, cells0::Matrix{Int}, px::Vector{Float64}, py::Vector{Float64}, cfg::Dict)
+    Lx, Ly, Lz = cfg["box_length"]
+    nx = length(px) - 1
+    ny = length(py) - 1
+    tol = 1.0e-9 * max(Lx, Ly, Lz)
+    ix = _step_index(px, cfg["step"].length, tol, "length", "x")
+    jy = _step_index(py, cfg["step"].height, tol, "height", "y")
+    # Cube q (0-based) has the 6 rows 6q+1 to 6q+6. Its column is
+    # mod(q, nx) and its row is mod(div(q, nx), ny).
+    nCells0 = size(cells0, 1)
+    keep = ones(Int, nCells0)
+    for c in 1:nCells0
+        q = div(c - 1, 6)
+        (mod(q, nx) < ix && mod(div(q, nx), ny) < jy) && (keep[c] = 0)
+    end
+    pts2, cells = _compact_by_cells(pts, cells0, keep)
+    nPts = size(pts2, 1)
+    stepL = px[ix + 1]
+    stepH = py[jy + 1]
+    ptMk = zeros(Int32, nPts)
+    point_markers_3d_step_kernel(pts2, nPts, Lx, Ly, Lz, tol, stepL, stepH, ptMk)
+
+    return _builder_result(pts2, cells, ptMk, nothing, nothing, nothing, NamedTuple[],
+                           cfg["box_length"], nothing, :none, (), (length = stepL, height = stepH))
 end
 
 # Build one triangle mesh of a box with obstacles from a config.
@@ -5588,8 +6670,9 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
     opts = cfg["mesh_options"]
-    hObs = isempty(obstacles) ? opts.meshSize : opts.meshSizeObstacle
-    _validate_obstacles2(logBuf, obstacles, cfg["box_length"], hObs)
+    step = cfg["step"]
+    hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : opts.meshSizeObstacle
+    _validate_obstacles2(logBuf, obstacles, cfg["box_length"], hObs, step)
 
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
@@ -5618,12 +6701,13 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     pts, cells, edges, c2e, ptMk, edgeMk, info = _triangulate_domain2(logBuf,
         Lx, Ly, per[1], per[2], obsKind, obsCx, obsCy, obsHx, obsHy,
         opts.meshSize, hObs, opts.grading, opts.minAngle,
-        opts.smoothingSweeps, opts.maxVertices)
+        opts.smoothingSweeps, opts.maxVertices,
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
     return _builder_result(pts, cells, ptMk, edgeMk, edges, c2e, obstacleMeta,
-                           cfg["box_length"], info, :given, ())
+                           cfg["box_length"], info, :given, (), step)
 end
 
 # Build one tetrahedral mesh of a box with obstacles from a config.
@@ -5632,8 +6716,9 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
     opts = cfg["mesh_options"]
-    hObs = isempty(obstacles) ? opts.meshSize : opts.meshSizeObstacle
-    _validate_obstacles3(logBuf, obstacles, L, hObs)
+    step = cfg["step"]
+    hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : opts.meshSizeObstacle
+    _validate_obstacles3(logBuf, obstacles, L, hObs, step)
 
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
@@ -5657,15 +6742,25 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
     pts, cells, edges, c2e, ptMk, info = _triangulate_domain3(logBuf,
         L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
-        opts.smoothingSweeps, opts.maxVertices)
+        opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
     _log(logBuf, "  tetra: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  dihedral angles: smallest $(round(info.minDihedralDeg, digits = 2)), largest $(round(info.maxDihedralDeg, digits = 2)) degrees")
-    _log(logBuf, "  cells with a dihedral angle below 10 degrees: $(info.nBelow10)")
+    _log(logBuf, "  cells with a dihedral angle below $(info.goalDeg) degrees: $(info.nBelowStart) before the flips, $(info.nBelowGoal) at the end ($(info.flipsDone) flips)")
+    if opts.minDihedral > 0 && info.nBelowGoal > 0
+        _log(logBuf, "  [warn] tetra: $(info.nBelowGoal) cells have a dihedral angle below the goal of $(opts.minDihedral) degrees. The flips could not remove them.")
+    end
+    if opts.maxDihedral > 0
+        _log(logBuf, "  cells with a dihedral angle above $(opts.maxDihedral) degrees: $(info.nAboveStart) before the flips, $(info.nAboveGoal) at the end")
+        if info.nAboveGoal > 0
+            _log(logBuf, "  [warn] tetra: $(info.nAboveGoal) cells have a dihedral angle above the goal of $(opts.maxDihedral) degrees. The flips could not remove them.")
+        end
+    end
     _log(logBuf, "  largest radius-edge ratio after smoothing: $(round(info.maxRatio, digits = 3))")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
     _log(logBuf, "  exact insphere calls: $(round(100 * info.exactShare, digits = 1)) percent")
     return _builder_result(pts, cells, ptMk, nothing, edges, c2e, obstacleMeta,
-                           info.boxSize, info, :none, ())
+                           info.boxSize, info, :none, (), info.step)
 end
 
 # Call the builder of the mesh type in a checked config. The call goes
@@ -5691,6 +6786,315 @@ function _grid_edge_markers(res, edges::Matrix{Int})
         return _edge_markers_grid_2d(edges, nx, ny)
     end
     return nothing
+end
+
+# ── Hierarchy: nested refinement ────────────────────────────────────────
+#
+# Level 0 is the coarsest mesh. Level k comes from k red refinements.
+# Every cell splits into 4 (2-D) or 8 (3-D) children. Every edge gets one
+# new vertex at its midpoint. The fine vertices 1 to nV are the coarse
+# vertices. The midpoint of coarse edge e is fine vertex nV + e. Let c be
+# 4 in 2-D and 8 in 3-D. The children of coarse cell k are the fine rows
+# c (k - 1) + 1 to c k. No flip and no smoothing run on a fine level,
+# because either one would break the nesting.
+
+# Return the parents of the fine vertices of one refinement. A coarse
+# vertex has its own number twice. A midpoint has the two end vertices
+# of its coarse edge. All numbers are 1-based.
+function _vertex_parents(edges::Matrix{Int}, nV::Int)
+    nE = size(edges, 1)
+    vp = zeros(Int, nV + nE, 2)
+    for v in 1:nV
+        vp[v, 1] = v
+        vp[v, 2] = v
+    end
+    for e in 1:nE
+        vp[nV + e, 1] = edges[e, 1]
+        vp[nV + e, 2] = edges[e, 2]
+    end
+    return vp
+end
+
+# Return the parent cell of each child. The cell numbers are 1-based.
+function _cell_parents(nCells::Int, children::Int)
+    cp = zeros(Int, children * nCells)
+    for k in 1:nCells, j in 1:children
+        cp[children * (k - 1) + j] = k
+    end
+    return cp
+end
+
+# Refine a 2-D result record one time. The record must hold edges, c2e
+# and edgeMk. Return the fine record, with its own edges, c2e and edgeMk,
+# and a NamedTuple with the two parent arrays. A midpoint takes the
+# marker of its coarse edge. A fine edge that is half of a coarse edge
+# takes the marker of that edge. Every other fine edge has marker 0.
+function _refine_mesh2(res)
+    pts = res.pts::Matrix{Float64}
+    cells = res.cells::Matrix{Int}
+    ptMk = res.ptMk::Vector{Int32}
+    edges = res.edges::Matrix{Int}
+    c2e = res.c2e::Matrix{Int}
+    edgeMk = res.edgeMk::Vector{Int32}
+    nV = size(pts, 1)
+    nC = size(cells, 1)
+    nE = size(edges, 1)
+    nF = nV + nE
+
+    ptsF = zeros(Float64, nF, 2)
+    ptsF[1:nV, :] = pts
+    edge_midpoint_kernel(pts, edges, nV, nE, 2, ptsF)
+
+    cellsF = zeros(Int, 4 * nC, 3)
+    refine_triangles_2d_kernel(cells, c2e, nV, nC, cellsF)
+    # The children of a positive cell are positive. Keep the check, so
+    # that a cell with a wrong orientation cannot pass.
+    meas = zeros(Float64, 4 * nC)
+    signed_measure_2d_kernel(cellsF, hcat(ptsF, zeros(Float64, nF)), 4 * nC, meas)
+    fix_orientation_kernel(meas, 4 * nC, 3, cellsF)
+
+    ptMkF = zeros(Int32, nF)
+    ptMkF[1:nV] = ptMk
+    for e in 1:nE
+        ptMkF[nV + e] = edgeMk[e]
+    end
+
+    edgesF, c2eF = _build_edge_registry(cellsF, 2)
+    edgeMkF = zeros(Int32, size(edgesF, 1))
+    for f in 1:size(edgesF, 1)
+        u = edgesF[f, 1]
+        w = edgesF[f, 2]
+        # A half edge joins one midpoint to one end of its coarse edge.
+        if u > nV && w <= nV
+            mid, other = u, w
+        elseif w > nV && u <= nV
+            mid, other = w, u
+        else
+            continue
+        end
+        ec = mid - nV
+        if other == edges[ec, 1] || other == edges[ec, 2]
+            edgeMkF[f] = edgeMk[ec]
+        end
+    end
+
+    resF = merge(res, (pts = ptsF, cells = cellsF, ptMk = ptMkF, edgeMk = edgeMkF,
+                       edges = edgesF, c2e = c2eF, info = nothing))
+    parents = (vertexParents = _vertex_parents(edges, nV), cellParent = _cell_parents(nC, 4))
+    return resF, parents
+end
+
+# Return the table of the 8 children of a tetrahedron for each of the 3
+# diagonals of the octahedron. The entry (dg, j, i) is the code of vertex
+# i of child j. The codes 1 to 4 are the vertices of the parent. The codes
+# 5 to 10 are the midpoints of the local edges (1,2), (1,3), (1,4),
+# (2,3), (2,4) and (3,4). The children 1 to 4 are the corner children.
+# The children 5 to 8 cut the octahedron along its diagonal. The three
+# diagonals join the midpoints 5-10, 6-9 and 7-8.
+function _bey_table()
+    corners = [1 5 6 7; 2 5 8 9; 3 6 8 10; 4 7 9 10]
+    inner = [5 10 6 7; 5 10 7 9; 5 10 9 8; 5 10 8 6;
+             6 9 5 7; 6 9 7 10; 6 9 10 8; 6 9 8 5;
+             7 8 5 6; 7 8 6 10; 7 8 10 9; 7 8 9 5]
+    bey = zeros(Int, 3, 8, 4)
+    for dg in 1:3, j in 1:4, i in 1:4
+        bey[dg, j, i] = corners[j, i]
+        bey[dg, 4 + j, i] = inner[4 * (dg - 1) + j, i]
+    end
+    return bey
+end
+
+# Return the marker of a boundary face with the vertices a, b and c. A
+# face with three vertices of one obstacle (marker 100 or more) has the
+# marker of the obstacle. A face on a box side has the number of the
+# side, and the lowest number wins. The function returns 0 when no rule
+# applies.
+function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing)
+    ma = Int(ptMk[a])
+    if ma >= 100 && ma == ptMk[b] && ma == ptMk[c]
+        return ma
+    end
+    tol = 1e-9 * max(box[1], box[2], box[3])
+    for d in 1:3
+        if abs(pts[a, d]) < tol && abs(pts[b, d]) < tol && abs(pts[c, d]) < tol
+            return 2 * d - 1
+        end
+        if abs(pts[a, d] - box[d]) < tol && abs(pts[b, d] - box[d]) < tol && abs(pts[c, d] - box[d]) < tol
+            return 2 * d
+        end
+    end
+    # A face on the step floor or on the step face. The box sides above
+    # have priority.
+    if step !== nothing
+        floorMk, faceMk = _step_markers(3)
+        onFloor = true
+        onFace = true
+        for v in (a, b, c)
+            onFloor = onFloor && abs(pts[v, 2] - step.height) < tol && pts[v, 1] <= step.length + tol
+            onFace = onFace && abs(pts[v, 1] - step.length) < tol && pts[v, 2] <= step.height + tol
+        end
+        onFloor && return floorMk
+        onFace && return faceMk
+    end
+    return 0
+end
+
+# Refine a 3-D result record one time. The record must hold edges and c2e.
+# Return the fine record and a NamedTuple with the two parent arrays. The
+# argument fixedDiagonal is 0 for the max-min rule. The values 1, 2 and 3
+# force one diagonal for every cell. The marker of a midpoint is the lowest
+# marker of the boundary faces that contain its edge. A boundary face has
+# one cell.
+function _refine_mesh3(res, fixedDiagonal::Int = 0)
+    pts = res.pts::Matrix{Float64}
+    cells = res.cells::Matrix{Int}
+    ptMk = res.ptMk::Vector{Int32}
+    edges = res.edges::Matrix{Int}
+    c2e = res.c2e::Matrix{Int}
+    nV = size(pts, 1)
+    nC = size(cells, 1)
+    nE = size(edges, 1)
+    nF = nV + nE
+    0 <= fixedDiagonal <= 3 || error("fixedDiagonal must be 0, 1, 2 or 3")
+
+    ptsF = zeros(Float64, nF, 3)
+    ptsF[1:nV, :] = pts
+    edge_midpoint_kernel(pts, edges, nV, nE, 3, ptsF)
+
+    # Choose the diagonal of each cell. The midpoints are known, so the
+    # shape of every candidate child can be measured.
+    bey = _bey_table()
+    dgSel = fill(max(fixedDiagonal, 1), nC)
+    if fixedDiagonal == 0
+        cand = zeros(Int, 8 * nC, 4)
+        dgTry = zeros(Int, nC)
+        eta = [zeros(Float64, 8 * nC) for _ in 1:3]
+        for dg in 1:3
+            fill!(dgTry, dg)
+            refine_tets_3d_kernel(cells, c2e, bey, dgTry, nV, nC, cand)
+            tet_shape_kernel(cand, ptsF, 8 * nC, eta[dg])
+        end
+        diagonal_choice_kernel(eta[1], eta[2], eta[3], nC, dgSel)
+    end
+
+    cellsF = zeros(Int, 8 * nC, 4)
+    refine_tets_3d_kernel(cells, c2e, bey, dgSel, nV, nC, cellsF)
+    meas = zeros(Float64, 8 * nC)
+    signed_measure_3d_kernel(cellsF, ptsF, 8 * nC, meas)
+    fix_orientation_kernel(meas, 8 * nC, 4, cellsF)
+
+    # Markers of the midpoints.
+    nbr = _cell_neighbors3(cells)
+    localEdge = zeros(Int, 4, 4)
+    for (li, (p, q)) in enumerate(_tet_local_edges())
+        localEdge[p, q] = li
+        localEdge[q, p] = li
+    end
+    ptMkF = zeros(Int32, nF)
+    ptMkF[1:nV] = ptMk
+    nNoMarker = 0
+    for c in 1:nC, f in 1:4
+        nbr[c, f] == 0 || continue
+        fv = _face3(f)
+        mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step)
+        if mk == 0
+            nNoMarker += 1
+            continue
+        end
+        for (p, q) in ((fv[1], fv[2]), (fv[1], fv[3]), (fv[2], fv[3]))
+            m = nV + c2e[c, localEdge[p, q]] + 1
+            cur = ptMkF[m]
+            ptMkF[m] = cur == 0 ? Int32(mk) : Int32(min(Int(cur), mk))
+        end
+    end
+    nNoMarker == 0 || error("hierarchy: $nNoMarker boundary faces have no marker. The marker rule found neither an obstacle nor a box side.")
+
+    edgesF, c2eF = _build_edge_registry(cellsF, 3)
+    resF = merge(res, (pts = ptsF, cells = cellsF, ptMk = ptMkF, edges = edgesF, c2e = c2eF, info = nothing))
+    parents = (vertexParents = _vertex_parents(edges, nV), cellParent = _cell_parents(nC, 8))
+    return resF, parents
+end
+
+# Return the exact volume of the obstacles and the share that the mesh
+# captures. The share is the volume that the mesh removes from the box,
+# divided by the exact obstacle volume. A rectangle or a box gives 1. A
+# circle or a sphere gives less than 1, because the mesh holds a polygon
+# or a polyhedron inside the shape. The record fields follow
+# _obstacle_record2 and _obstacle_record3.
+function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64, step = nothing)
+    exact = 0.0
+    for obs in obstacles
+        if obs.shape == "circle"
+            exact += pi * obs.radius^2
+        elseif obs.shape == "sphere"
+            exact += 4.0 / 3.0 * pi * obs.radius^3
+        else
+            exact += 2.0^dim * prod(obs.half_extents)
+        end
+    end
+    boxVolume = prod(box[1:dim])
+    # The step removes a block from the box. The block spans the full width.
+    step === nothing || (boxVolume -= step.length * step.height * (dim == 3 ? box[3] : 1.0))
+    return exact, (boxVolume - totalVolume) / exact
+end
+
+# Return the markers of the step floor and of the step face for a mesh of
+# dimension dim. They continue the numbering of the box sides: 5 and 6 in
+# 2-D, 7 and 8 in 3-D.
+function _step_markers(dim::Int)
+    return (2 * dim + 1, 2 * dim + 2)
+end
+
+# Return the mesh types that accept the key step.
+function _step_types()
+    return ("gridsplit", "kuhn", "triangle", "tetra")
+end
+
+# Check the config value of the key step. Return nothing when the key is
+# absent. Otherwise return a NamedTuple with the fields length and height.
+# The step is the block [0, length] x [0, height] of the box. In 3-D the
+# block spans the full width.
+function _resolve_step(raw, box::Tuple)
+    raw === nothing && return nothing
+    raw isa AbstractDict || error("'step' must be a mapping with the keys length and height")
+    known = ("length", "height")
+    for k in keys(raw)
+        k in known || error("step: unknown key '$k'. Valid keys: $(join(known, ", "))")
+    end
+    for k in known
+        haskey(raw, k) || error("step: '$k' is required")
+        v = raw[k]
+        (v isa Real && !(v isa Bool)) || error("step['$k'] must be a number, got $(repr(v))")
+    end
+    xs = Float64(raw["length"])
+    h = Float64(raw["height"])
+    (xs > 0 && xs < box[1]) || error("step['length'] must be greater than 0 and less than box_length[1] ($(box[1])), got $xs")
+    (h > 0 && h < box[2]) || error("step['height'] must be greater than 0 and less than box_length[2] ($(box[2])), got $h")
+    return (length = xs, height = h)
+end
+
+# Check the config value of the key hierarchy. Return nothing when the
+# key is absent. Otherwise return a NamedTuple with the fields levels,
+# boundary and maxCells.
+function _resolve_hierarchy_options(raw)
+    raw === nothing && return nothing
+    raw isa AbstractDict || error("'hierarchy' must be a mapping")
+    known = ("levels", "boundary", "max_cells")
+    for k in keys(raw)
+        k in known || error("hierarchy: unknown key '$k'. Valid keys: $(join(known, ", "))")
+    end
+    haskey(raw, "levels") || error("hierarchy: 'levels' is required")
+    whole(v) = v isa Integer && !(v isa Bool)
+    levels = raw["levels"]
+    (whole(levels) && levels >= 1) || error("hierarchy['levels'] must be a whole number, 1 or more, got $(repr(levels))")
+    boundary = get(raw, "boundary", "frozen")
+    if boundary == "projected"
+        error("hierarchy['boundary'] 'projected' is not available yet. Use 'frozen'.")
+    end
+    boundary == "frozen" || error("hierarchy['boundary'] must be 'frozen', got $(repr(boundary))")
+    maxCells = get(raw, "max_cells", 2000000)
+    (whole(maxCells) && maxCells >= 1) || error("hierarchy['max_cells'] must be a whole number, 1 or more, got $(repr(maxCells))")
+    return (levels = Int(levels), boundary = String(boundary), maxCells = Int(maxCells))
 end
 
 # ── Config check ─────────────────────────────────────────────────────────
@@ -5778,6 +7182,14 @@ function _check_config(cfg)
     else
         cfg["mesh_options"] = _resolve_mesh_options3(cfg["mesh_options"])
     end
+    step = _resolve_step(get(cfg, "step", nothing), cfg["box_length"])
+    if step !== nothing
+        mt == "equilateral" && error("'step' is not valid for mesh_type='equilateral'. The rows of this mesh are offset, so a step edge cannot follow them.")
+        (cfg["periodic"][1] || cfg["periodic"][2]) && error("'step' needs periodic false along x and y. The inlet and the outlet have different heights.")
+        mt in _step_types() || error("'step' is not available for mesh_type='$mt' yet.")
+    end
+    cfg["step"] = step
+    cfg["hierarchy"] = _resolve_hierarchy_options(get(cfg, "hierarchy", nothing))
     cfg["mesh_type"] = mt
     cfg["dim"] = dim
     return cfg
@@ -5921,33 +7333,185 @@ function _read_ds(loc, name::AbstractString)
     return ndims(data) >= 2 ? permutedims(data, ndims(data):-1:1) : data
 end
 
+# Read one mesh file that either writer made. Return a NamedTuple with the
+# arrays that the kernels use. A matrix has the shape (N, k). Every number
+# of a vertex, cell or edge is 1-based, as in the kernels. The file keeps
+# them 0-based. The fields are:
+# dim, meshType, boxLength, schemaVersion: the scalar attributes.
+# quality: a Dict of the quality attributes.
+# pts: the points, (N, 3).
+# cells: the vertices of each cell, (nCells, dim+1).
+# edges: the vertices of each edge, (nEdges, 2).
+# c2e: the edges of each cell, (nCells, 3 or 6).
+# cellVol, vertexVol: the volumes. cvn: the vertex normals, (nCells, dim+1, 3).
+# v2cOff, v2cIdx: the cells of vertex v are v2cIdx[v2cOff[v]:v2cOff[v+1]-1].
+# ptMk: the vertex markers. edgeMk: the edge markers of a 2-D mesh, else nothing.
+# periodic: one Bool per axis. perPairs: a Dict from x, y, z to a pair matrix.
+# allPairs: all pairs, (nPairs, 2). obstacles: a list of NamedTuples.
+# hierarchy: nothing, or the fields level, nLevels, refinement, boundary,
+# childrenPerCell, vertexParents and cellParent. The last two are nothing
+# at level 0. Level 0 is the coarsest.
+# The function stops with an error when schema_version is not 1.
+function load_mesh(path::AbstractString)
+    h5open(path, "r") do f
+        a = attrs(f)
+        haskey(a, "schema_version") || error("$path has no schema_version attribute. It is not a mesh file of this writer.")
+        version = Int(a["schema_version"])
+        version == 1 || error("$path has schema_version $version. load_mesh reads version 1 only.")
+        dim = Int(a["dimension"])
+        quality = Dict{String,Float64}()
+        for key in ("min_angle_deg", "max_angle_deg", "min_dihedral_deg", "max_dihedral_deg", "max_radius_edge_ratio")
+            haskey(a, key) && (quality[key] = Float64(a[key]))
+        end
+        rd(g, name) = _read_ds(g, name)
+        pts = rd(f, "points")
+        cells = Int.(rd(f, "cell_to_vertex")) .+ 1
+        edges = Int.(rd(f, "vertex_to_vertex")) .+ 1
+        c2e = Int.(rd(f, "cell_to_edge")) .+ 1
+        v2cOff = Int.(rd(f["vertex_to_cell"], "offsets")) .+ 1
+        v2cIdx = Int.(rd(f["vertex_to_cell"], "indices")) .+ 1
+        edgeMk = haskey(f, "boundary/edge_markers") ? rd(f["boundary"], "edge_markers") : nothing
+
+        p = f["periodicity"]
+        pa = attrs(p)
+        periodic = Tuple(haskey(pa, "periodic_$d") && pa["periodic_$d"] != 0 for d in _dirs()[1:dim])
+        perPairs = Dict{String,Matrix{Int}}()
+        for d in _dirs()[1:dim]
+            haskey(p, "$(d)_pairs") && (perPairs[d] = Int.(rd(p, "$(d)_pairs")) .+ 1)
+        end
+        allPairs = haskey(p, "all_pairs") ? Int.(rd(p, "all_pairs")) .+ 1 : zeros(Int, 0, 2)
+
+        obstacles = NamedTuple[]
+        if haskey(f, "obstacles")
+            o = f["obstacles"]
+            for i in 0:Int(attrs(o)["count"]) - 1
+                og = o["obstacle_$i"]
+                oa = attrs(og)
+                shape = String(oa["shape"])
+                extent = haskey(oa, "radius") ? Float64(oa["radius"]) : Float64.(oa["half_extents"])
+                push!(obstacles, (shape = shape, marker = Int(oa["marker"]),
+                                  center = Float64.(oa["center"]), extent = extent))
+            end
+        end
+        step = nothing
+        if haskey(f, "domain")
+            da = attrs(f["domain"])
+            step = (length = Float64(da["step_length"]), height = Float64(da["step_height"]))
+        end
+        hierarchy = nothing
+        if haskey(f, "hierarchy")
+            h = f["hierarchy"]
+            ha = attrs(h)
+            level = Int(ha["level"])
+            hierarchy = (level = level, nLevels = Int(ha["n_levels"]), refinement = String(ha["refinement"]),
+                         boundary = String(ha["boundary"]), childrenPerCell = Int(ha["children_per_cell"]),
+                         vertexParents = level > 0 ? Int.(rd(h, "fine_vertex_parents")) .+ 1 : nothing,
+                         cellParent = level > 0 ? Int.(rd(h, "cell_parent")) .+ 1 : nothing)
+        end
+        return (dim = dim, meshType = String(a["mesh_type"]), boxLength = Float64.(a["box_length"]),
+                schemaVersion = version, quality = quality,
+                pts = pts, cells = cells, edges = edges, c2e = c2e,
+                cellVol = rd(f, "cell_vol"), cvn = rd(f, "cell_vertex_normal"), vertexVol = rd(f, "vertex_vol"),
+                v2cOff = v2cOff, v2cIdx = v2cIdx, ptMk = rd(f["boundary"], "point_markers"), edgeMk = edgeMk,
+                periodic = periodic, perPairs = perPairs, allPairs = allPairs, obstacles = obstacles,
+                hierarchy = hierarchy, step = step)
+    end
+end
+
+# Read all levels of a hierarchy that main wrote. The argument is the path
+# of the YAML config, as for main. The function returns a vector of the
+# load_mesh results, with level 0 (the coarsest) first. It stops with an
+# error when a level file is missing or does not belong to the hierarchy.
+function load_hierarchy(yamlPath::AbstractString)
+    stem = replace(yamlPath, r"\.ya?ml$" => "")
+    file0 = "$(stem)_L0.h5"
+    isfile(file0) || error("$file0 not found. Run writer.jl on a config with the key hierarchy first.")
+    m0 = load_mesh(file0)
+    m0.hierarchy === nothing && error("$file0 has no hierarchy group.")
+    nLevels = m0.hierarchy.nLevels
+    levels = NamedTuple[m0]
+    for k in 1:nLevels - 1
+        file = "$(stem)_L$k.h5"
+        isfile(file) || error("$file not found. The hierarchy has $nLevels levels.")
+        m = load_mesh(file)
+        if m.hierarchy === nothing || m.hierarchy.level != k || m.hierarchy.nLevels != nLevels
+            error("$file does not belong to the hierarchy of $file0.")
+        end
+        push!(levels, m)
+    end
+    return levels
+end
+
 # Return the value of the HDF5 attribute mesh_type. It names the cell
-# type, as writer.py does: triangle for every 2-D mesh and tetra for
+# type: triangle for every 2-D mesh and tetra for
 # every 3-D mesh. The config key mesh_type records how the mesh was made.
 function _h5_mesh_type(meshType::AbstractString)
     (meshType == "kuhn" || meshType == "tetra") && return "tetra"
     return "triangle"
 end
 
-# Return the name of the top XDMF grid. The name stays the name that the
-# old files wrote.
+# Return the name of the top XDMF grid. It is the same for every mesh
+# type.
 function _xdmf_grid_name(meshType::AbstractString)
-    meshType in _delaunay_types() && return "MeshCollection"
-    return "MeshCollection_$meshType"
+    return "MeshCollection"
+end
+
+# Format a number with 6 significant digits, for log lines.
+function _g6(x::Float64)
+    return string(round(x; sigdigits = 6))
+end
+
+# Compute the quality figures of the mesh. Return a dictionary of
+# attribute names and values. A 2-D mesh gets the smallest and the largest
+# triangle angle. A 3-D mesh gets the smallest and the largest dihedral
+# angle and the largest radius-edge ratio. The angles are in degrees.
+function _cell_quality(cells::Matrix{Int}, pts3d::Matrix{Float64}, dim::Int)
+    nCells = size(cells, 1)
+    q = Dict{String,Float64}()
+    if dim == 2
+        minAng = zeros(Float64, nCells)
+        maxAng = zeros(Float64, nCells)
+        triangle_angle_kernel(cells, pts3d, nCells, minAng, maxAng)
+        q["min_angle_deg"] = minimum(minAng)
+        q["max_angle_deg"] = maximum(maxAng)
+    else
+        # The dihedral kernel works in radians. The radius-edge ratio comes
+        # from the circumcenter kernel and the quality kernel.
+        minD = zeros(Float64, nCells)
+        maxD = zeros(Float64, nCells)
+        tet_dihedral_kernel(cells, pts3d, nCells, minD, maxD)
+        ids = collect(1:nCells)
+        vx = pts3d[:, 1]; vy = pts3d[:, 2]; vz = pts3d[:, 3]
+        ccx = zeros(Float64, nCells); ccy = zeros(Float64, nCells); ccz = zeros(Float64, nCells)
+        ccR = zeros(Float64, nCells)
+        cell_circumcenter_3d_kernel(cells, vx, vy, vz, ids, nCells, ccx, ccy, ccz, ccR)
+        hAt = ones(Float64, nCells)
+        ratio = zeros(Float64, nCells)
+        sizeRatio = zeros(Float64, nCells)
+        cell_quality_3d_kernel(cells, vx, vy, vz, ids, nCells, ccR, hAt, ratio, sizeRatio)
+        q["min_dihedral_deg"] = rad2deg(minimum(minD))
+        q["max_dihedral_deg"] = rad2deg(maximum(maxD))
+        q["max_radius_edge_ratio"] = maximum(ratio)
+    end
+    return q
 end
 
 # Write one mesh with all its arrays to one HDF5 file.
 function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, cellVol, cvn, vertexVol,
-                    v2cOff, v2cIdx, ptMk, edgeMk,
+                    v2cOff, v2cIdx, ptMk, edgeMk, quality::Dict{String,Float64},
                     periodic::Tuple, perPairs::Dict, allPairs, box::Tuple, dim::Int,
-                    obstacles::Vector)
+                    obstacles::Vector, hier, step = nothing)
     h5open(h5Path, "w") do f
+        attrs(f)["schema_version"] = 1
         attrs(f)["mesh_type"] = _h5_mesh_type(meshType)
         attrs(f)["dimension"] = dim
         attrs(f)["box_length"] = collect(box)
         attrs(f)["n_vertices"] = size(pts, 1)
         attrs(f)["n_cells"] = size(cells, 1)
         attrs(f)["n_edges"] = size(edges, 1)
+        for key in sort(collect(keys(quality)))
+            attrs(f)[key] = quality[key]
+        end
 
         _write_ds(f, "points", pts)
         _write_ds(f, "cell_to_vertex", cells)
@@ -5975,6 +7539,26 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
         end
         _write_ds(p, "all_pairs", allPairs)
 
+        if step !== nothing
+            dg = create_group(f, "domain")
+            attrs(dg)["kind"] = "backward_facing_step"
+            attrs(dg)["step_length"] = step.length
+            attrs(dg)["step_height"] = step.height
+        end
+
+        if hier !== nothing
+            h = create_group(f, "hierarchy")
+            attrs(h)["level"] = hier.level
+            attrs(h)["n_levels"] = hier.nLevels
+            attrs(h)["refinement"] = "red"
+            attrs(h)["boundary"] = hier.boundary
+            attrs(h)["children_per_cell"] = hier.children
+            if hier.level > 0
+                _write_ds(h, "fine_vertex_parents", hier.vertexParents .- 1)
+                _write_ds(h, "cell_parent", hier.cellParent .- 1)
+            end
+        end
+
         if !isempty(obstacles)
             o = create_group(f, "obstacles")
             attrs(o)["count"] = length(obstacles)
@@ -5996,6 +7580,12 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
     _log(logBuf, "    vertices          : $(size(pts,1))")
     _log(logBuf, "    cells             : $(size(cells,1))")
     _log(logBuf, "    edges             : $(size(edges,1))")
+    if haskey(quality, "min_angle_deg")
+        _log(logBuf, "    quality           : angle min=$(_g6(quality["min_angle_deg"])) max=$(_g6(quality["max_angle_deg"])) deg")
+    else
+        _log(logBuf, "    quality           : dihedral min=$(_g6(quality["min_dihedral_deg"])) max=$(_g6(quality["max_dihedral_deg"])) deg, " *
+                     "radius-edge max=$(_g6(quality["max_radius_edge_ratio"]))")
+    end
 end
 
 # Write one XDMF file that points at the mesh data in one HDF5 file.
@@ -6080,14 +7670,71 @@ end
 # ── Entry point ───────────────────────────────────────────────────────────
 
 # Build one mesh from one YAML config. Write the output files. Every mesh
-# type goes through the same steps after the builder.
+# type goes through the same steps after the builder, in _write_level.
 function main(yamlPath::AbstractString)
     logBuf = IOBuffer()
     cfg = load_config(yamlPath)
-    mt, dim, per, box = cfg["mesh_type"], cfg["dim"], cfg["periodic"], cfg["box_length"]
-
-    _log(logBuf, "Building '$mt' mesh …")
+    _log(logBuf, "Building '$(cfg["mesh_type"])' mesh …")
     res = _build_mesh(logBuf, cfg)
+    stem = replace(yamlPath, r"\.ya?ml$" => "")
+    if cfg["hierarchy"] === nothing
+        _write_level(logBuf, yamlPath, stem, cfg, res, nothing)
+    else
+        _write_hierarchy(logBuf, yamlPath, stem, cfg, res)
+    end
+    return nothing
+end
+
+# Write the levels of a hierarchy. Level 0 is the mesh of the builder.
+# Each next level is the red refinement of the one before. The files are
+# stem_L0, stem_L1, and so on. The function stops with an error before
+# the refinement when the finest level would have more cells than
+# max_cells.
+function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res)
+    H = cfg["hierarchy"]
+    dim = cfg["dim"]
+    children = dim == 2 ? 4 : 8
+    nCoarse = size(res.cells, 1)
+    estimate = Float64(nCoarse) * Float64(children)^(H.levels - 1)
+    if estimate > H.maxCells
+        error("hierarchy: the finest level of $(H.levels) levels would have about $(round(Int, estimate)) cells. " *
+              "The limit max_cells is $(H.maxCells). The coarsest mesh has $nCoarse cells. " *
+              "Use fewer levels, a coarser mesh, or a larger max_cells.")
+    end
+
+    # Level 0 needs the edge array and the edge markers before it refines.
+    if res.edges === nothing
+        edges, c2e = _build_edge_registry(res.cells::Matrix{Int}, dim)
+        res = merge(res, (edges = edges, c2e = c2e))
+    end
+    res = merge(res, (edgeMk = _grid_edge_markers(res, res.edges::Matrix{Int}),))
+
+    parents = nothing
+    for k in 0:H.levels - 1
+        buf = k == 0 ? logBuf : IOBuffer()
+        if k > 0
+            _log(buf, "Refining level $(k - 1) to make level $k …")
+            res, parents = dim == 2 ? _refine_mesh2(res) : _refine_mesh3(res)
+        end
+        _log(buf, "Level $k of $(H.levels - 1): $(size(res.pts, 1)) vertices, $(size(res.cells, 1)) cells")
+        hier = (level = k, nLevels = H.levels, boundary = H.boundary, children = children,
+                vertexParents = parents === nothing ? nothing : parents.vertexParents,
+                cellParent = parents === nothing ? nothing : parents.cellParent)
+        _write_level(buf, yamlPath, "$(stem)_L$k", cfg, res, hier)
+    end
+    return nothing
+end
+
+# Run the steps after the builder on one result record. The function
+# computes the edges, the volumes, the normals, the quality, the
+# vertex-to-cell lists and the periodic pairs. Then it writes the HDF5
+# file and the XDMF file. The path stem has no extension. At the end it
+# appends the provenance record. yamlPath names the config for it.
+# hier is nothing for a mesh without hierarchy. Otherwise it is the
+# NamedTuple of one level. A level after level 0 carries a pointer to
+# level 0 instead of the writer source.
+function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
+    mt, dim, per, box = cfg["mesh_type"], cfg["dim"], cfg["periodic"], cfg["box_length"]
     cells = res.cells::Matrix{Int}
     resPts = res.pts::Matrix{Float64}
     ptMk = res.ptMk::Vector{Int32}
@@ -6118,6 +7765,14 @@ function main(yamlPath::AbstractString)
     for c in 1:nCells
         cellVol[c] = abs(cellVol[c])
     end
+    if !isempty(res.obstacles)
+        exactObs, share = _obstacle_capture(res.obstacles, box, dim, sum(cellVol), res.step)
+        _log(logBuf, "  obstacle volume captured by the mesh: $(round(100 * share, digits = 2)) percent of $(round(exactObs, sigdigits = 6))")
+        if hier !== nothing && hier.level == 0 && share < 0.95
+            _log(logBuf, "  [warn] hierarchy: the coarsest mesh captures $(round(100 * share, digits = 1)) percent of the obstacle volume. " *
+                         "Every level keeps this boundary. Use a smaller mesh size on the obstacles.")
+        end
+    end
 
     _log(logBuf, "Computing per-cell vertex normals …")
     cvn = zeros(Float64, nCells, dim + 1, 3)
@@ -6126,6 +7781,9 @@ function main(yamlPath::AbstractString)
     else
         cell_vertex_normal_3d_kernel(cells, pts3d, nCells, cvn)
     end
+
+    _log(logBuf, "Computing cell quality …")
+    quality = _cell_quality(cells, pts3d, dim)
 
     _log(logBuf, "Computing vertex volumes …")
     vertexVol = zeros(Float64, nPts)
@@ -6146,15 +7804,20 @@ function main(yamlPath::AbstractString)
     cellsOut = cells .- 1
     edgesOut = edges .- 1
 
-    hdf5Path = replace(yamlPath, r"\.ya?ml$" => ".h5")
-    xdmfPath = replace(yamlPath, r"\.ya?ml$" => ".xdmf")
+    hdf5Path = stem * ".h5"
+    xdmfPath = stem * ".xdmf"
     write_hdf5(logBuf, hdf5Path, mt, pts3d, cellsOut, edgesOut, c2e, cellVol, cvn, vertexVol,
-               v2cOff, v2cIdx, ptMk, edgeMk, per, perPairs, allPairs, box, dim,
-               res.obstacles)
+               v2cOff, v2cIdx, ptMk, edgeMk, quality, per, perPairs, allPairs, box, dim,
+               res.obstacles, hier, res.step)
     write_xdmf(logBuf, xdmfPath, hdf5Path, nPts, nCells, size(edges, 1), dim, mt)
 
     terminalText = String(take!(logBuf))
-    _append_provenance(logBuf, xdmfPath, yamlPath, read(yamlPath, String), terminalText, read(@__FILE__, String))
+    if hier !== nothing && hier.level > 0
+        scriptText = "The writer source is in $(replace(basename(stem), r"_L[0-9]+$" => "_L0")).xdmf."
+    else
+        scriptText = read(@__FILE__, String)
+    end
+    _append_provenance(logBuf, xdmfPath, yamlPath, read(yamlPath, String), terminalText, scriptText)
 end
 
 # Run main on one YAML file, or on every YAML file in one folder.
