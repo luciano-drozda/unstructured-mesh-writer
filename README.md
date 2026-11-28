@@ -1,15 +1,13 @@
 # unstructured-mesh-writer
 A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 
-Two writers produce the same HDF5/XDMF schema:
+`writer.jl` is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
+Run `julia --project=. writer.jl config.yaml` or `julia --project=. writer.jl configs_dir/`.
 
-- `writer.py` (Python, MeshPy for `triangle` and `tetra`): `python writer.py config.yaml` or `python writer.py configs_dir/`.
-- `writer.jl` (Julia, no mesher library; Delaunay refinement is built in): `julia --project=. writer.jl config.yaml` or `julia --project=. writer.jl configs_dir/`.
-
-Both write `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
+It writes `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
 `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
-The header of each writer lists the config keys. The 2-D `diagonal` names are
-`backslash` (default), `slash` and `alternate` in both writers.
+The header of `writer.jl` lists the config keys. The 2-D `diagonal` names are
+`backslash` (default), `slash` and `alternate`.
 
 ## HDF5 schema
 
@@ -32,7 +30,7 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
 `box_length`, `n_vertices`, `n_cells`, `n_edges`.
 
-Quality attributes (floats, angles in degrees; both writers compute them the same way and log them):
+Quality attributes (floats, angles in degrees; `writer.jl` computes them and logs them):
 
 | Mesh | Attributes |
 |---|---|
@@ -50,7 +48,7 @@ The key `mesh_options: min_dihedral` sets the goal in degrees. The default is 10
 The goal is not a guarantee. The log lists, for each pass, the flips done and the candidates rejected, and the number of cells below the goal before and after. A `[warn]` line appears when cells stay below the goal.
 A flip is kept only when the new cells fill the same space with a positive volume, the smallest dihedral angle rises by at least 1 degree,
 and the radius-edge ratio stays within the larger of the old ratio and `radius_edge_bound`. The smoothing sweeps run after the flips.
-In the 10 reference `tetra` meshes the number of cells below 10 degrees fell from 210 to 4. `writer.py` has no such step.
+In the 10 reference `tetra` meshes the number of cells below 10 degrees fell from 210 to 4.
 
 The key `mesh_options: max_dihedral` sets a goal for the largest dihedral angle, in degrees. The value must be 0 (off, the default) or in [90, 180). The flip pass uses the goal in the same way as `min_dihedral`.
 A cell is a candidate when it is below the first goal or above the second goal. The goal for the smallest angle has priority: a flip may not make a cell below it worse to gain on a large angle. Among the other cells, a flip must raise the smaller of the two margins of the cells it replaces by at least 1 degree.
@@ -132,8 +130,8 @@ The next example is not a feature of the writer. It shows how a kernel can read 
 
 ```julia
 include("writer.jl")
-main("gallery_hierarchy/hier_triangle_circle.yaml")
-levels = load_hierarchy("gallery_hierarchy/hier_triangle_circle.yaml")
+main("gallery/hier_triangle_circle.yaml")
+levels = load_hierarchy("gallery/hier_triangle_circle.yaml")
 coarse, fine = levels[1], levels[2]
 vp = fine.hierarchy.vertexParents       # (nFine, 2), 1-based coarse vertices
 uC = coarse.pts[:, 1]                    # a coarse nodal field
@@ -222,14 +220,14 @@ These numbers are the reason for the default `max_cells: 2000000`. They come fro
 
 ### Gallery of hierarchies
 
-The folder `gallery_hierarchy/` holds 4 configs and one image for each level.
+The folder `gallery/` holds 4 hierarchy configs (`hier_*`) and one image for each level.
 
 | Level 0 | Level 1 | Level 2 |
 |---|---|---|
-| ![hier_triangle_circle_L0](gallery_hierarchy/hier_triangle_circle_L0.png)<br><b>hier_triangle_circle, level 0</b> | ![hier_triangle_circle_L1](gallery_hierarchy/hier_triangle_circle_L1.png)<br><b>level 1</b> | ![hier_triangle_circle_L2](gallery_hierarchy/hier_triangle_circle_L2.png)<br><b>level 2</b> |
-| ![hier_kuhn_L0](gallery_hierarchy/hier_kuhn_L0.png)<br><b>hier_kuhn, level 0</b> | ![hier_kuhn_L1](gallery_hierarchy/hier_kuhn_L1.png)<br><b>level 1</b> | ![hier_kuhn_L2](gallery_hierarchy/hier_kuhn_L2.png)<br><b>level 2</b> |
-| ![hier_tetra_sphere_L0](gallery_hierarchy/hier_tetra_sphere_L0.png)<br><b>hier_tetra_sphere, level 0</b> | ![hier_tetra_sphere_L1](gallery_hierarchy/hier_tetra_sphere_L1.png)<br><b>level 1</b> | ![hier_tetra_sphere_L2](gallery_hierarchy/hier_tetra_sphere_L2.png)<br><b>level 2</b> |
-| ![hier_gridsplit_stretched_L0](gallery_hierarchy/hier_gridsplit_stretched_L0.png)<br><b>hier_gridsplit_stretched, level 0</b> | ![hier_gridsplit_stretched_L1](gallery_hierarchy/hier_gridsplit_stretched_L1.png)<br><b>level 1</b> | ![hier_gridsplit_stretched_L2](gallery_hierarchy/hier_gridsplit_stretched_L2.png)<br><b>level 2</b> |
+| ![hier_triangle_circle_L0](gallery/hier_triangle_circle_L0.png)<br><b>hier_triangle_circle, level 0</b> | ![hier_triangle_circle_L1](gallery/hier_triangle_circle_L1.png)<br><b>level 1</b> | ![hier_triangle_circle_L2](gallery/hier_triangle_circle_L2.png)<br><b>level 2</b> |
+| ![hier_kuhn_L0](gallery/hier_kuhn_L0.png)<br><b>hier_kuhn, level 0</b> | ![hier_kuhn_L1](gallery/hier_kuhn_L1.png)<br><b>level 1</b> | ![hier_kuhn_L2](gallery/hier_kuhn_L2.png)<br><b>level 2</b> |
+| ![hier_tetra_sphere_L0](gallery/hier_tetra_sphere_L0.png)<br><b>hier_tetra_sphere, level 0</b> | ![hier_tetra_sphere_L1](gallery/hier_tetra_sphere_L1.png)<br><b>level 1</b> | ![hier_tetra_sphere_L2](gallery/hier_tetra_sphere_L2.png)<br><b>level 2</b> |
+| ![hier_gridsplit_stretched_L0](gallery/hier_gridsplit_stretched_L0.png)<br><b>hier_gridsplit_stretched, level 0</b> | ![hier_gridsplit_stretched_L1](gallery/hier_gridsplit_stretched_L1.png)<br><b>level 1</b> | ![hier_gridsplit_stretched_L2](gallery/hier_gridsplit_stretched_L2.png)<br><b>level 2</b> |
 
 `hier_gridsplit_stretched` has 4 levels. Its level 3 image is `hier_gridsplit_stretched_L3.png`.
 
@@ -298,40 +296,12 @@ A hierarchy works with a step on all four mesh types. The refinement copies the 
 
 ### Gallery of steps
 
-The folder `gallery_step/` holds one config and one image for each mesh type. The `triangle` mesh has a circle downstream of the step.
+The folder `gallery/` holds 4 step configs (`step_*`), one for each mesh type, with one image each. The `triangle` mesh has a circle downstream of the step.
 
 | | |
 |---|---|
-| ![step_gridsplit](gallery_step/step_gridsplit.png)<br><b>step_gridsplit</b> | ![step_triangle](gallery_step/step_triangle.png)<br><b>step_triangle</b> |
-| ![step_kuhn](gallery_step/step_kuhn.png)<br><b>step_kuhn</b> | ![step_tetra](gallery_step/step_tetra.png)<br><b>step_tetra</b> |
-
-## Known limitations of `writer.py`
-
-Status: documented on 2026-11-12. These problems are not fixed. The work now focuses on `writer.jl`. `writer.py` is unchanged.
-
-### 1. Slivers in `tetra` meshes
-
-`writer.py` calls TetGen with the options `pqe` and does not improve the mesh afterwards. The meshes keep slivers.
-I ran `writer.py` on 9 box configs (with and without a sphere) of 1,310 to 23,441 cells and ran `writer.jl` on 9 comparable configs.
-The numbers come from `tools/quality_stats.py`.
-
-| | Smallest dihedral angle | Cells below 10 degrees | Largest dihedral angle |
-|---|---|---|---|
-| `writer.py` | 1.6 to 6.3 degrees | 1 to 53 per mesh (0.1 to 0.5 percent) | up to 176.9 degrees |
-| `writer.jl` with `min_dihedral: 0` | 0.6 to 6.9 degrees | 10 to 67 per mesh (0.2 to 0.75 percent) | up to 179.1 degrees |
-| `writer.jl`, default | 10.06 to 10.79 degrees | none | 161 to 164.7 degrees |
-
-The same box therefore gets a different mesh quality from the two writers. The attributes `min_dihedral_deg`, `max_dihedral_deg` and `max_radius_edge_ratio` in the HDF5 file show the effect.
-An idea that I did not test: TetGen may accept a minimum dihedral angle in its `q` switch (from memory, not verified).
-
-### 2. Periodic `tetra` meshes are not periodic
-
-With `periodic: [true, true, true]` and `mesh_type: tetra`, `writer.py` prints warnings such as `periodic_x: 45 lo vs 48 hi vertices`.
-The opposite faces then have different vertex sets, so the pairs in `/periodicity` are incomplete.
-The periodic and the non-periodic meshes of the same config had the same cell count and the same quality values. The request for periodicity had no effect on the mesh.
-`writer.jl` makes matching faces. Its tests check them.
-The likely cause is that TetGen refines the boundary of each face on its own. I did not verify this.
-Do not use periodic `tetra` meshes from `writer.py` without a check of the pairs.
+| ![step_gridsplit](gallery/step_gridsplit.png)<br><b>step_gridsplit</b> | ![step_triangle](gallery/step_triangle.png)<br><b>step_triangle</b> |
+| ![step_kuhn](gallery/step_kuhn.png)<br><b>step_kuhn</b> | ![step_tetra](gallery/step_tetra.png)<br><b>step_tetra</b> |
 
 ## Julia environment
 
@@ -347,24 +317,27 @@ Make such a folder with `tools/run_writer_on_configs.sh writer.jl <folder>`. It 
 
 ## Gallery
 
+The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `writer.jl` writes.
+The names show the group: `step_*` are backward-facing steps, `hier_*` are hierarchies with one image for each level, and the other names are plain meshes.
+
 ### Triangle
 
 | | |
 |---|---|
 | ![triangle_plain](gallery/triangle_plain.png)<br><b><span style="font-size: 1.1em;">triangle_plain</span></b> | ![triangle_circle](gallery/triangle_circle.png)<br><b><span style="font-size: 1.1em;">triangle_circle</span></b> |
-| ![triangle_rectangle](gallery/triangle_rectangle.png)<br><b><span style="font-size: 1.1em;">triangle_rectangle</span></b> | |
+| ![triangle_rectangle](gallery/triangle_rectangle.png)<br><b><span style="font-size: 1.1em;">triangle_rectangle</span></b> |  |
 
 ### Tetra
 
 | | |
 |---|---|
-| ![tetra_plain](gallery/tetra_plain.png)<br><b><span style="font-size: 1.1em;">tetra_plain</span></b> | |
+| ![tetra_plain](gallery/tetra_plain.png)<br><b><span style="font-size: 1.1em;">tetra_plain</span></b> |  |
 
 ### Equilateral
 
 | | |
 |---|---|
-| ![equilateral_plain](gallery/equilateral_plain.png)<br><b><span style="font-size: 1.1em;">equilateral_plain</span></b> | |
+| ![equilateral_plain](gallery/equilateral_plain.png)<br><b><span style="font-size: 1.1em;">equilateral_plain</span></b> |  |
 
 ### Gridsplit
 
@@ -372,7 +345,7 @@ Make such a folder with `tools/run_writer_on_configs.sh writer.jl <folder>`. It 
 |---|---|
 | ![gridsplit_backslash](gallery/gridsplit_backslash.png)<br><b><span style="font-size: 1.1em;">gridsplit_backslash</span></b> | ![gridsplit_slash](gallery/gridsplit_slash.png)<br><b><span style="font-size: 1.1em;">gridsplit_slash</span></b> |
 | ![gridsplit_alternate](gallery/gridsplit_alternate.png)<br><b><span style="font-size: 1.1em;">gridsplit_alternate</span></b> | ![gridsplit_stretched_onesided](gallery/gridsplit_stretched_onesided.png)<br><b><span style="font-size: 1.1em;">gridsplit_stretched_onesided</span></b> |
-| ![gridsplit_stretched_symmetric](gallery/gridsplit_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">gridsplit_stretched_symmetric</span></b> | |
+| ![gridsplit_stretched_symmetric](gallery/gridsplit_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">gridsplit_stretched_symmetric</span></b> |  |
 
 ### Kuhn
 
@@ -381,45 +354,4 @@ Make such a folder with `tools/run_writer_on_configs.sh writer.jl <folder>`. It 
 | ![kuhn_main](gallery/kuhn_main.png)<br><b><span style="font-size: 1.1em;">kuhn_main</span></b> | ![kuhn_flip_x](gallery/kuhn_flip_x.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_x</span></b> |
 | ![kuhn_flip_y](gallery/kuhn_flip_y.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_y</span></b> | ![kuhn_flip_z](gallery/kuhn_flip_z.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_z</span></b> |
 | ![kuhn_alternate_layers](gallery/kuhn_alternate_layers.png)<br><b><span style="font-size: 1.1em;">kuhn_alternate_layers</span></b> | ![kuhn_stretched_onesided](gallery/kuhn_stretched_onesided.png)<br><b><span style="font-size: 1.1em;">kuhn_stretched_onesided</span></b> |
-| ![kuhn_stretched_symmetric](gallery/kuhn_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">kuhn_stretched_symmetric</span></b> | |
-
-## Gallery (writer.jl)
-
-The folder `gallery_julia/` holds the same cases for `writer.jl`: the YAML configs and the images that `render.py` makes from the files `writer.jl` writes.
-The structured configs (`equilateral`, `gridsplit`, `kuhn`) are the same as in `gallery/`, and so are their meshes. The `triangle` and `tetra` configs use `mesh_options` (`mesh_size`) because `writer.jl` has its own mesher, so those meshes differ from the Python ones.
-
-### Triangle
-
-| | |
-|---|---|
-| ![triangle_plain](gallery_julia/triangle_plain.png)<br><b><span style="font-size: 1.1em;">triangle_plain</span></b> | ![triangle_circle](gallery_julia/triangle_circle.png)<br><b><span style="font-size: 1.1em;">triangle_circle</span></b> |
-| ![triangle_rectangle](gallery_julia/triangle_rectangle.png)<br><b><span style="font-size: 1.1em;">triangle_rectangle</span></b> |  |
-
-### Tetra
-
-| | |
-|---|---|
-| ![tetra_plain](gallery_julia/tetra_plain.png)<br><b><span style="font-size: 1.1em;">tetra_plain</span></b> |  |
-
-### Equilateral
-
-| | |
-|---|---|
-| ![equilateral_plain](gallery_julia/equilateral_plain.png)<br><b><span style="font-size: 1.1em;">equilateral_plain</span></b> |  |
-
-### Gridsplit
-
-| | |
-|---|---|
-| ![gridsplit_backslash](gallery_julia/gridsplit_backslash.png)<br><b><span style="font-size: 1.1em;">gridsplit_backslash</span></b> | ![gridsplit_slash](gallery_julia/gridsplit_slash.png)<br><b><span style="font-size: 1.1em;">gridsplit_slash</span></b> |
-| ![gridsplit_alternate](gallery_julia/gridsplit_alternate.png)<br><b><span style="font-size: 1.1em;">gridsplit_alternate</span></b> | ![gridsplit_stretched_onesided](gallery_julia/gridsplit_stretched_onesided.png)<br><b><span style="font-size: 1.1em;">gridsplit_stretched_onesided</span></b> |
-| ![gridsplit_stretched_symmetric](gallery_julia/gridsplit_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">gridsplit_stretched_symmetric</span></b> |  |
-
-### Kuhn
-
-| | |
-|---|---|
-| ![kuhn_main](gallery_julia/kuhn_main.png)<br><b><span style="font-size: 1.1em;">kuhn_main</span></b> | ![kuhn_flip_x](gallery_julia/kuhn_flip_x.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_x</span></b> |
-| ![kuhn_flip_y](gallery_julia/kuhn_flip_y.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_y</span></b> | ![kuhn_flip_z](gallery_julia/kuhn_flip_z.png)<br><b><span style="font-size: 1.1em;">kuhn_flip_z</span></b> |
-| ![kuhn_alternate_layers](gallery_julia/kuhn_alternate_layers.png)<br><b><span style="font-size: 1.1em;">kuhn_alternate_layers</span></b> | ![kuhn_stretched_onesided](gallery_julia/kuhn_stretched_onesided.png)<br><b><span style="font-size: 1.1em;">kuhn_stretched_onesided</span></b> |
-| ![kuhn_stretched_symmetric](gallery_julia/kuhn_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">kuhn_stretched_symmetric</span></b> |  |
+| ![kuhn_stretched_symmetric](gallery/kuhn_stretched_symmetric.png)<br><b><span style="font-size: 1.1em;">kuhn_stretched_symmetric</span></b> |  |

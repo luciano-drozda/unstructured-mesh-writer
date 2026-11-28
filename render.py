@@ -80,7 +80,7 @@ def render_one(xdmf_path: Path, view, width: int, height: int) -> None:
     disp.SetScalarBarVisibility(view, False)
 
     # Decide 2-D vs 3-D from the data's actual bounding box (robust even if
-    # you point this at an XDMF that isn't from writer.py)
+    # you point this at an XDMF that isn't from writer.jl)
     xmin, xmax, ymin, ymax, zmin, zmax = reader.GetDataInformation().GetBounds()
     dx, dy, dz = xmax - xmin, ymax - ymin, zmax - zmin
     is_3d = dz > 1e-9 * max(dx, dy, 1.0)

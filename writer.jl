@@ -123,8 +123,8 @@ shared vertex.
 
 Output: one HDF5 file and one XDMF file next to each YAML file. The
 attribute mesh_type of the HDF5 file names the cell type: triangle for
-every 2-D mesh and tetra for every 3-D mesh, as in writer.py.
-The attribute schema_version is 1, as in writer.py: row-major (N, k)
+every 2-D mesh and tetra for every 3-D mesh.
+The attribute schema_version is 1: row-major (N, k)
 datasets and 0-based connectivity. It increases when a dataset layout or
 a dataset meaning changes.
 The dataset boundary/edge_markers exists for 2-D meshes only. The group
@@ -229,7 +229,7 @@ end
 # pos: length n+1 output array; pos[i] is the i-th breakpoint, 1-based
 function stretch_positions_kernel(n, ratio, symmetric, pos)
     if symmetric == 1 && n >= 2
-        # With an odd n the right half gets the extra cell, as in writer.py.
+        # With an odd n the right half gets the extra cell.
         nLeft = div(n, 2)
         nRight = n - div(n, 2)
         wSumLeft = 0.0
@@ -7443,7 +7443,7 @@ function load_hierarchy(yamlPath::AbstractString)
 end
 
 # Return the value of the HDF5 attribute mesh_type. It names the cell
-# type, as writer.py does: triangle for every 2-D mesh and tetra for
+# type: triangle for every 2-D mesh and tetra for
 # every 3-D mesh. The config key mesh_type records how the mesh was made.
 function _h5_mesh_type(meshType::AbstractString)
     (meshType == "kuhn" || meshType == "tetra") && return "tetra"
@@ -7451,7 +7451,7 @@ function _h5_mesh_type(meshType::AbstractString)
 end
 
 # Return the name of the top XDMF grid. It is the same for every mesh
-# type, as in writer.py.
+# type.
 function _xdmf_grid_name(meshType::AbstractString)
     return "MeshCollection"
 end

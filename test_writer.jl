@@ -2078,8 +2078,8 @@ if haveIO
     # ── Gallery (version 2) ───────────────────────────────────────────
     # The 17 configs of the gallery. Each one is written, then read back.
     # The tests check the schema, the layout, the numbering and the
-    # orientation. These are the properties that ParaView and writer.py
-    # rely on. The fields: name, YAML text, dimension, vertex count, cell
+    # orientation. These are the properties that ParaView and other
+    # readers rely on. The fields: name, YAML text, dimension, vertex count, cell
     # count, whether the counts are exact (the Delaunay counts only need
     # to lie within 10 percent), and the sum of the cell volumes.
     # load_mesh stops on a file with the wrong schema_version or none.
@@ -2174,13 +2174,16 @@ if haveIO
         check("gallery $name: no vertex is unused", length(unique(vec(cells))) == nv)
     end
 
-    # The stored folder gallery_julia/ holds one YAML config and one PNG per
-    # gallery case. Every config must load, and the names must match the cases above.
-    storedDir = joinpath(dirname(writerPath), "gallery_julia")
+    # The stored folder gallery/ holds one YAML config and one PNG per
+    # gallery case. The names that start with step_ or hier_ belong to the step
+    # and hierarchy examples, which the tests below check. Every other config
+    # must load, and the names must match the cases above.
+    storedDir = joinpath(dirname(writerPath), "gallery")
     if isdir(storedDir)
-        storedNames = sort([splitext(f)[1] for f in readdir(storedDir) if endswith(f, ".yaml")])
-        check("gallery_julia: the YAML names are the gallery case names", storedNames == sort([c[1] for c in galleryCases]))
-        check("gallery_julia: every YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedNames))
+        storedNames = sort([splitext(f)[1] for f in readdir(storedDir)
+                            if endswith(f, ".yaml") && !startswith(f, "step_") && !startswith(f, "hier_")])
+        check("gallery: the YAML names are the gallery case names", storedNames == sort([c[1] for c in galleryCases]))
+        check("gallery: every YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedNames))
         loads(n) = try
             W.load_config(joinpath(storedDir, "$n.yaml"))
             true
@@ -2188,7 +2191,7 @@ if haveIO
             false
         end
         okLoad = all(loads, storedNames)
-        check("gallery_julia: every YAML loads as a config", okLoad)
+        check("gallery: every YAML loads as a config", okLoad)
     end
 
     # ── Hierarchy ─────────────────────────────────────────────────────
@@ -2515,35 +2518,36 @@ if haveIO
         check("hierarchy: the error writes no file", !isfile(joinpath(hierDir, "h_big_L0.h5")))
     end
 
-    # The stored folder gallery_hierarchy/ holds the configs of the hierarchy
-    # examples and one PNG for each level. Every config must load, and each
-    # level needs its image.
+    # The stored folder gallery/ holds the configs of the hierarchy
+    # examples (names that start with hier_) and one PNG for each level.
+    # Every config must load, and each level needs its image.
     let
-        hierGallery = joinpath(dirname(writerPath), "gallery_hierarchy")
+        hierGallery = joinpath(dirname(writerPath), "gallery")
         if isdir(hierGallery)
-            names = sort([splitext(f)[1] for f in readdir(hierGallery) if endswith(f, ".yaml")])
-            check("gallery_hierarchy: the folder holds the 4 example configs", length(names) == 4)
+            names = sort([splitext(f)[1] for f in readdir(hierGallery) if endswith(f, ".yaml") && startswith(f, "hier_")])
+            check("gallery: the folder holds the 4 hierarchy example configs", length(names) == 4)
             for n in names
                 cfg = try
                     W.load_config(joinpath(hierGallery, "$n.yaml"))
                 catch
                     nothing
                 end
-                check("gallery_hierarchy: $n loads and has the key hierarchy", cfg !== nothing && cfg["hierarchy"] !== nothing)
+                check("gallery: $n loads and has the key hierarchy", cfg !== nothing && cfg["hierarchy"] !== nothing)
                 cfg === nothing && continue
-                check("gallery_hierarchy: $n has one PNG for each of its $(cfg["hierarchy"].levels) levels",
+                check("gallery: $n has one PNG for each of its $(cfg["hierarchy"].levels) levels",
                       all(k -> isfile(joinpath(hierGallery, "$(n)_L$(k).png")), 0:cfg["hierarchy"].levels - 1))
             end
         end
     end
 
-    # The stored folder gallery_step/ holds one config and one PNG for each
-    # mesh type. Every config must load and must have the key step.
+    # The stored folder gallery/ holds one step config (names that start with
+    # step_) and one PNG for each mesh type. Every config must load and must
+    # have the key step.
     let
-        stepGallery = joinpath(dirname(writerPath), "gallery_step")
+        stepGallery = joinpath(dirname(writerPath), "gallery")
         if isdir(stepGallery)
-            names = sort([splitext(f)[1] for f in readdir(stepGallery) if endswith(f, ".yaml")])
-            check("gallery_step: the folder holds one config for each of the 4 mesh types",
+            names = sort([splitext(f)[1] for f in readdir(stepGallery) if endswith(f, ".yaml") && startswith(f, "step_")])
+            check("gallery: the folder holds one step config for each of the 4 mesh types",
                   names == ["step_gridsplit", "step_kuhn", "step_tetra", "step_triangle"])
             for n in names
                 cfg = try
@@ -2551,8 +2555,8 @@ if haveIO
                 catch
                     nothing
                 end
-                check("gallery_step: $n loads and has the key step", cfg !== nothing && cfg["step"] !== nothing)
-                check("gallery_step: $n has a PNG", isfile(joinpath(stepGallery, "$n.png")))
+                check("gallery: $n loads and has the key step", cfg !== nothing && cfg["step"] !== nothing)
+                check("gallery: $n has a PNG", isfile(joinpath(stepGallery, "$n.png")))
             end
         end
     end

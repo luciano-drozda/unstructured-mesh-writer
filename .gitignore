@@ -1,17 +1,10 @@
-# Triangle and Tetrahedral filtered out versions
-writer_tri.py
-writer_tetra.py
-
 # DS Store
 .DS_Store
 
 # PNG files
-# but those in some folder named 'gallery'
+# but those in the folder named 'gallery'
 *.png
-!**/gallery/**/*.png
-!**/gallery_julia/**/*.png
-!**/gallery_hierarchy/**/*.png
-!**/gallery_step/**/*.png
+!gallery/*.png
 
 # HDF5 and XMF files
 *.h5
