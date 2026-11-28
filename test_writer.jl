@@ -24,6 +24,17 @@ using Writer
 WCore = Writer
 W = Writer
 repoRoot = @__DIR__
+
+# Generate the mesh program of one YAML file, load it in a new module and
+# run it. The output files go next to the YAML file.
+function genmain(yamlPath)
+    program = Writer.writer_file(yamlPath)
+    mod = Module(:Program)
+    Base.include(mod, program)
+    stem = replace(yamlPath, r"\.ya?ml$" => "")
+    Base.invokelatest(mod.main, stem)
+    return nothing
+end
 # The source text of the package, for the tests of the names.
 text = read(joinpath(repoRoot, "src", "Writer.jl"), String)
 
@@ -1877,14 +1888,14 @@ begin
         yaml = joinpath(dir, "$name.yaml")
         write(yaml, yamlText)
         redirect_stdout(devnull) do
-            W.main(yaml)
+            genmain(yaml)
         end
         d1 = read_all(joinpath(dir, "$name.h5"))
         # A run twice gives the same file content.
         yaml2 = joinpath(dir, "$(name)_again.yaml")
         write(yaml2, yamlText)
         redirect_stdout(devnull) do
-            W.main(yaml2)
+            genmain(yaml2)
         end
         d2 = read_all(joinpath(dir, "$(name)_again.h5"))
         check("$name: a run twice gives the same HDF5 content", d1 == d2)
@@ -2011,7 +2022,7 @@ begin
         check("$name: the XDMF topology is $(dim == 2 ? "Triangle" : "Tetrahedron")",
               occursin("TopologyType=\"$(dim == 2 ? "Triangle" : "Tetrahedron")\"", xdmf))
         check("$name: the top XDMF grid is named MeshCollection", occursin("<Grid Name=\"MeshCollection\" GridType=\"Collection\"", xdmf))
-        check("$name: the provenance label WRITER.JL SOURCE is present", occursin("WRITER.JL SOURCE", xdmf))
+        check("$name: the provenance label PROGRAM SOURCE is present", occursin("PROGRAM SOURCE", xdmf))
         check("$name: the provenance holds the YAML text", occursin("YAML CONFIG: $name.yaml", xdmf))
     end
 
@@ -2038,24 +2049,146 @@ begin
     end
 
 
-    # Directory mode (section 12.3.6): all five types and one bad config.
+    # Folder mode: all five types and one bad config.
     dirMode = joinpath(dir, "many")
     mkpath(dirMode)
     for (name, yamlText, _...) in cases[1:5]
         write(joinpath(dirMode, "$name.yaml"), yamlText)
     end
-    write(joinpath(dirMode, "zz_bad.yaml"), "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\ndiagonal: flip_w\n")
+    write(joinpath(dirMode, "zz_bad.yaml"), "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\ngmsh_options:\n  Mesh.MeshSizeMax: 0.1\n")
     outFile = joinpath(dir, "many.out")
-    errFile = joinpath(dir, "many.err")
-    proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot -e "using Writer; Writer.process(ARGS[1])" $dirMode`); stdout = outFile, stderr = errFile))
+    folderError = nothing
+    open(outFile, "w") do io
+        redirect_stdout(io) do
+            try
+                Writer.writer_file(dirMode)
+            catch e
+                global folderError = sprint(showerror, e)
+            end
+        end
+    end
     outText = read(outFile, String)
-    errText = read(errFile, String)
-    check("directory mode: the bad config makes the exit code 1", proc.exitcode == 1)
-    check("directory mode: the bad config is reported", occursin("[error] zz_bad.yaml", outText) && occursin("diagonal", outText))
-    check("directory mode: the good configs are built",
+    check("folder mode: the bad config makes an error at the end", folderError !== nothing)
+    check("folder mode: the bad config is reported", occursin("[error] zz_bad.yaml", outText) && occursin("gmsh_options", outText))
+    check("folder mode: the error lists the failed config", folderError !== nothing && occursin("1 config(s) failed: zz_bad.yaml", folderError))
+    check("folder mode: each good config has a program in its own subfolder",
+          all(isfile(joinpath(dirMode, "$n-writer-gen", "$n.jl")) for (n, _...) in cases[1:5]))
+    check("folder mode: the bad config writes no subfolder", !isdir(joinpath(dirMode, "zz_bad-writer-gen")))
+    check("folder mode: the folder holds no other file than the YAML files and the subfolders",
+          sort(readdir(dirMode)) == sort(vcat(["$n.yaml" for (n, _...) in cases[1:5]], ["$n-writer-gen" for (n, _...) in cases[1:5]], ["zz_bad.yaml"])))
+    for (n, _...) in cases[1:5]
+        mod = Module(:Program)
+        Base.include(mod, joinpath(dirMode, "$n-writer-gen", "$n.jl"))
+        Base.invokelatest(mod.main, joinpath(dirMode, n))
+    end
+    check("folder mode: the programs build the meshes",
           all(isfile(joinpath(dirMode, "$n.h5")) && isfile(joinpath(dirMode, "$n.xdmf")) for (n, _...) in cases[1:5]))
-    check("directory mode: the bad config writes no file", !isfile(joinpath(dirMode, "zz_bad.h5")))
-    check("directory mode: the failure line is on the screen", occursin("Completed with 1 failure(s): zz_bad.yaml", errText))
+
+    # ── Generator tests (step 2 of the plan) ─────────────────────────
+    println("Generator")
+    # True when two values are equal in value and in type.
+    function same_value(a, b)
+        typeof(a) == typeof(b) || return false
+        if a isa AbstractDict
+            keys(a) == keys(b) && all(same_value(a[k], b[k]) for k in keys(a))
+        elseif a isa AbstractArray || a isa Tuple
+            length(a) == length(b) && all(same_value(x, y) for (x, y) in zip(a, b))
+        elseif a isa NamedTuple
+            keys(a) == keys(b) && all(same_value(a[k], b[k]) for k in keys(a))
+        else
+            isequal(a, b)
+        end
+    end
+    genDir = joinpath(dir, "gen")
+    mkpath(genDir)
+    hierYaml = joinpath(genDir, "hier_kuhn.yaml")
+    cp(joinpath(repoRoot, "gallery", "hier_kuhn.yaml"), hierYaml)
+    stepYaml = joinpath(genDir, "step_triangle.yaml")
+    cp(joinpath(repoRoot, "gallery", "step_triangle.yaml"), stepYaml)
+    genYamls = vcat([joinpath(dirMode, "$n.yaml") for (n, _...) in cases[1:5]], [hierYaml, stepYaml])
+    redirect_stdout(devnull) do
+        Writer.writer_file(hierYaml)
+        Writer.writer_file(stepYaml)
+    end
+    exprsW, _ = Writer.writer_split_items(Writer.writer_body_text())
+    defsW = Set(Writer.writer_defined_name(e) for e in exprsW if Writer.writer_defined_name(e) !== nothing)
+    for yf in genYamls
+        base = replace(basename(yf), ".yaml" => "")
+        prog = joinpath(dirname(yf), base * "-writer-gen", base * ".jl")
+        ptxt = read(prog, String)
+        cfgG = Writer.load_config(yf)
+        mt = cfgG["mesh_type"]
+        parsed = Meta.parseall(ptxt)
+        check("generator $base: the program parses", !any(e -> e isa Expr && e.head === :error, parsed.args))
+        exprsP, _ = Writer.writer_split_items(ptxt)
+        defsP = Set(Writer.writer_defined_name(e) for e in exprsP if Writer.writer_defined_name(e) !== nothing)
+        usedP = Set{Symbol}()
+        for e in exprsP
+            Writer.writer_collect_symbols!(usedP, e)
+        end
+        missingNames = sort([string(n) for n in usedP if n in defsW && !(n in defsP)])
+        check("slicer $base: every function that the program uses is in the program ($missingNames)", isempty(missingNames))
+        check("slicer $base: the program holds the builder of its mesh type", Symbol("_build_" * mt) in defsP)
+        check("slicer $base: the program holds no generator code and no YAML code",
+              !(:writer_file in defsP) && !(:load_config in defsP) && !(:_check_config in defsP) && !occursin("YAML.", ptxt))
+        check("slicer $base: the hierarchy code is in the program only for a hierarchy",
+              (:_write_hierarchy in defsP) == (cfgG["hierarchy"] !== nothing))
+        check("generator $base: the program has no using line for a package outside HDF5, LinearAlgebra, Random",
+              sort([m.captures[1] for m in eachmatch(r"(?m)^using (\w+)", ptxt)]) == ["HDF5", "LinearAlgebra", "Random"])
+        # The config literal gives back the checked config, in value and in type.
+        mod = Module(:Program)
+        Base.include(mod, prog)
+        check("config literal $base: equals the checked config in value and in type",
+              same_value(Base.invokelatest(mod._program_config), cfgG))
+        check("config literal $base: the YAML text is the text of the file", Base.invokelatest(mod._program_yaml) == read(yf, String))
+        # The generator writes the same bytes at the next call and leaves the file alone.
+        redirect_stdout(devnull) do
+            Writer.writer_file(yf)
+        end
+        check("determinism $base: a second call gives the same program", read(prog, String) == ptxt)
+        check("determinism $base: writer_write_text leaves an identical file alone", !Writer.writer_write_text(prog, ptxt))
+    end
+    # Placement: one subfolder next to the YAML file, with the program only.
+    check("placement: the subfolder of a config holds the program only",
+          readdir(joinpath(genDir, "hier_kuhn-writer-gen")) == ["hier_kuhn.jl"])
+    check("placement: the folder of the YAML file holds the YAML files and the subfolders only",
+          sort(readdir(genDir)) == ["hier_kuhn-writer-gen", "hier_kuhn.yaml", "step_triangle-writer-gen", "step_triangle.yaml"])
+    # A config literal with a hierarchy and the log text: run one hierarchy program and one step program.
+    for yf in (hierYaml, stepYaml)
+        genmain(yf)
+    end
+    base = "hier_kuhn"
+    progText = read(joinpath(genDir, "hier_kuhn-writer-gen", "hier_kuhn.jl"), String)
+    xd0 = read(joinpath(genDir, "hier_kuhn_L0.xdmf"), String)
+    check("provenance: level 0 holds the program text", occursin(Writer._xml_comment_safe(progText), xd0))
+    check("provenance: level 0 holds the YAML text", occursin(Writer._xml_comment_safe(read(hierYaml, String)), xd0))
+    xd1 = read(joinpath(genDir, "hier_kuhn_L1.xdmf"), String)
+    check("provenance: level 1 points at level 0", occursin("The program source is in hier_kuhn_L0.xdmf.", xd1))
+    # Standalone run: an environment that has the HDF5 package only. The program needs no
+    # other package. The run starts in another folder and uses the default stem.
+    envDir = joinpath(dir, "h5env")
+    mkpath(envDir)
+    write(joinpath(envDir, "Project.toml"), "[deps]\nHDF5 = \"f67ccb44-e63f-5c2f-98bd-6dc0ccc4ba2f\"\n")
+    cp(joinpath(repoRoot, "Manifest.toml"), joinpath(envDir, "Manifest.toml"))
+    standDir = joinpath(dir, "stand")
+    mkpath(standDir)
+    for n in ("kuhn", "triangle")
+        cp(joinpath(dirMode, "$n.yaml"), joinpath(standDir, "$n.yaml"))
+    end
+    redirect_stdout(devnull) do
+        Writer.writer_file(standDir)
+    end
+    elsewhere = mktempdir()
+    for n in ("kuhn", "triangle")
+        prog = joinpath(standDir, "$n-writer-gen", "$n.jl")
+        proc = cd(elsewhere) do
+            run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$envDir $prog`); stdout = devnull, stderr = devnull))
+        end
+        check("standalone $n: the program runs in an environment with HDF5 only", proc.exitcode == 0)
+        check("standalone $n: the default stem puts the files next to the YAML file",
+              isfile(joinpath(standDir, "$n.h5")) && isfile(joinpath(standDir, "$n.xdmf")))
+        check("standalone $n: the run writes no file in the current folder", isempty(readdir(elsewhere)))
+    end
 
     # Config errors from files.
     bad1 = joinpath(dir, "bad1.yaml")
@@ -2113,7 +2246,7 @@ begin
         yaml = joinpath(galDir, "$name.yaml")
         write(yaml, yamlText)
         redirect_stdout(devnull) do
-            W.main(yaml)
+            genmain(yaml)
         end
         g = read_all(joinpath(galDir, "$name.h5"))
         pts = g["/points"]; cells = g["/cell_to_vertex"] .+ 1
@@ -2225,7 +2358,7 @@ begin
         yaml = joinpath(hierDir, "$name.yaml")
         write(yaml, yamlText)
         redirect_stdout(devnull) do
-            W.main(yaml)
+            genmain(yaml)
         end
         c = dim == 2 ? 4 : 8
         levels = [W.load_mesh(joinpath(hierDir, "$(name)_L$(k).h5")) for k in 0:nLevels - 1]
@@ -2360,7 +2493,7 @@ begin
             check("$tag: the provenance points to level 0", occursin("$(name)_L0.xdmf", xd) && !occursin("package-free part: begins", xd))
         end
         x0 = read(joinpath(hierDir, "$(name)_L0.xdmf"), String)
-        check("hierarchy $name: level 0 keeps the writer source", occursin("package-free part: begins", x0))
+        check("hierarchy $name: level 0 keeps the program source", occursin("PROGRAM SOURCE", x0) && occursin("function main(stem::AbstractString)", x0))
         return levels
     end
 
@@ -2404,7 +2537,7 @@ begin
         plain = joinpath(hierDir, "h_plain.yaml")
         write(plain, replace(txt, "hierarchy:\n  levels: 3\n" => ""))
         redirect_stdout(devnull) do
-            W.main(plain)
+            genmain(plain)
         end
         mp = W.load_mesh(joinpath(hierDir, "h_plain.h5"))
         m0 = hierLevels["h_triangle_circle"][1]
@@ -2415,7 +2548,7 @@ begin
         plain3 = joinpath(hierDir, "h_plain3.yaml")
         write(plain3, replace(txt3, "hierarchy:\n  levels: 3\n" => ""))
         redirect_stdout(devnull) do
-            W.main(plain3)
+            genmain(plain3)
         end
         mp3 = W.load_mesh(joinpath(hierDir, "h_plain3.h5"))
         m03 = hierLevels["h_tetra_obs"][1]
@@ -2449,7 +2582,7 @@ begin
         logFile = joinpath(hierDir, "$name.log")
         open(logFile, "w") do io
             redirect_stdout(io) do
-                W.main(yaml)
+                genmain(yaml)
             end
         end
         return read(logFile, String)
@@ -2503,7 +2636,7 @@ begin
         yamlBig = joinpath(hierDir, "h_big.yaml")
         write(yamlBig, "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [4, 4]\nhierarchy:\n  levels: 6\n  max_cells: 1000\n")
         msg = errmsg(() -> redirect_stdout(devnull) do
-            W.main(yamlBig)
+            genmain(yamlBig)
         end)
         check("hierarchy: a size over max_cells stops with an error that names the limit", occursin("max_cells is 1000", msg))
         check("hierarchy: the error writes no file", !isfile(joinpath(hierDir, "h_big_L0.h5")))
@@ -2587,7 +2720,7 @@ begin
             end
             for f in sort(readdir(work))
                 redirect_stdout(devnull) do
-                    W.main(joinpath(work, f))
+                    genmain(joinpath(work, f))
                 end
                 # A config with a hierarchy has one reference file for each level.
                 stem = replace(f, ".yaml" => "")

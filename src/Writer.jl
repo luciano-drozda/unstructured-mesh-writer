@@ -6,9 +6,9 @@ writer_delaunay.jl, and writer_delaunay_3d.jl. The file writer_gmsh.jl
 stays separate. The YAML schema, the HDF5 layout, and the XDMF layout
 match the layouts of writer_gmsh.jl.
 
-Usage (step 1 of the package conversion):
-    julia --project=. -e 'using Writer; Writer.process("config.yaml")'
-    julia --project=. -e 'using Writer; Writer.process("configs_dir/")'
+Usage:
+    julia --project=. -e 'using Writer; writer_file("config.yaml")'
+    julia --project=. -e 'using Writer; writer_file("configs_dir/")'
 
 The key mesh_type selects the method. The default is gridsplit.
 
@@ -171,6 +171,8 @@ script can evaluate that text without the YAML and HDF5 packages.
 =#
 
 module Writer
+
+export writer_file
 
 using YAML
 using HDF5
@@ -7663,35 +7665,20 @@ function _append_provenance(logBuf::IOBuffer, xdmfPath, yamlPath, yamlText, term
         write(f, "\n")
         write(f, block("YAML CONFIG: $(basename(yamlPath))", yamlText))
         write(f, block("TERMINAL OUTPUT", terminalText))
-        write(f, block("WRITER.JL SOURCE", scriptText))
+        write(f, block("PROGRAM SOURCE", scriptText))
     end
     _log(logBuf, "  Provenance appended -> $xdmfPath")
 end
 
 # ── Entry point ───────────────────────────────────────────────────────────
 
-# Build one mesh from one YAML config. Write the output files. Every mesh
-# type goes through the same steps after the builder, in _write_level.
-function main(yamlPath::AbstractString)
-    logBuf = IOBuffer()
-    cfg = load_config(yamlPath)
-    _log(logBuf, "Building '$(cfg["mesh_type"])' mesh …")
-    res = _build_mesh(logBuf, cfg)
-    stem = replace(yamlPath, r"\.ya?ml$" => "")
-    if cfg["hierarchy"] === nothing
-        _write_level(logBuf, yamlPath, stem, cfg, res, nothing)
-    else
-        _write_hierarchy(logBuf, yamlPath, stem, cfg, res)
-    end
-    return nothing
-end
-
 # Write the levels of a hierarchy. Level 0 is the mesh of the builder.
 # Each next level is the red refinement of the one before. The files are
 # stem_L0, stem_L1, and so on. The function stops with an error before
 # the refinement when the finest level would have more cells than
-# max_cells.
-function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res)
+# max_cells. The argument yamlPath names the config. The argument yamlText
+# holds the text of the config.
+function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::AbstractString, stem::AbstractString, cfg::Dict, res)
     H = cfg["hierarchy"]
     dim = cfg["dim"]
     children = dim == 2 ? 4 : 8
@@ -7721,7 +7708,7 @@ function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, stem::Abst
         hier = (level = k, nLevels = H.levels, boundary = H.boundary, children = children,
                 vertexParents = parents === nothing ? nothing : parents.vertexParents,
                 cellParent = parents === nothing ? nothing : parents.cellParent)
-        _write_level(buf, yamlPath, "$(stem)_L$k", cfg, res, hier)
+        _write_level(buf, yamlPath, yamlText, "$(stem)_L$k", cfg, res, hier)
     end
     return nothing
 end
@@ -7730,11 +7717,12 @@ end
 # computes the edges, the volumes, the normals, the quality, the
 # vertex-to-cell lists and the periodic pairs. Then it writes the HDF5
 # file and the XDMF file. The path stem has no extension. At the end it
-# appends the provenance record. yamlPath names the config for it.
+# appends the provenance record. The argument yamlPath names the config
+# for it. The argument yamlText holds the text of the config.
 # hier is nothing for a mesh without hierarchy. Otherwise it is the
 # NamedTuple of one level. A level after level 0 carries a pointer to
-# level 0 instead of the writer source.
-function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
+# level 0 instead of the program source.
+function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
     mt, dim, per, box = cfg["mesh_type"], cfg["dim"], cfg["periodic"], cfg["box_length"]
     cells = res.cells::Matrix{Int}
     resPts = res.pts::Matrix{Float64}
@@ -7814,48 +7802,239 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, stem::Abstract
 
     terminalText = String(take!(logBuf))
     if hier !== nothing && hier.level > 0
-        scriptText = "The writer source is in $(replace(basename(stem), r"_L[0-9]+$" => "_L0")).xdmf."
+        scriptText = "The program source is in $(replace(basename(stem), r"_L[0-9]+$" => "_L0")).xdmf."
     else
         scriptText = read(@__FILE__, String)
     end
-    _append_provenance(logBuf, xdmfPath, yamlPath, read(yamlPath, String), terminalText, scriptText)
+    _append_provenance(logBuf, xdmfPath, yamlPath, yamlText, terminalText, scriptText)
 end
 
-# Run main on one YAML file, or on every YAML file in one folder.
-function _process_yaml_or_dir(pathStr::AbstractString)
+# ── The generator ────────────────────────────────────────────────────────
+#
+# writer_file reads one YAML config and writes the mesh program. The
+# program is one Julia file. It builds the mesh and writes the HDF5 file
+# and the XDMF file. It needs the packages HDF5, LinearAlgebra and Random.
+# It does not need this package. The generator copies the code of the
+# program from the source text of this file. It follows the function
+# names, starting from the builder of the mesh type and from the output
+# functions. It does not change the code that it copies.
+
+# Return the text of the body of the module Writer. The body starts after
+# the line "module Writer" and ends before the line that closes the module.
+function writer_body_text()
+    text = read(@__FILE__, String)
+    first_line = "\nmodule " * "Writer\n"
+    last_line = "\nend # module " * "Writer"
+    a = findfirst(first_line, text)
+    b = findlast(last_line, text)
+    return text[last(a) + 1:first(b)]
+end
+
+# Cut a text in its top-level items. Return the parsed items and, for
+# each item, its text. The text of an item starts after the item before.
+# It therefore holds the comment above the item.
+function writer_split_items(body::AbstractString)
+    exprs = Any[]
+    texts = String[]
+    pos = 1
+    while pos <= lastindex(body)
+        ex, nxt = Meta.parse(body, pos; greedy = true, raise = false)
+        ex === nothing && break
+        if ex isa Expr && (ex.head === :error || ex.head === :incomplete)
+            error("writer_file: the source text has a parse error near character $pos")
+        end
+        push!(exprs, ex)
+        push!(texts, String(body[pos:prevind(body, nxt)]))
+        pos = nxt
+    end
+    return exprs, texts
+end
+
+# Return the name that a top-level item defines, or nothing. The item
+# can be a function with the long form or with the short form. A macro
+# such as @inline can come before it.
+function writer_defined_name(ex)
+    ex isa Expr || return nothing
+    if ex.head === :macrocall
+        for a in ex.args
+            r = writer_defined_name(a)
+            r === nothing || return r
+        end
+        return nothing
+    end
+    if ex.head === :function || (ex.head === :(=) && ex.args[1] isa Expr)
+        sig = ex.args[1]
+        while sig isa Expr && (sig.head === :where || sig.head === :(::))
+            sig = sig.args[1]
+        end
+        if sig isa Expr && sig.head === :call && sig.args[1] isa Symbol
+            return sig.args[1]
+        end
+    end
+    return nothing
+end
+
+# Add every symbol of one expression to the set.
+function writer_collect_symbols!(syms::Set{Symbol}, ex)
+    if ex isa Symbol
+        push!(syms, ex)
+    elseif ex isa Expr
+        for a in ex.args
+            writer_collect_symbols!(syms, a)
+        end
+    end
+    return syms
+end
+
+# Return a vector with one Bool for each item. An item is true when it
+# defines a function that the entry names need. The search follows the
+# names that each needed item uses, until no new function appears. A
+# name with more than one definition brings all of them.
+function writer_needed_items(exprs::Vector{Any}, entries)
+    defs = Dict{Symbol,Vector{Int}}()
+    for k in eachindex(exprs)
+        nm = writer_defined_name(exprs[k])
+        nm === nothing || push!(get!(defs, nm, Int[]), k)
+    end
+    keep = fill(false, length(exprs))
+    seen = Set{Symbol}()
+    todo = Symbol[e for e in entries]
+    while !isempty(todo)
+        nm = pop!(todo)
+        (nm in seen || !haskey(defs, nm)) && continue
+        push!(seen, nm)
+        for k in defs[nm]
+            keep[k] = true
+            syms = writer_collect_symbols!(Set{Symbol}(), exprs[k])
+            for t in syms
+                haskey(defs, t) && !(t in seen) && push!(todo, t)
+            end
+        end
+    end
+    return keep
+end
+
+# Remove the banner blocks and the divider lines of the source from the
+# text of one item. They describe the place in the source file, and not
+# the item.
+function writer_clean_text(text::AbstractString)
+    t = replace(text, r"(?m)^# =+\n# [^\n]*\n# =+\n" => "")
+    t = replace(t, r"(?m)^# ──[^\n]*\n" => "")
+    return strip(t, '\n')
+end
+
+# Return the code that the mesh program copies from this file. The entry
+# names are the builder of the mesh type and the function that writes
+# one level. For a hierarchy, they also hold the function that writes
+# all levels.
+function writer_engine_text(cfg::Dict)
+    exprs, texts = writer_split_items(writer_body_text())
+    entries = [Symbol("_build_" * cfg["mesh_type"]), :_write_level]
+    cfg["hierarchy"] === nothing || push!(entries, :_write_hierarchy)
+    keep = writer_needed_items(exprs, entries)
+    return join([writer_clean_text(texts[k]) for k in eachindex(texts) if keep[k]], "\n\n")
+end
+
+# Return the text of the mesh program. The argument cfg is the checked
+# config. The argument base is the basename of the YAML file. The
+# argument yamlText is the text of the YAML file.
+function writer_program_text(cfg::Dict, base::AbstractString, yamlText::AbstractString)
+    version = pkgversion(Writer)
+    versionText = version === nothing ? "unknown" : string(version)
+    yamlName = base * ".yaml"
+    # The program calls the function for the levels only when the config has a hierarchy.
+    writeLine = cfg["hierarchy"] === nothing ?
+        "    _write_level(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res, nothing)" :
+        "    _write_hierarchy(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res)"
+    return join([
+        "# Mesh program for the config $yamlName.",
+        "# Generated by Writer $versionText. Do not edit this file. Generate it again.",
+        "# Mesh type: $(cfg["mesh_type"]). GPU backend: none.",
+        "# Run: julia $base.jl [stem]. The stem is the path of the output files",
+        "# without extension. The default puts them next to the YAML file.",
+        "",
+        "using HDF5",
+        "using LinearAlgebra",
+        "using Random",
+        "",
+        writer_engine_text(cfg),
+        "",
+        "# The config of the YAML file, after the config check.",
+        "function _program_config()",
+        "    return $(repr(cfg))",
+        "end",
+        "",
+        "# The text of the YAML file.",
+        "function _program_yaml()",
+        "    return $(repr(String(yamlText)))",
+        "end",
+        "",
+        "# The default stem of the output files. The files go next to the YAML file.",
+        "# The program lies in the folder $base-writer-gen, next to the YAML file.",
+        "function _program_default_stem()",
+        "    return normpath(joinpath(@__DIR__, \"..\", $(repr(String(base)))))",
+        "end",
+        "",
+        "# Build the mesh and write the output files.",
+        "function main(stem::AbstractString)",
+        "    logBuf = IOBuffer()",
+        "    cfg = _program_config()",
+        "    _log(logBuf, \"Building '\$(cfg[\"mesh_type\"])' mesh …\")",
+        "    res = _build_$(cfg["mesh_type"])(logBuf, cfg)",
+        writeLine,
+        "    return nothing",
+        "end",
+        "",
+        "if abspath(PROGRAM_FILE) == @__FILE__",
+        "    main(isempty(ARGS) ? _program_default_stem() : ARGS[1])",
+        "end",
+        ""], "\n")
+end
+
+# Write a text to a file, through a temporary file. Do nothing when the
+# file already holds the text. Return true when the file changed.
+function writer_write_text(path::AbstractString, text::AbstractString)
+    isfile(path) && read(path, String) == text && return false
+    tmp = path * ".tmp" * string(getpid())
+    write(tmp, text)
+    mv(tmp, path; force = true)
+    return true
+end
+
+# Generate the mesh program for one YAML file, or for every YAML file of
+# a folder. For the file dir/name.yaml, the function writes the folder
+# dir/name-writer-gen. The folder holds the program name.jl. A folder
+# argument gives one such folder for each YAML file that lies directly in
+# it. A config with an error does not stop the others. The function
+# stops with an error at the end and lists the failed configs.
+# The function returns the path of the program, or the list of paths.
+function writer_file(pathStr::AbstractString)
     if isdir(pathStr)
         yamlFiles = sort(filter(f -> endswith(f, ".yaml"), readdir(pathStr, join = true)))
-        if isempty(yamlFiles)
-            println(stderr, "No .yaml files found in directory: $pathStr")
-            exit(1)
-        end
-        println("Found $(length(yamlFiles)) YAML config(s) in $pathStr\n")
+        isempty(yamlFiles) && error("writer_file: no .yaml file in the folder $pathStr")
+        paths = String[]
         failures = String[]
         for (i, yf) in enumerate(yamlFiles)
             println("[$i/$(length(yamlFiles))] $(basename(yf))")
             try
-                main(yf)
+                push!(paths, writer_file(yf))
             catch e
                 println("  [error] $(basename(yf)): $(sprint(showerror, e))")
                 push!(failures, basename(yf))
             end
-            println()
         end
-        if !isempty(failures)
-            println(stderr, "Completed with $(length(failures)) failure(s): $(join(failures, ", "))")
-            exit(1)
-        end
-        return
+        isempty(failures) || error("writer_file: $(length(failures)) config(s) failed: $(join(failures, ", "))")
+        return paths
     end
-    if !isfile(pathStr)
-        println(stderr, "Path not found: $pathStr")
-        exit(1)
-    end
-    main(pathStr)
+    isfile(pathStr) || error("writer_file: path not found: $pathStr")
+    cfg = load_config(pathStr)
+    base = replace(basename(pathStr), r"\.ya?ml$" => "")
+    outDir = joinpath(dirname(abspath(pathStr)), base * "-writer-gen")
+    mkpath(outDir)
+    program = joinpath(outDir, base * ".jl")
+    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String)))
+    println("  program $(changed ? "written" : "unchanged"): $program")
+    return program
 end
-
-# Run one YAML file, or every YAML file of a folder. The old command
-# line called this function.
-process(pathStr::AbstractString) = _process_yaml_or_dir(pathStr)
 
 end # module Writer

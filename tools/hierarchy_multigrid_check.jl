@@ -29,7 +29,7 @@
 # NAME is one of the names that _configs() returns. Without a name, the script runs all.
 using SparseArrays, LinearAlgebra, Random
 using Writer
-import Writer: load_hierarchy, main
+import Writer: load_hierarchy, writer_file
 
 # ── Kernels ──────────────────────────────────────────────────────────────
 
@@ -592,7 +592,10 @@ function run_all()
         yamlPath = joinpath(dir, name * ".yaml")
         write(yamlPath, text)
         redirect_stdout(devnull) do
-            main(yamlPath)
+            # Generate the mesh program, load it in a new module and run it.
+            mod = Module(:Program)
+            Base.include(mod, writer_file(yamlPath))
+            Base.invokelatest(mod.main, joinpath(dir, name))
         end
         append!(failed, check_hierarchy(name, yamlPath))
     end

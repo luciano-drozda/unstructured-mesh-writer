@@ -13,5 +13,9 @@ OUT=$1
 rm -rf "$OUT"; mkdir -p "$OUT"
 python3 "$HERE/gen_configs.py" "$OUT"
 for g in structured triangle tetra hierarchy step; do
-    julia --project="$HERE/.." -e 'using Writer; Writer.process(ARGS[1])' "$OUT/$g" > "$OUT/$g.log" 2>&1 || echo "$g: exit $?"
+    # Generate the programs, then run each one in the environment of the project.
+    julia --project="$HERE/.." -e 'using Writer
+for p in writer_file(ARGS[1])
+    run(`$(Base.julia_cmd()) --project=$(Base.active_project()) $p`)
+end' "$OUT/$g" > "$OUT/$g.log" 2>&1 || echo "$g: exit $?"
 done

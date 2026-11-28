@@ -2,7 +2,7 @@
 A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 
 The package `Writer` (`src/Writer.jl`) is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
-Run `julia --project=. -e 'using Writer; Writer.process("config.yaml")'` or `Writer.process("configs_dir/")`.
+Generate the mesh program with `julia --project=. -e 'using Writer; writer_file("config.yaml")'`. This writes the folder `config-writer-gen/` next to the YAML file. The folder holds the program `config.jl`. Run it with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file. A folder argument, as in `writer_file("configs_dir/")`, makes one program for each YAML file of the folder.
 
 It writes `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
 `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
@@ -129,8 +129,10 @@ The order is fixed:
 The next example is not a feature of the writer. It shows how a kernel can read the arrays. It interpolates a nodal field to the next finer level and ran as written:
 
 ```julia
-import Writer: main, load_hierarchy
-main("gallery/hier_triangle_circle.yaml")
+using Writer
+import Writer: load_hierarchy
+program = writer_file("gallery/hier_triangle_circle.yaml")
+run(`julia --project=. $program`)
 levels = load_hierarchy("gallery/hier_triangle_circle.yaml")
 coarse, fine = levels[1], levels[2]
 vp = fine.hierarchy.vertexParents       # (nFine, 2), 1-based coarse vertices
