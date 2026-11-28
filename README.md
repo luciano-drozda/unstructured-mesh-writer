@@ -2,12 +2,70 @@
 A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 
 The package `Writer` (`src/Writer.jl`) is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
-Generate the mesh program with `julia --project=. -e 'using Writer; writer_file("config.yaml")'`. This writes the folder `config-writer-gen/` next to the YAML file. The folder holds the program `config.jl`. Run it with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file. A folder argument, as in `writer_file("configs_dir/")`, makes one program for each YAML file of the folder.
+`Writer` is a code generator. For a config file it writes a standalone mesh program, a STADE derivative file and, on request, GPU versions of both (see "Generated programs" below).
 
-It writes `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
-`gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
-The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are
-`backslash` (default), `slash` and `alternate`.
+```julia
+using Writer
+writer_file("config.yaml")     # one config
+writer_file("configs_dir/")    # every .yaml file that lies directly in the folder
+```
+
+The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
+The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
+The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
+
+## Generated programs, derivative files and GPU code (`Writer`)
+
+For the file `dir/config.yaml`, `writer_file` writes the folder `dir/config-writer-gen/`. Git ignores every folder `*-writer-gen/`. You can delete the folder at any time. The next call makes it again.
+
+| File | Content | Written |
+|---|---|---|
+| `config.jl` | The mesh program. It holds the Delaunay and mesh code that the mesh type needs, and the config as a literal. | Always |
+| `root_<type>_<measure>.jl` | Stage 1 of the derivative: the root kernel and the kernels that it calls. STADE needs the name of the root kernel as the file name. | Always |
+| `config_adjoint.jl` or `config_tangent.jl` | Stage 2 of the derivative: the STADE output. | Always |
+| `config_kernels.jl` | Stage 1 of the GPU kernels: the kernels that the program uses. | With `gpu_backend` |
+| `config_kernels_<backend>.jl` | Stage 2 of the GPU kernels: the STADE output. | With `gpu_backend` |
+| `config_<mode>_<backend>.jl` | The GPU port of the derivative file. | With `gpu_backend` |
+
+STADE runs only when its input has changed. Each stage-1 file starts with a stamp line that holds the STADE version and the backend or mode. If stage 1 is the same as in the folder and stage 2 exists, `writer_file` does not call STADE. The first STADE call of a Julia process takes some seconds because of compilation. A call on a folder makes all configs in one process.
+The program is always made again. `writer_file` writes it only when its text changes.
+
+### The mesh program
+
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The output files are identical to the files that the earlier `writer.jl` wrote, bit by bit. The program takes an optional argument: the path of the output files without extension.
+
+### Derivative files
+
+Each config gets a derivative file of one root kernel. The root kernel maps the parameters of the mesh to the signed measure of each cell. The connectivity of the mesh is fixed.
+
+| Mesh type | Root kernel | Active inputs |
+|---|---|---|
+| `gridsplit` | `root_gridsplit_areas` | `lx`, `ly`, `ratioX`, `ratioY` |
+| `equilateral` | `root_equilateral_areas` | `lx`, `ly` |
+| `kuhn` | `root_kuhn_volumes` | `lx`, `ly`, `lz`, `ratioX`, `ratioY`, `ratioZ` |
+| `triangle` | `root_triangle_areas` | `scale` (one factor for each axis) |
+| `tetra` | `root_tetra_volumes` | `scale` (one factor for each axis) |
+
+The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b`. The tangent file holds `root_..._d`. The section "Derivative files" of `test_writer.jl` shows the call sequence and checks both modes against central differences and the dot-product identity.
+Limits: the derivative follows the minimum and the maximum in the kernels, so it is not defined at exact ties. For `triangle` and `tetra`, the root kernel scales the points of a mesh that was made before. It does not differentiate the Delaunay process.
+
+### GPU code
+
+The key `gpu_backend` selects a GPU backend: `cuda`, `amdgpu`, `metal` or `jacc`. Without the key, `writer_file` makes no GPU code. With the key, `writer_file` calls the matching STADE function (`stade_cuda_file`, `stade_amdgpu_file`, `stade_metal_file` or `stade_jacc_file`) in three places:
+
+1. The kernels of the program give `config_kernels_<backend>.jl`.
+2. The mesh program holds this text with no change, between the lines `# ---- GPU block: start` and `# ---- GPU block: end`. Each call of a kernel in the other functions of the program goes through `_dev_call(name_<backend>, args...)`. `_dev_call` copies each array to the device, calls the port, and copies each array back.
+3. The derivative file gives `config_<mode>_<backend>.jl`.
+
+No GPU package is a dependency of `Writer`. The header of the STADE text can add the package of the backend to the active project (`Pkg.add` when the project has no entry). `writer_file` keeps this header as STADE writes it.
+Status: no GPU has run this code yet. The tests check the generated text and run the GPU program with a mock device on the CPU. The outputs are identical to the outputs of the CPU program. The tests on GPU hardware come later.
+Limits:
+
+- The kernels hold 2 % to 6 % of the run time of a mesh program (`tools/step0_times.md`). Writing the HDF5 file and the edge tables hold most of the rest.
+- `triangle` and `tetra` call small kernels many times (about 850 and 30 000 calls for small meshes). With a copy of all arrays at each call, these programs are slower on a GPU.
+- Metal has no `Float64`. The programs use `Float64`.
+
+`tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools.
 
 ## HDF5 schema
 
@@ -307,7 +365,8 @@ The folder `gallery/` holds 4 step configs (`step_*`), one for each mesh type, w
 
 ## Julia environment
 
-`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17 and HDF5 0.17.4, with every package they need.
+`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17, HDF5 0.17.4 and STADE 0.6.0, with every package they need.
+STADE is not in the General registry. The Manifest holds its source: `https://github.com/cerfacs/STADE.jl`.
 The Manifest was made with Julia 1.10.11. Run `julia --project=. -e 'import Pkg; Pkg.instantiate()'` once in this folder. It installs the exact versions.
 In a clean Julia folder this took about 3 minutes. It needs a network. Without `--project=.`, Julia uses your global environment instead.
 

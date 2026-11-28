@@ -35,6 +35,12 @@ Keys in the YAML file:
     step                Optional. Not for       Optional.
                         equilateral.
     hierarchy           Optional.               Optional.
+    diff_mode           Optional: adjoint or    Optional: adjoint or
+                        tangent. Default:       tangent. Default:
+                        adjoint.                adjoint.
+    gpu_backend         Optional: cuda, amdgpu, Optional: cuda, amdgpu,
+                        metal or jacc. No key:  metal or jacc. No key:
+                        no GPU code.            no GPU code.
     gmsh_options        Error.                  Error.
 
 A config that has mesh_options and no mesh_type is an error. An error
