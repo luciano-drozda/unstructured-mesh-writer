@@ -43,6 +43,20 @@ Count of kernels in the CUDA adjoint port, per root, generated locally:
 `stretch_positions_kernel` is a true recurrence. Each of its loops runs n iterations, not one per cell.
 Test suite: 3339 passed, 82 outputs identical to the references.
 
+## Timed on the A30 with v0.0.39 (2026-11-29)
+
+Kuhn root, adjoint call only, best of two calls, in seconds. Job adj-a30-sweep-6.
+
+| n  | cells     | CPU     | CUDA before v0.0.39 | CUDA v0.0.39 | CUDA speed-up over CPU | Relative difference |
+|----|-----------|---------|---------------------|--------------|------------------------|---------------------|
+| 10 | 6 000     | 0.00049 | 0.0149              | 0.00103      | 0.5 (CUDA is 2 times slower) | 1.1e-15       |
+| 30 | 162 000   | 0.0140  | 0.253               | 0.00131      | 11                     | 6.1e-15             |
+| 60 | 1 296 000 | 0.110   | 2.10                | 0.00333      | 33                     | 1.7e-14             |
+
+- At n = 60 the CUDA adjoint is 630 times faster than before v0.0.39.
+- At n = 10 the run is limited by the launches of the 54 short serial kernels of `stretch_positions_kernel`.
+- JACC and gridsplit were not timed.
+
 ## Next step
 
-Time the new kuhn and gridsplit adjoints on the A30 (CPU and CUDA, n = 10, 30, 60). JACC needs a separate check.
+Time gridsplit, and check the JACC port of the kuhn adjoint.
