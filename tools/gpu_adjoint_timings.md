@@ -23,7 +23,26 @@ CUDA and CPU adjoints agree to a relative difference of 9e-16 (n = 10), 1e-14 (n
    (`CUDA.@allowscalar` in the generated file). At n = 60 this does not finish in 5 minutes.
 5. A first call of a new adjoint variant costs about 45 s of compilation at n = 10.
 
+## Fix (v0.0.39, checked locally, not yet timed on the A30)
+
+The cause of finding 3 is float temporaries. A float variable set inside a cell loop
+(`ax`, `crossx`, `x0`, ...) makes STADE treat the loop as carrying a value between iterations.
+STADE then saves the old value in a stack and runs the loop on one GPU thread.
+
+`signed_measure_3d_kernel` and `signed_measure_2d_kernel` now write `meas[c]` as one expression of
+`pts[...]` reads. The arithmetic order is the same, so `meas` is bit-identical.
+
+Count of kernels in the CUDA adjoint port, per root, generated locally:
+
+| Root | Serial kernels | Parallel kernels | What remains serial |
+|------|----------------|------------------|---------------------|
+| equilateral | 0 | 36 | nothing |
+| gridsplit | 36 | 16 | `stretch_positions_kernel` only |
+| kuhn | 54 | 19 | `stretch_positions_kernel` only |
+
+`stretch_positions_kernel` is a true recurrence. Each of its loops runs n iterations, not one per cell.
+Test suite: 3339 passed, 82 outputs identical to the references.
+
 ## Next step
 
-Find why STADE does not parallelize the `signed_measure_3d_kernel` loop (the scalar locals `crossx`, `crossy`, `crossz`,
-`ax` ... are written and read in every iteration) and rewrite the kernel so that STADE sees each iteration as independent.
+Time the new kuhn and gridsplit adjoints on the A30 (CPU and CUDA, n = 10, 30, 60). JACC needs a separate check.

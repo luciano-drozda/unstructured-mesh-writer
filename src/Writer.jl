@@ -796,11 +796,11 @@ end
 # meas: length-n output array
 function signed_measure_2d_kernel(cells, pts, n, meas)
     for c = 1:n
+        # vertex numbers of the cell
         i0 = cells[c, 1]; i1 = cells[c, 2]; i2 = cells[c, 3]
-        x0 = pts[i0, 1]; y0 = pts[i0, 2]
-        x1 = pts[i1, 1]; y1 = pts[i1, 2]
-        x2 = pts[i2, 1]; y2 = pts[i2, 2]
-        meas[c] = 0.5 * (x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1))
+        # No float temporaries here. A float variable that is set inside the
+        # loop makes STADE run the loop of the derivative on one GPU thread.
+        meas[c] = 0.5 * (pts[i0, 1] * (pts[i1, 2] - pts[i2, 2]) + pts[i1, 1] * (pts[i2, 2] - pts[i0, 2]) + pts[i2, 1] * (pts[i0, 2] - pts[i1, 2]))
     end
     return nothing
 end
@@ -816,14 +816,12 @@ end
 # meas: length-n output array
 function signed_measure_3d_kernel(cells, pts, n, meas)
     for c = 1:n
+        # vertex numbers of the cell
         i0 = cells[c, 1]; i1 = cells[c, 2]; i2 = cells[c, 3]; i3 = cells[c, 4]
-        ax = pts[i1, 1] - pts[i0, 1]; ay = pts[i1, 2] - pts[i0, 2]; az = pts[i1, 3] - pts[i0, 3]
-        bx = pts[i2, 1] - pts[i0, 1]; by = pts[i2, 2] - pts[i0, 2]; bz = pts[i2, 3] - pts[i0, 3]
-        cx = pts[i3, 1] - pts[i0, 1]; cy = pts[i3, 2] - pts[i0, 2]; cz = pts[i3, 3] - pts[i0, 3]
-        crossx = by * cz - bz * cy
-        crossy = bz * cx - bx * cz
-        crossz = bx * cy - by * cx
-        meas[c] = (ax * crossx + ay * crossy + az * crossz) / 6.0
+        # Triple product of the three edge vectors from vertex i0. No float
+        # temporaries here. A float variable that is set inside the loop
+        # makes STADE run the loop of the derivative on one GPU thread.
+        meas[c] = ((pts[i1, 1] - pts[i0, 1]) * ((pts[i2, 2] - pts[i0, 2]) * (pts[i3, 3] - pts[i0, 3]) - (pts[i2, 3] - pts[i0, 3]) * (pts[i3, 2] - pts[i0, 2])) + (pts[i1, 2] - pts[i0, 2]) * ((pts[i2, 3] - pts[i0, 3]) * (pts[i3, 1] - pts[i0, 1]) - (pts[i2, 1] - pts[i0, 1]) * (pts[i3, 3] - pts[i0, 3])) + (pts[i1, 3] - pts[i0, 3]) * ((pts[i2, 1] - pts[i0, 1]) * (pts[i3, 2] - pts[i0, 2]) - (pts[i2, 2] - pts[i0, 2]) * (pts[i3, 1] - pts[i0, 1]))) / 6.0
     end
     return nothing
 end
