@@ -1,0 +1,29 @@
+# GPU adjoint timings, kuhn root (A30, Julia 1.11.9)
+
+Date: 2026-11-28. Writer v0.0.38. STADE 0.6.0, `keep_push_pop = false`.
+The adjoint call only. Best of two calls, in seconds. Compile time is not counted.
+
+| n  | cells     | CPU adjoint | CUDA adjoint, old (push!/pop! on host) | CUDA adjoint, new (stack arrays) |
+|----|-----------|-------------|----------------------------------------|----------------------------------|
+| 10 | 6 000     | 0.00044     | 3.1                                    | 0.0149                           |
+| 30 | 162 000   | 0.0147      | 83.8                                   | 0.253                            |
+| 60 | 1 296 000 | 0.111       | not measured                           | 2.10                             |
+
+CUDA and CPU adjoints agree to a relative difference of 9e-16 (n = 10), 1e-14 (n = 30) and 5e-14 (n = 60).
+
+## Findings
+
+1. Stack arrays instead of host push!/pop! make the CUDA adjoint about 200 to 330 times faster at the same size.
+2. The CUDA adjoint is still 17 to 19 times slower than the CPU adjoint.
+   Time grows linearly with the cell count (about 1.6 us per cell on the GPU, 0.09 us per cell on the CPU).
+3. Cause: STADE runs the cell loop of `signed_measure_3d_kernel` (6*nx*ny*nz iterations) as ONE GPU thread
+   (`cuda_serial_root_kuhn_volumes_b_19!` and `_b_20!`, `threads = 1`). The loop is not parallelized.
+   The `stretch_positions_kernel` loops are also serial, but they are short (n iterations).
+4. JACC: STADE leaves the same loop as a host loop with scalar reads from device arrays
+   (`CUDA.@allowscalar` in the generated file). At n = 60 this does not finish in 5 minutes.
+5. A first call of a new adjoint variant costs about 45 s of compilation at n = 10.
+
+## Next step
+
+Find why STADE does not parallelize the `signed_measure_3d_kernel` loop (the scalar locals `crossx`, `crossy`, `crossz`,
+`ax` ... are written and read in every iteration) and rewrite the kernel so that STADE sees each iteration as independent.
