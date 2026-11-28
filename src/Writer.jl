@@ -230,12 +230,15 @@ end
 
 # ── Grid kernels (structured meshes) ──────────────────────────────────
 
-# stretch_positions_kernel(n, ratio, symmetric, pos)
+# stretch_positions_kernel(n, nLeft, nRight, ratio, symmetric, pos)
 #
 # Fill pos with n+1 breakpoints in [0,1], from a geometric-ratio
 # grading, for later scaling by a box length.
 #
 # n: number of cells
+# nLeft: number of cells of the left half, div(n, 2). The caller gives
+#   it, so that STADE can size its stacks before the kernel runs.
+# nRight: number of cells of the right half, n - div(n, 2)
 # ratio: ratio between consecutive cell widths (1.0 gives uniform
 #   spacing)
 # symmetric: 0 grades from one side to the other. 1 grades from both
@@ -243,11 +246,9 @@ end
 #   and the two sides mirror each other. With an odd n the right half
 #   has one cell more. With n = 1 the grading is one-sided.
 # pos: length n+1 output array; pos[i] is the i-th breakpoint, 1-based
-function stretch_positions_kernel(n, ratio, symmetric, pos)
+function stretch_positions_kernel(n, nLeft, nRight, ratio, symmetric, pos)
     if symmetric == 1 && n >= 2
         # With an odd n the right half gets the extra cell.
-        nLeft = div(n, 2)
-        nRight = n - div(n, 2)
         wSumLeft = 0.0
         w = 1.0
         # total raw (unnormalized) left-side width -- carried sum
@@ -2330,6 +2331,20 @@ end
 
 # ── Scaling kernel and root kernels ─────────────────────────────────────
 
+# abs_values_kernel(x, n)
+#
+# Replace each of the first n values of x by its absolute value.
+#
+# x: array of at least n values, changed in place
+# n: number of values
+function abs_values_kernel(x, n)
+    # one independent update for each value
+    for c = 1:n
+        x[c] = abs(x[c])
+    end
+    return nothing
+end
+
 # scale_positions_kernel(pos, n, nd, scale)
 #
 # Multiply the coordinates of every point by one factor for each axis.
@@ -2367,9 +2382,14 @@ end
 # cells: cell-to-vertex array
 # meas: length-2*nx*ny output array of signed areas
 function root_gridsplit_areas(nx, ny, lx, ly, ratioX, ratioY, symmetric, diagonalMode, posX, posY, px, py, pts, cells, meas)
+    # half widths of each axis, for the grading
+    nLeftX = div(nx, 2)
+    nRightX = nx - nLeftX
+    nLeftY = div(ny, 2)
+    nRightY = ny - nLeftY
     # breakpoints in [0,1] for each axis
-    stretch_positions_kernel(nx, ratioX, symmetric, posX)
-    stretch_positions_kernel(ny, ratioY, symmetric, posY)
+    stretch_positions_kernel(nx, nLeftX, nRightX, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, nLeftY, nRightY, ratioY, symmetric, posY)
     # scale the breakpoints to the box
     for i = 1:nx + 1
         px[i] = lx * posX[i]
@@ -2401,10 +2421,17 @@ end
 # cells: cell-to-vertex array
 # meas: length-6*nx*ny*nz output array of signed volumes
 function root_kuhn_volumes(nx, ny, nz, lx, ly, lz, ratioX, ratioY, ratioZ, symmetric, diagonalMode, permAxis, permParity, posX, posY, posZ, px, py, pz, pts, cells, meas)
+    # half widths of each axis, for the grading
+    nLeftX = div(nx, 2)
+    nRightX = nx - nLeftX
+    nLeftY = div(ny, 2)
+    nRightY = ny - nLeftY
+    nLeftZ = div(nz, 2)
+    nRightZ = nz - nLeftZ
     # breakpoints in [0,1] for each axis
-    stretch_positions_kernel(nx, ratioX, symmetric, posX)
-    stretch_positions_kernel(ny, ratioY, symmetric, posY)
-    stretch_positions_kernel(nz, ratioZ, symmetric, posZ)
+    stretch_positions_kernel(nx, nLeftX, nRightX, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, nLeftY, nRightY, ratioY, symmetric, posY)
+    stretch_positions_kernel(nz, nLeftZ, nRightZ, ratioZ, symmetric, posZ)
     # scale the breakpoints to the box
     for i = 1:nx + 1
         px[i] = lx * posX[i]
@@ -2424,8 +2451,11 @@ end
 # root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
 #
 # Root kernel of the mesh type equilateral. It maps the box lengths to the
-# signed area of each triangle. The areas are positive after the
-# orientation fix, as in the builder.
+# area of each triangle. The areas are positive, as in the builder. The
+# builder swaps two vertices of each negative cell. This changes the sign
+# of the signed area and nothing else, so the root takes the absolute
+# value. The root does not change the cell-to-vertex array, because STADE
+# cannot restore an integer array that changes in a loop.
 #
 # nx, ny: number of cells along x, y
 # lx, ly: box lengths
@@ -2435,10 +2465,9 @@ end
 function root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
     equilateral_points_kernel(nx, ny, lx, ly, pts)
     equilateral_triangles_kernel(nx, ny, cells)
-    # measure, turn the negative cells, and measure again
+    # measure the cells, and take the absolute value of each area
     signed_measure_2d_kernel(cells, pts, ny * (2 * nx + 1), meas)
-    fix_orientation_kernel(meas, ny * (2 * nx + 1), 3, cells)
-    signed_measure_2d_kernel(cells, pts, ny * (2 * nx + 1), meas)
+    abs_values_kernel(meas, ny * (2 * nx + 1))
     return nothing
 end
 
@@ -3834,8 +3863,8 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     # ---- Fill the boundary vertices with the kernels.
     px = zeros(Float64, nx + 1)
     py = zeros(Float64, ny + 1)
-    stretch_positions_kernel(nx, 1.0, 0, px)
-    stretch_positions_kernel(ny, 1.0, 0, py)
+    stretch_positions_kernel(nx, div(nx, 2), nx - div(nx, 2), 1.0, 0, px)
+    stretch_positions_kernel(ny, div(ny, 2), ny - div(ny, 2), 1.0, 0, py)
     for i in 1:nx + 1
         px[i] *= Lx
     end
@@ -6542,7 +6571,7 @@ function _axis_positions(logBuf::IOBuffer, cfg::Dict, d::Int, n::Int, L::Float64
              "the two mirrored halves will have slightly different cell counts, giving a " *
              "small kink at the center; use an even value for a perfectly symmetric grid")
     end
-    stretch_positions_kernel(n, ratio, symmetric, pos)
+    stretch_positions_kernel(n, div(n, 2), n - div(n, 2), ratio, symmetric, pos)
     scale_positions_kernel(pos, n + 1, 1, [L])
     return pos
 end
@@ -8369,7 +8398,7 @@ function writer_root_text(rootName::AbstractString, mode::AbstractString)
     rootIdx === nothing && error("writer_file: the root kernel $rootName is not in the source")
     parts = [writer_clean_text(texts[k]) for k in eachindex(texts) if keep[k] && k != rootIdx]
     push!(parts, writer_clean_text(texts[rootIdx]))
-    stamp = "# Stage 1 of the $mode of $rootName. STADE $(pkgversion(STADE))."
+    stamp = "# Stage 1 of the $mode of $rootName. STADE $(pkgversion(STADE)). keep_push_pop = false."
     return stamp * "\n\n" * join(parts, "\n\n") * "\n"
 end
 
@@ -8405,7 +8434,11 @@ function writer_make_derivative(cfg::Dict, outDir::AbstractString, base::Abstrac
     text = writer_root_text(rootName, mode)
     isfile(stage1) && isfile(stage2) && read(stage1, String) == text && return false
     writer_write_text(stage1, text)
-    runner = mode == "adjoint" ? STADE.stade_adjoint_file : STADE.stade_tangent_file
+    # keep_push_pop = false: STADE sizes the stacks before the kernel runs. The
+    # derivative then has no push! and pop! calls, which a GPU port needs.
+    runner = mode == "adjoint" ?
+        (i, o) -> STADE.stade_adjoint_file(i, o; keep_push_pop = false) :
+        (i, o) -> STADE.stade_tangent_file(i, o; keep_push_pop = false)
     writer_run_stade(runner, stage1, stage2)
     return true
 end

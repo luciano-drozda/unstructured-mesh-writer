@@ -46,7 +46,7 @@ Each config gets a derivative file of one root kernel. The root kernel maps the 
 | `triangle` | `root_triangle_areas` | `scale` (one factor for each axis) |
 | `tetra` | `root_tetra_volumes` | `scale` (one factor for each axis) |
 
-The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b`. The tangent file holds `root_..._d`. The section "Derivative files" of `test_writer.jl` shows the call sequence and checks both modes against central differences and the dot-product identity.
+The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b(nx, ...)`. The tangent file holds `root_..._d`. `writer_file` always calls STADE with `keep_push_pop = false`. The derivative files therefore have no `push!` and no `pop!`: the init function takes the sizes of the problem and makes the stacks as arrays. This is what lets the GPU port run on the device. A kernel that STADE cannot size in this way must take its loop bounds as arguments (see `stretch_positions_kernel`). The equilateral root takes the absolute value of the areas, and does not turn the cells, for the same reason. The section "Derivative files" of `test_writer.jl` shows the call sequence and checks both modes against central differences and the dot-product identity.
 Limits: the derivative follows the minimum and the maximum in the kernels, so it is not defined at exact ties. For `triangle` and `tetra`, the root kernel scales the points of a mesh that was made before. It does not differentiate the Delaunay process.
 
 ### GPU code

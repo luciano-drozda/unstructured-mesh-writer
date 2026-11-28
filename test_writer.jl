@@ -1050,10 +1050,10 @@ let
           WCore._check_config(Dict("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [2, 2]))["diagonal"] == "backslash")
     # symmetric stretching with an odd n: the right half has the extra cell
     posS = zeros(4)
-    WCore.stretch_positions_kernel(3, 1.5, 1, posS)
+    WCore.stretch_positions_kernel(3, 1, 2, 1.5, 1, posS)
     check("stretching: symmetric with odd n puts one cell left of the middle and two right of it", posS[2] == 0.5 && posS[3] > 0.5 && posS[3] < 1.0)
     posS1 = zeros(2)
-    WCore.stretch_positions_kernel(1, 1.5, 1, posS1)
+    WCore.stretch_positions_kernel(1, 0, 1, 1.5, 1, posS1)
     check("stretching: symmetric with n = 1 is a single cell", posS1 == [0.0, 1.0])
 end
 
@@ -2251,7 +2251,8 @@ begin
                 push!(callb, a2[p])
                 act && push!(callb, bar[p])
             end
-            st = Base.invokelatest(initStacks)
+            # the init function takes the sizes of the stacks as arguments
+            st = Base.invokelatest(initStacks, [args[n] for n in argnames_of(initStacks)]...)
             res = Base.invokelatest(adj, callb..., (st isa Tuple ? st : (st === nothing ? () : (st,)))...)
             rhs = 0.0
             scal = [p for (p, act) in order if act && !isarr(args[p])]
@@ -2344,6 +2345,9 @@ begin
         check("derivative $name: the root kernel is the last function of stage 1", last(names1) === Symbol(rootName))
         check("derivative $name: stage 1 holds only kernels", all(n -> endswith(string(n), "_kernel") || n === Symbol(rootName), names1))
         check("derivative $name: stage 1 starts with the stamp", startswith(s1, "# Stage 1 of the adjoint of $rootName. STADE "))
+        check("derivative $name: the stamp names keep_push_pop = false", occursin("keep_push_pop = false", first(split(s1, "\n"))))
+        check("derivative $name: the adjoint file has no push! and no pop!", !occursin(r"\b(push|pop)!\(", read(fA, String)))
+        check("derivative $name: the tangent file has no push! and no pop!", !occursin(r"\b(push|pop)!\(", read(fT, String)))
         modA = Module(:DerivA)
         modT = Module(:DerivT)
         Base.include(modA, fA)
@@ -2352,6 +2356,23 @@ begin
         Base.include(modS, stage1)
         cfgD = Writer.load_config(yA)
         args, ins = derivative_args(name, cfgD)
+        if name == "equilateral"
+            # The root takes the absolute value of the areas. The builder turns the
+            # negative cells and measures again. The two results must be equal.
+            a = Dict{Symbol,Any}(k => (v isa Array ? copy(v) : v) for (k, v) in args)
+            modS.root_equilateral_areas([a[p] for p in argnames_of(modS.root_equilateral_areas)]...)
+            nx, ny = a[:nx], a[:ny]
+            nC = ny * (2 * nx + 1)
+            ptsR = zeros(size(a[:pts])...)
+            cellsR = zeros(Int, nC, 3)
+            measR = zeros(nC)
+            Writer.equilateral_points_kernel(nx, ny, a[:lx], a[:ly], ptsR)
+            Writer.equilateral_triangles_kernel(nx, ny, cellsR)
+            Writer.signed_measure_2d_kernel(cellsR, ptsR, nC, measR)
+            Writer.fix_orientation_kernel(measR, nC, 3, cellsR)
+            Writer.signed_measure_2d_kernel(cellsR, ptsR, nC, measR)
+            check("derivative equilateral: the root areas equal the areas of the builder, bit by bit", measR == a[:meas])
+        end
         outs = [:meas]
         check_derivative(name, getfield(modS, Symbol(rootName)), getfield(modT, Symbol(rootName * "_d")), getfield(modA, Symbol(rootName * "_b")),
                          getfield(modA, Symbol("initstacks_" * rootName * "_b")), args, ins, outs)
