@@ -7,6 +7,11 @@
   The folder is a valid `WRITER_REF_DIR` for `test_writer.jl`.
 - `compare_h5.jl REF NEW [--ref-column-major]`: bit-by-bit comparison of the `.h5` files of two folders.
   Use the flag only for a reference written before schema version 1 (column-major matrices).
+- `kernel_audit.py [--profile CSV] [--out REPORT.md]`: static audit of the functions that are not kernels
+  (step 0b of the GPU plan). The report is `kernel_audit.md`. The file `kernel_audit_profile.csv` is its
+  profile input. `step0_times.md` holds the measured times of step 0.
+- `kernel_profile.jl OUTDIR`: runs the five mesh types under the Julia profiler. It prints the phase times and
+  writes the `profile_*.csv` files that `kernel_audit.py` reads.
 - `check_style.py`, `dup_scan.py`, `check_ste.py`: checks of `src/Writer.jl` (house style of the kernels,
   duplicate names, long sentences in comments). Usage: `python3 tools/check_style.py src/Writer.jl`.
 - `quality_stats.py FOLDER`: dihedral statistics of every tetrahedral `.h5` file in a folder.

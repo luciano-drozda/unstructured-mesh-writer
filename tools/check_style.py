@@ -96,14 +96,19 @@ def check_function(name, header, body):
             errs.append(f"calls kernel {m.group(1)}")
     return errs
 
-bad = 0
-for path in sys.argv[1:]:
-    text = open(path, encoding="utf-8").read()
-    fs = split_functions(kernel_block(text))
-    nb = 0
-    for name, header, body, ln in fs:
-        for e in check_function(name, header, body):
-            nb += 1; print(f"{path.split('/')[-1]}: {name}: {e}")
-    print(f"{path.split('/')[-1]}: {len(fs)} kernels scanned, {nb} violations")
-    bad += nb
-sys.exit(1 if bad else 0)
+def main(paths):
+    bad = 0
+    for path in paths:
+        text = open(path, encoding="utf-8").read()
+        fs = split_functions(kernel_block(text))
+        nb = 0
+        for name, header, body, ln in fs:
+            for e in check_function(name, header, body):
+                nb += 1; print(f"{path.split('/')[-1]}: {name}: {e}")
+        print(f"{path.split('/')[-1]}: {len(fs)} kernels scanned, {nb} violations")
+        bad += nb
+    sys.exit(1 if bad else 0)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
