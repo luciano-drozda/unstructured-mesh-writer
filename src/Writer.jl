@@ -1,4 +1,3 @@
-#!/usr/bin/env julia
 #=
 Build a mesh of a box, in 2-D or in 3-D. This file holds five mesh
 types. It needs no other file of this project, and it does not use the
@@ -8,8 +7,8 @@ stays separate. The YAML schema, the HDF5 layout, and the XDMF layout
 match the layouts of writer_gmsh.jl.
 
 Usage:
-    julia writer.jl config.yaml
-    julia writer.jl configs_dir/
+    julia --project=. -e 'using Writer; writer_file("config.yaml")'
+    julia --project=. -e 'using Writer; writer_file("configs_dir/")'
 
 The key mesh_type selects the method. The default is gridsplit.
 
@@ -36,6 +35,16 @@ Keys in the YAML file:
     step                Optional. Not for       Optional.
                         equilateral.
     hierarchy           Optional.               Optional.
+    diff_mode           Optional: adjoint or    Optional: adjoint or
+                        tangent. Default:       tangent. Default:
+                        adjoint.                adjoint.
+    gpu_backend         Optional: cuda, amdgpu, Optional: cuda, amdgpu,
+                        metal or jacc. No key:  metal or jacc. No key:
+                        no GPU code.            no GPU code.
+    hdf5_deflate        Optional: 0 to 9, the    Optional: 0 to 9, the
+                        compression level of    compression level of
+                        the HDF5 file. Default: the HDF5 file. Default:
+                        2. 0: no compression.   2. 0: no compression.
     gmsh_options        Error.                  Error.
 
 A config that has mesh_options and no mesh_type is an error. An error
@@ -171,10 +180,15 @@ Parts 1 to 5 lie between the two "package-free part" markers. A test
 script can evaluate that text without the YAML and HDF5 packages.
 =#
 
+module Writer
+
+export writer_file
+
 using YAML
 using HDF5
 using LinearAlgebra
 using Random
+using STADE
 
 # =====================================================================
 # package-free part: begins
@@ -187,6 +201,12 @@ _dirs() = ("x", "y", "z")
 _structured_types() = ("gridsplit", "equilateral", "kuhn")
 _delaunay_types() = ("triangle", "tetra")
 _mesh_types() = ("gridsplit", "equilateral", "kuhn", "triangle", "tetra")
+
+# The modes of the derivative file.
+_diff_modes() = ("adjoint", "tangent")
+
+# The GPU backends that the key gpu_backend accepts.
+_gpu_backends() = ("cuda", "amdgpu", "metal", "jacc")
 
 # The obstacle shapes that each dimension accepts.
 _obstacle_shapes_2d() = ("circle", "rectangle")
@@ -214,70 +234,80 @@ end
 
 # ── Grid kernels (structured meshes) ──────────────────────────────────
 
-# stretch_positions_kernel(n, ratio, symmetric, pos)
+# stretch_positions_kernel(n, nLeft, nRight, ratio, symmetric, pos)
 #
 # Fill pos with n+1 breakpoints in [0,1], from a geometric-ratio
 # grading, for later scaling by a box length.
 #
+# The cell k has the width ratio^(k-1), up to a factor. The sum of the
+# first i widths is (ratio^i - 1) / (ratio - 1). Every breakpoint then has
+# a closed form, so each loop below has independent iterations and
+# STADE can run it as one GPU thread for each point. The closed form
+# has three branches, so that its rounding error stays near 1e-16:
+# - ratio within 1e-10 of 1: first-order expansion around the uniform
+#   grid. At ratio = 1 it gives i / n exactly.
+# - n * log(ratio) below 1 in size: a sinh form, free of cancellation.
+# - other ratios: the power form (ratio^i - 1) / (ratio^n - 1).
+# A ratio of 3 with n = 1000 overflows, as the older loop did.
+#
 # n: number of cells
-# ratio: ratio between consecutive cell widths (1.0 gives uniform
-#   spacing)
+# nLeft: number of cells of the left half, div(n, 2). The caller gives
+#   it, so that STADE can size its stacks before the kernel runs.
+# nRight: number of cells of the right half, n - div(n, 2)
+# ratio: ratio between consecutive cell widths, greater than 0 (1.0 gives
+#   uniform spacing)
 # symmetric: 0 grades from one side to the other. 1 grades from both
 #   ends toward the middle. Each side has its own one-sided grading,
 #   and the two sides mirror each other. With an odd n the right half
 #   has one cell more. With n = 1 the grading is one-sided.
 # pos: length n+1 output array; pos[i] is the i-th breakpoint, 1-based
-function stretch_positions_kernel(n, ratio, symmetric, pos)
+function stretch_positions_kernel(n, nLeft, nRight, ratio, symmetric, pos)
+    # log of the ratio, the base of the closed forms
+    lr = log(ratio)
     if symmetric == 1 && n >= 2
-        # With an odd n the right half gets the extra cell.
-        nLeft = div(n, 2)
-        nRight = n - div(n, 2)
-        wSumLeft = 0.0
-        w = 1.0
-        # total raw (unnormalized) left-side width -- carried sum
-        for i = 1:nLeft
-            wSumLeft += w
-            w *= ratio
-        end
         pos[1] = 0.0
-        w = 1.0
-        acc = 0.0
-        for i = 1:nLeft
-            acc += w
-            pos[i + 1] = 0.5 * acc / wSumLeft
-            w *= ratio
-        end
-        wSumRight = 0.0
-        w = 1.0
-        for i = 1:nRight
-            wSumRight += w
-            w *= ratio
-        end
         pos[n + 1] = 1.0
-        w = 1.0
-        acc = 0.0
-        # The right side starts at its own end and moves inward, toward
-        # the midpoint that the left loop set. The last term would set
-        # that midpoint again, so the loop leaves it out.
-        for i = 1:nRight - 1
-            acc += w
-            pos[n - i + 1] = 1.0 - 0.5 * acc / wSumRight
-            w *= ratio
+        if abs(lr) < 1.0e-10
+            # left half
+            for i = 1:nLeft
+                pos[i + 1] = 0.5 * (1.0 * i / nLeft) * (1.0 + 0.5 * (i - nLeft) * lr)
+            end
+            for i = 1:nRight - 1
+                pos[n - i + 1] = 1.0 - 0.5 * (1.0 * i / nRight) * (1.0 + 0.5 * (i - nRight) * lr)
+            end
+        else
+            if abs(nLeft * lr) < 1.0 && abs(nRight * lr) < 1.0
+                for i = 1:nLeft
+                    pos[i + 1] = 0.5 * sinh(0.5 * i * lr) / sinh(0.5 * nLeft * lr) * exp(0.5 * (i - nLeft) * lr)
+                end
+                for i = 1:nRight - 1
+                    pos[n - i + 1] = 1.0 - 0.5 * sinh(0.5 * i * lr) / sinh(0.5 * nRight * lr) * exp(0.5 * (i - nRight) * lr)
+                end
+            else
+                for i = 1:nLeft
+                    pos[i + 1] = 0.5 * (ratio^i - 1.0) / (ratio^nLeft - 1.0)
+                end
+                for i = 1:nRight - 1
+                    pos[n - i + 1] = 1.0 - 0.5 * (ratio^i - 1.0) / (ratio^nRight - 1.0)
+                end
+            end
         end
     else
-        wSum = 0.0
-        w = 1.0
-        for i = 1:n
-            wSum += w
-            w *= ratio
-        end
         pos[1] = 0.0
-        w = 1.0
-        acc = 0.0
-        for i = 1:n
-            acc += w
-            pos[i + 1] = acc / wSum
-            w *= ratio
+        if abs(lr) < 1.0e-10
+            for i = 1:n
+                pos[i + 1] = (1.0 * i / n) * (1.0 + 0.5 * (i - n) * lr)
+            end
+        else
+            if abs(n * lr) < 1.0
+                for i = 1:n
+                    pos[i + 1] = sinh(0.5 * i * lr) / sinh(0.5 * n * lr) * exp(0.5 * (i - n) * lr)
+                end
+            else
+                for i = 1:n
+                    pos[i + 1] = (ratio^i - 1.0) / (ratio^n - 1.0)
+                end
+            end
         end
     end
     return nothing
@@ -779,11 +809,11 @@ end
 # meas: length-n output array
 function signed_measure_2d_kernel(cells, pts, n, meas)
     for c = 1:n
+        # vertex numbers of the cell
         i0 = cells[c, 1]; i1 = cells[c, 2]; i2 = cells[c, 3]
-        x0 = pts[i0, 1]; y0 = pts[i0, 2]
-        x1 = pts[i1, 1]; y1 = pts[i1, 2]
-        x2 = pts[i2, 1]; y2 = pts[i2, 2]
-        meas[c] = 0.5 * (x0 * (y1 - y2) + x1 * (y2 - y0) + x2 * (y0 - y1))
+        # No float temporaries here. A float variable that is set inside the
+        # loop makes STADE run the loop of the derivative on one GPU thread.
+        meas[c] = 0.5 * (pts[i0, 1] * (pts[i1, 2] - pts[i2, 2]) + pts[i1, 1] * (pts[i2, 2] - pts[i0, 2]) + pts[i2, 1] * (pts[i0, 2] - pts[i1, 2]))
     end
     return nothing
 end
@@ -799,14 +829,12 @@ end
 # meas: length-n output array
 function signed_measure_3d_kernel(cells, pts, n, meas)
     for c = 1:n
+        # vertex numbers of the cell
         i0 = cells[c, 1]; i1 = cells[c, 2]; i2 = cells[c, 3]; i3 = cells[c, 4]
-        ax = pts[i1, 1] - pts[i0, 1]; ay = pts[i1, 2] - pts[i0, 2]; az = pts[i1, 3] - pts[i0, 3]
-        bx = pts[i2, 1] - pts[i0, 1]; by = pts[i2, 2] - pts[i0, 2]; bz = pts[i2, 3] - pts[i0, 3]
-        cx = pts[i3, 1] - pts[i0, 1]; cy = pts[i3, 2] - pts[i0, 2]; cz = pts[i3, 3] - pts[i0, 3]
-        crossx = by * cz - bz * cy
-        crossy = bz * cx - bx * cz
-        crossz = bx * cy - by * cx
-        meas[c] = (ax * crossx + ay * crossy + az * crossz) / 6.0
+        # Triple product of the three edge vectors from vertex i0. No float
+        # temporaries here. A float variable that is set inside the loop
+        # makes STADE run the loop of the derivative on one GPU thread.
+        meas[c] = ((pts[i1, 1] - pts[i0, 1]) * ((pts[i2, 2] - pts[i0, 2]) * (pts[i3, 3] - pts[i0, 3]) - (pts[i2, 3] - pts[i0, 3]) * (pts[i3, 2] - pts[i0, 2])) + (pts[i1, 2] - pts[i0, 2]) * ((pts[i2, 3] - pts[i0, 3]) * (pts[i3, 1] - pts[i0, 1]) - (pts[i2, 1] - pts[i0, 1]) * (pts[i3, 3] - pts[i0, 3])) + (pts[i1, 3] - pts[i0, 3]) * ((pts[i2, 1] - pts[i0, 1]) * (pts[i3, 2] - pts[i0, 2]) - (pts[i2, 2] - pts[i0, 2]) * (pts[i3, 1] - pts[i0, 1]))) / 6.0
     end
     return nothing
 end
@@ -827,7 +855,8 @@ function fix_orientation_kernel(meas, n, cellSize, cells)
     last = cellSize
     secondLast = cellSize - 1
     for c = 1:n
-        if meas[c] < 0
+        # compare with a float, so that STADE reads meas as a float array
+        if meas[c] < 0.0
             tmp = cells[c, secondLast]
             cells[c, secondLast] = cells[c, last]
             cells[c, last] = tmp
@@ -2311,6 +2340,201 @@ function smooth_accept_3d_kernel(oldPts, avgPts, ptMk, v2cOff, v2cIdx, cells, n,
     return nothing
 end
 
+# ── Scaling kernel and root kernels ─────────────────────────────────────
+
+# abs_values_kernel(x, n)
+#
+# Replace each of the first n values of x by its absolute value.
+#
+# x: array of at least n values, changed in place
+# n: number of values
+function abs_values_kernel(x, n)
+    # one independent update for each value
+    for c = 1:n
+        x[c] = abs(x[c])
+    end
+    return nothing
+end
+
+# scale_positions_kernel(pos, n, nd, scale)
+#
+# Multiply the coordinates of every point by one factor for each axis.
+# Row i of pos holds one point. Column j holds axis j.
+#
+# pos: n-by-nd array of coordinates, scaled in place. A vector counts as
+#      an array with one column.
+# n: number of points
+# nd: number of axes to scale
+# scale: array of length nd with the factor of each axis
+function scale_positions_kernel(pos, n, nd, scale)
+    # one independent update for each coordinate
+    for idx = 1:n * nd
+        i = div(idx - 1, nd) + 1
+        j = mod(idx - 1, nd) + 1
+        pos[i, j] = pos[i, j] * scale[j]
+    end
+    return nothing
+end
+
+# root_gridsplit_areas(nx, ny, lx, ly, ratioX, ratioY, symmetric, diagonalMode, posX, posY, px, py, pts, cells, meas)
+#
+# Root kernel of the mesh type gridsplit. It maps the box lengths and the
+# grading ratios to the signed area of each triangle. A root kernel is the
+# entry point of the derivative file. It may call other kernels.
+#
+# nx, ny: number of cells along x, y
+# lx, ly: box lengths
+# ratioX, ratioY: grading ratios
+# symmetric: 0 one-sided grading, 1 grading from both ends
+# diagonalMode: 0 backslash, 1 slash, 2 alternate
+# posX, posY: work arrays for the breakpoints in [0,1]
+# px, py: work arrays for the breakpoints in [0,L]
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-2*nx*ny output array of signed areas
+function root_gridsplit_areas(nx, ny, lx, ly, ratioX, ratioY, symmetric, diagonalMode, posX, posY, px, py, pts, cells, meas)
+    # half widths of each axis, for the grading
+    nLeftX = div(nx, 2)
+    nRightX = nx - nLeftX
+    nLeftY = div(ny, 2)
+    nRightY = ny - nLeftY
+    # breakpoints in [0,1] for each axis
+    stretch_positions_kernel(nx, nLeftX, nRightX, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, nLeftY, nRightY, ratioY, symmetric, posY)
+    # scale the breakpoints to the box
+    for i = 1:nx + 1
+        px[i] = lx * posX[i]
+    end
+    for j = 1:ny + 1
+        py[j] = ly * posY[j]
+    end
+    grid_points_2d_kernel(nx, ny, px, py, pts)
+    grid_triangles_2d_kernel(nx, ny, diagonalMode, cells)
+    signed_measure_2d_kernel(cells, pts, 2 * nx * ny, meas)
+    return nothing
+end
+
+# root_kuhn_volumes(nx, ny, nz, lx, ly, lz, ratioX, ratioY, ratioZ, symmetric, diagonalMode, permAxis, permParity, posX, posY, posZ, px, py, pz, pts, cells, meas)
+#
+# Root kernel of the mesh type kuhn. It maps the box lengths and the
+# grading ratios to the signed volume of each tetrahedron.
+#
+# nx, ny, nz: number of cubes along x, y, z
+# lx, ly, lz: box lengths
+# ratioX, ratioY, ratioZ: grading ratios
+# symmetric: 0 one-sided grading, 1 grading from both ends
+# diagonalMode: 0 main, 1 flip_x, 2 flip_y, 3 flip_z, 4 alternate_layers
+# permAxis: 6-by-3 permutation array of kuhn_tets_kernel
+# permParity: length-6 permutation parity array
+# posX, posY, posZ: work arrays for the breakpoints in [0,1]
+# px, py, pz: work arrays for the breakpoints in [0,L]
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-6*nx*ny*nz output array of signed volumes
+function root_kuhn_volumes(nx, ny, nz, lx, ly, lz, ratioX, ratioY, ratioZ, symmetric, diagonalMode, permAxis, permParity, posX, posY, posZ, px, py, pz, pts, cells, meas)
+    # half widths of each axis, for the grading
+    nLeftX = div(nx, 2)
+    nRightX = nx - nLeftX
+    nLeftY = div(ny, 2)
+    nRightY = ny - nLeftY
+    nLeftZ = div(nz, 2)
+    nRightZ = nz - nLeftZ
+    # breakpoints in [0,1] for each axis
+    stretch_positions_kernel(nx, nLeftX, nRightX, ratioX, symmetric, posX)
+    stretch_positions_kernel(ny, nLeftY, nRightY, ratioY, symmetric, posY)
+    stretch_positions_kernel(nz, nLeftZ, nRightZ, ratioZ, symmetric, posZ)
+    # scale the breakpoints to the box
+    for i = 1:nx + 1
+        px[i] = lx * posX[i]
+    end
+    for j = 1:ny + 1
+        py[j] = ly * posY[j]
+    end
+    for k = 1:nz + 1
+        pz[k] = lz * posZ[k]
+    end
+    grid_points_3d_kernel(nx, ny, nz, px, py, pz, pts)
+    kuhn_tets_kernel(nx, ny, nz, diagonalMode, permAxis, permParity, cells)
+    signed_measure_3d_kernel(cells, pts, nx * ny * nz * 6, meas)
+    return nothing
+end
+
+# root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
+#
+# Root kernel of the mesh type equilateral. It maps the box lengths to the
+# area of each triangle. The areas are positive, as in the builder. The
+# builder swaps two vertices of each negative cell. This changes the sign
+# of the signed area and nothing else, so the root takes the absolute
+# value. The root does not change the cell-to-vertex array, because STADE
+# cannot restore an integer array that changes in a loop.
+#
+# nx, ny: number of cells along x, y
+# lx, ly: box lengths
+# pts: point array
+# cells: cell-to-vertex array
+# meas: length-ny*(2*nx+1) output array of signed areas
+function root_equilateral_areas(nx, ny, lx, ly, pts, cells, meas)
+    equilateral_points_kernel(nx, ny, lx, ly, pts)
+    equilateral_triangles_kernel(nx, ny, cells)
+    # measure the cells, and take the absolute value of each area
+    signed_measure_2d_kernel(cells, pts, ny * (2 * nx + 1), meas)
+    abs_values_kernel(meas, ny * (2 * nx + 1))
+    return nothing
+end
+
+# root_triangle_areas(pts0, cells, nPts, nCells, scale, pts, meas)
+#
+# Root kernel of the mesh type triangle. It scales the x and y
+# coordinates of the points of the mesh by one factor for each axis. It
+# returns the signed area of each triangle. The connectivity is fixed.
+# The derivative at scale = 1 gives the sensitivity of each area to the
+# stretch of the box.
+#
+# pts0: nPts-by-3 array with the points of the mesh
+# cells: nCells-by-3 cell-to-vertex array, 1-based
+# nPts: number of points
+# nCells: number of cells
+# scale: length-2 array with the factor of x and y
+# pts: nPts-by-3 work array for the scaled points
+# meas: length-nCells output array of signed areas
+function root_triangle_areas(pts0, cells, nPts, nCells, scale, pts, meas)
+    # copy the points of the mesh
+    for idx = 1:nPts * 3
+        i = div(idx - 1, 3) + 1
+        j = mod(idx - 1, 3) + 1
+        pts[i, j] = pts0[i, j]
+    end
+    scale_positions_kernel(pts, nPts, 2, scale)
+    signed_measure_2d_kernel(cells, pts, nCells, meas)
+    return nothing
+end
+
+# root_tetra_volumes(pts0, cells, nPts, nCells, scale, pts, meas)
+#
+# Root kernel of the mesh type tetra. It scales the coordinates of the
+# points of the mesh by one factor for each axis. It returns the signed
+# volume of each tetrahedron. The connectivity is fixed. The derivative at
+# scale = 1 gives the sensitivity of each volume to the stretch of the box.
+#
+# pts0: nPts-by-3 array with the points of the mesh
+# cells: nCells-by-4 cell-to-vertex array, 1-based
+# nPts: number of points
+# nCells: number of cells
+# scale: length-3 array with the factor of x, y and z
+# pts: nPts-by-3 work array for the scaled points
+# meas: length-nCells output array of signed volumes
+function root_tetra_volumes(pts0, cells, nPts, nCells, scale, pts, meas)
+    # copy the points of the mesh
+    for idx = 1:nPts * 3
+        i = div(idx - 1, 3) + 1
+        j = mod(idx - 1, 3) + 1
+        pts[i, j] = pts0[i, j]
+    end
+    scale_positions_kernel(pts, nPts, 3, scale)
+    signed_measure_3d_kernel(cells, pts, nCells, meas)
+    return nothing
+end
+
 # =====================================================================
 # end of computing kernels
 # =====================================================================
@@ -2647,49 +2871,94 @@ end
 # cell) and a tetrahedron (4 vertices per cell).
 
 # Build the edge-to-vertex array and the cell-to-edge array of a mesh of
-# triangles (dim 2) or of tetrahedra (dim 3). A sort of the edge keys
-# replaces a Dict. The sort is stable, so the first member of each group
-# is the first appearance. The vertex numbers must be less than 2^32.
+# triangles (dim 2) or of tetrahedra (dim 3).
+#
+# Method, with m = nLocal * nCells pairs of a cell and a local edge:
+# 1. Each pair has a position p = nLocal * (cell - 1) + local edge. The
+#    pair goes into the bucket of the lower vertex of its edge. One pass
+#    counts the bucket sizes. A second pass fills the buckets with the
+#    key (higher vertex, p) packed in one integer.
+# 2. In a bucket, the pairs are sorted by the key (higher vertex, p). A
+#    run of equal higher vertices is one edge, and the first pair of the
+#    run has the lowest p. That p is the first appearance of the edge.
+# 3. The number of an edge is the count of first appearances up to its p,
+#    minus 1. This is the order in which the edges first appear.
+# The work is O(m) plus the sorts of the buckets, which are short. The
+# vertex numbers must be less than 2^31 and m less than 2^32.
 function _build_edge_registry(cells::Matrix{Int}, dim::Int)
     localEdges = dim == 2 ? _tri_local_edges() : _tet_local_edges()
     nLocal = length(localEdges)
     nC = size(cells, 1)
     m = nLocal * nC
-    edgeKey = Vector{Int}(undef, m)
-    for c in 1:nC
-        for (li, (a, b)) in enumerate(localEdges)
+    mask = 0xffffffff
+    nV = m == 0 ? 0 : maximum(cells)
+    # Count the pairs of each bucket, then find the first slot of each bucket.
+    # The loops run over the columns of cells, which is the fast order for
+    # a column-major matrix. Two passes (count, then fill) need no array
+    # for the lower and higher vertex of each pair. This saves memory.
+    start = zeros(Int, nV + 1)
+    for li in 1:nLocal
+        a, b = localEdges[li]
+        for c in 1:nC
             va = cells[c, a]
             vb = cells[c, b]
-            edgeKey[nLocal * (c - 1) + li] = va < vb ? (va << 32) | vb : (vb << 32) | va
+            start[min(va, vb) + 1] += 1
         end
     end
-    perm = sortperm(edgeKey; alg = MergeSort)
-    groupOf = Vector{Int}(undef, m)
-    firstOcc = Int[]
-    repKey = Int[]
-    g = 0
-    for j in 1:m
-        if j == 1 || edgeKey[perm[j]] != edgeKey[perm[j - 1]]
-            g += 1
-            push!(firstOcc, perm[j])
-            push!(repKey, edgeKey[perm[j]])
+    start[1] = 1
+    for v in 1:nV
+        start[v + 1] += start[v]
+    end
+    # Fill the buckets. The order inside a bucket does not matter, because
+    # the sort below puts it right.
+    slot = start[1:nV]
+    skeys = Vector{Int}(undef, m)
+    for li in 1:nLocal
+        a, b = localEdges[li]
+        for c in 1:nC
+            va = cells[c, a]
+            vb = cells[c, b]
+            v = min(va, vb)
+            skeys[slot[v]] = (max(va, vb) << 32) | (nLocal * (c - 1) + li)
+            slot[v] += 1
         end
-        groupOf[perm[j]] = g
     end
-    order = sortperm(firstOcc)
-    rank = Vector{Int}(undef, g)
-    for (r, gi) in enumerate(order)
-        rank[gi] = r - 1
+    # Sort each bucket by (higher vertex, p). Mark the first pair of each
+    # edge in rank at the position p of that pair.
+    rank = zeros(Int, m)
+    nE = 0
+    for v in 1:nV
+        first = start[v]
+        last = start[v + 1] - 1
+        first < last && sort!(view(skeys, first:last))
+        for k in first:last
+            if k == first || (skeys[k] >> 32) != (skeys[k - 1] >> 32)
+                nE += 1
+                rank[skeys[k] & mask] = 1
+            end
+        end
     end
-    edges = Matrix{Int}(undef, g, 2)
-    for gi in 1:g
-        r = rank[gi] + 1
-        edges[r, 1] = repKey[gi] >> 32
-        edges[r, 2] = repKey[gi] & 0xffffffff
+    # Running sum in place: rank[p] is now the number of the edge that first
+    # appears at p, plus 1.
+    for p in 2:m
+        rank[p] += rank[p - 1]
     end
+    edges = Matrix{Int}(undef, nE, 2)
     c2e = Matrix{Int}(undef, nC, nLocal)
-    for c in 1:nC, li in 1:nLocal
-        c2e[c, li] = rank[groupOf[nLocal * (c - 1) + li]]
+    for v in 1:nV
+        first = start[v]
+        cur = -1
+        for k in first:start[v + 1] - 1
+            key = skeys[k]
+            p = key & mask
+            if k == first || (key >> 32) != (skeys[k - 1] >> 32)
+                cur = rank[p] - 1
+                edges[cur + 1, 1] = v
+                edges[cur + 1, 2] = key >> 32
+            end
+            c = div(p - 1, nLocal) + 1
+            c2e[c, p - nLocal * (c - 1)] = cur
+        end
     end
     return edges, c2e
 end
@@ -3650,8 +3919,8 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     # ---- Fill the boundary vertices with the kernels.
     px = zeros(Float64, nx + 1)
     py = zeros(Float64, ny + 1)
-    stretch_positions_kernel(nx, 1.0, 0, px)
-    stretch_positions_kernel(ny, 1.0, 0, py)
+    stretch_positions_kernel(nx, div(nx, 2), nx - div(nx, 2), 1.0, 0, px)
+    stretch_positions_kernel(ny, div(ny, 2), ny - div(ny, 2), 1.0, 0, py)
     for i in 1:nx + 1
         px[i] *= Lx
     end
@@ -6358,10 +6627,8 @@ function _axis_positions(logBuf::IOBuffer, cfg::Dict, d::Int, n::Int, L::Float64
              "the two mirrored halves will have slightly different cell counts, giving a " *
              "small kink at the center; use an even value for a perfectly symmetric grid")
     end
-    stretch_positions_kernel(n, ratio, symmetric, pos)
-    for i in 1:n + 1
-        pos[i] *= L
-    end
+    stretch_positions_kernel(n, div(n, 2), n - div(n, 2), ratio, symmetric, pos)
+    scale_positions_kernel(pos, n + 1, 1, [L])
     return pos
 end
 
@@ -7127,6 +7394,28 @@ function _check_config(cfg)
     dim = (mt == "kuhn" || mt == "tetra") ? 3 : 2
     structured = mt in _structured_types()
 
+    # ---- The mode of the derivative file. The default is the adjoint.
+    dm = get(cfg, "diff_mode", "adjoint")
+    if !(dm isa AbstractString) || !(dm in _diff_modes())
+        error("diff_mode must be one of $(join(_diff_modes(), ", ")), got '$dm'")
+    end
+    cfg["diff_mode"] = dm
+
+    # ---- The GPU backend. No value means that no GPU code is made.
+    gb = get(cfg, "gpu_backend", nothing)
+    if gb !== nothing && (!(gb isa AbstractString) || !(gb in _gpu_backends()))
+        error("gpu_backend must be one of $(join(_gpu_backends(), ", ")), got '$gb'")
+    end
+    cfg["gpu_backend"] = gb === nothing ? nothing : String(gb)
+
+    # ---- The compression level of the HDF5 file. 0 means no compression.
+    # A level above 0 turns on the shuffle filter too (see tools/hdf5_compression.md).
+    hd = get(cfg, "hdf5_deflate", 2)
+    if !(hd isa Integer) || hd isa Bool || hd < 0 || hd > 9
+        error("hdf5_deflate must be an integer from 0 to 9, got '$hd'")
+    end
+    cfg["hdf5_deflate"] = Int(hd)
+
     # ---- Keys that no type accepts, and keys that one family rejects.
     haskey(cfg, "gmsh_options") &&
         error("'gmsh_options' is not valid for mesh_type='$mt'. This file does not use Gmsh.")
@@ -7170,6 +7459,8 @@ function _check_config(cfg)
         if length(cfg["stretching_ratio"]) != dim || length(cfg["stretching_symmetric"]) != dim
             error("'stretching_ratio' and 'stretching_symmetric' need $dim entries")
         end
+        all(r -> r isa Real && r > 0, cfg["stretching_ratio"]) ||
+            error("'stretching_ratio' needs positive numbers, the ratio between consecutive cell widths")
     end
 
     # ---- Convert the values.
@@ -7314,6 +7605,10 @@ end
 
 # ── HDF5 and XDMF output ──────────────────────────────────────────────────
 
+# The compression level for the datasets. _write_level sets it from the key
+# hdf5_deflate of the config. 0 gives no compression.
+const _H5_DEFLATE = Ref(2)
+
 # Write one dataset. Skip an empty array.
 function _write_ds(loc, name::AbstractString, data)
     length(data) == 0 && return
@@ -7322,7 +7617,14 @@ function _write_ds(loc, name::AbstractString, data)
     # more. The dataset then has the shape (N, k) that XDMF, h5py and
     # ParaView expect, and _read_ds undoes it for the Julia kernels.
     out = ndims(data) >= 2 ? permutedims(data, ndims(data):-1:1) : data
-    d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = size(out), deflate = 4)
+    level = _H5_DEFLATE[]
+    if level == 0
+        d = create_dataset(loc, name, datatype(out), dataspace(out))
+    else
+        # The shuffle filter, then deflate. Shuffle puts the bytes of equal
+        # weight together, so deflate packs the data better and not slower.
+        d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = size(out), shuffle = (), deflate = level)
+    end
     write(d, out)
 end
 
@@ -7662,35 +7964,20 @@ function _append_provenance(logBuf::IOBuffer, xdmfPath, yamlPath, yamlText, term
         write(f, "\n")
         write(f, block("YAML CONFIG: $(basename(yamlPath))", yamlText))
         write(f, block("TERMINAL OUTPUT", terminalText))
-        write(f, block("WRITER.JL SOURCE", scriptText))
+        write(f, block("PROGRAM SOURCE", scriptText))
     end
     _log(logBuf, "  Provenance appended -> $xdmfPath")
 end
 
 # ── Entry point ───────────────────────────────────────────────────────────
 
-# Build one mesh from one YAML config. Write the output files. Every mesh
-# type goes through the same steps after the builder, in _write_level.
-function main(yamlPath::AbstractString)
-    logBuf = IOBuffer()
-    cfg = load_config(yamlPath)
-    _log(logBuf, "Building '$(cfg["mesh_type"])' mesh …")
-    res = _build_mesh(logBuf, cfg)
-    stem = replace(yamlPath, r"\.ya?ml$" => "")
-    if cfg["hierarchy"] === nothing
-        _write_level(logBuf, yamlPath, stem, cfg, res, nothing)
-    else
-        _write_hierarchy(logBuf, yamlPath, stem, cfg, res)
-    end
-    return nothing
-end
-
 # Write the levels of a hierarchy. Level 0 is the mesh of the builder.
 # Each next level is the red refinement of the one before. The files are
 # stem_L0, stem_L1, and so on. The function stops with an error before
 # the refinement when the finest level would have more cells than
-# max_cells.
-function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res)
+# max_cells. The argument yamlPath names the config. The argument yamlText
+# holds the text of the config.
+function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::AbstractString, stem::AbstractString, cfg::Dict, res)
     H = cfg["hierarchy"]
     dim = cfg["dim"]
     children = dim == 2 ? 4 : 8
@@ -7720,7 +8007,7 @@ function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, stem::Abst
         hier = (level = k, nLevels = H.levels, boundary = H.boundary, children = children,
                 vertexParents = parents === nothing ? nothing : parents.vertexParents,
                 cellParent = parents === nothing ? nothing : parents.cellParent)
-        _write_level(buf, yamlPath, "$(stem)_L$k", cfg, res, hier)
+        _write_level(buf, yamlPath, yamlText, "$(stem)_L$k", cfg, res, hier)
     end
     return nothing
 end
@@ -7729,12 +8016,14 @@ end
 # computes the edges, the volumes, the normals, the quality, the
 # vertex-to-cell lists and the periodic pairs. Then it writes the HDF5
 # file and the XDMF file. The path stem has no extension. At the end it
-# appends the provenance record. yamlPath names the config for it.
+# appends the provenance record. The argument yamlPath names the config
+# for it. The argument yamlText holds the text of the config.
 # hier is nothing for a mesh without hierarchy. Otherwise it is the
 # NamedTuple of one level. A level after level 0 carries a pointer to
-# level 0 instead of the writer source.
-function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
+# level 0 instead of the program source.
+function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
     mt, dim, per, box = cfg["mesh_type"], cfg["dim"], cfg["periodic"], cfg["box_length"]
+    _H5_DEFLATE[] = get(cfg, "hdf5_deflate", 2)
     cells = res.cells::Matrix{Int}
     resPts = res.pts::Matrix{Float64}
     ptMk = res.ptMk::Vector{Int32}
@@ -7813,50 +8102,517 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, stem::Abstract
 
     terminalText = String(take!(logBuf))
     if hier !== nothing && hier.level > 0
-        scriptText = "The writer source is in $(replace(basename(stem), r"_L[0-9]+$" => "_L0")).xdmf."
+        scriptText = "The program source is in $(replace(basename(stem), r"_L[0-9]+$" => "_L0")).xdmf."
     else
         scriptText = read(@__FILE__, String)
     end
-    _append_provenance(logBuf, xdmfPath, yamlPath, read(yamlPath, String), terminalText, scriptText)
+    _append_provenance(logBuf, xdmfPath, yamlPath, yamlText, terminalText, scriptText)
 end
 
-# Run main on one YAML file, or on every YAML file in one folder.
-function _process_yaml_or_dir(pathStr::AbstractString)
+# ── The generator ────────────────────────────────────────────────────────
+#
+# writer_file reads one YAML config and writes the mesh program. The
+# program is one Julia file. It builds the mesh and writes the HDF5 file
+# and the XDMF file. It needs the packages HDF5, LinearAlgebra and Random.
+# It does not need this package. The generator copies the code of the
+# program from the source text of this file. It follows the function
+# names, starting from the builder of the mesh type and from the output
+# functions. It does not change the code that it copies.
+
+# Return the text of the body of the module Writer. The body starts after
+# the line "module Writer" and ends before the line that closes the module.
+function writer_body_text()
+    text = read(@__FILE__, String)
+    first_line = "\nmodule " * "Writer\n"
+    last_line = "\nend # module " * "Writer"
+    a = findfirst(first_line, text)
+    b = findlast(last_line, text)
+    return text[last(a) + 1:first(b)]
+end
+
+# Cut a text in its top-level items. Return the parsed items and, for
+# each item, its text. The text of an item starts after the item before.
+# It therefore holds the comment above the item.
+function writer_split_items(body::AbstractString)
+    exprs = Any[]
+    texts = String[]
+    pos = 1
+    while pos <= lastindex(body)
+        ex, nxt = Meta.parse(body, pos; greedy = true, raise = false)
+        ex === nothing && break
+        if ex isa Expr && (ex.head === :error || ex.head === :incomplete)
+            error("writer_file: the source text has a parse error near character $pos")
+        end
+        push!(exprs, ex)
+        push!(texts, String(body[pos:prevind(body, nxt)]))
+        pos = nxt
+    end
+    return exprs, texts
+end
+
+# Return the name that a top-level item defines, or nothing. The item
+# can be a function with the long form or with the short form. A macro
+# such as @inline can come before it.
+function writer_defined_name(ex)
+    ex isa Expr || return nothing
+    if ex.head === :macrocall
+        for a in ex.args
+            r = writer_defined_name(a)
+            r === nothing || return r
+        end
+        return nothing
+    end
+    # A constant, for example: const _NAME = Ref(0)
+    if ex.head === :const && ex.args[1] isa Expr && ex.args[1].head === :(=) && ex.args[1].args[1] isa Symbol
+        return ex.args[1].args[1]
+    end
+    if ex.head === :function || (ex.head === :(=) && ex.args[1] isa Expr)
+        sig = ex.args[1]
+        while sig isa Expr && (sig.head === :where || sig.head === :(::))
+            sig = sig.args[1]
+        end
+        if sig isa Expr && sig.head === :call && sig.args[1] isa Symbol
+            return sig.args[1]
+        end
+    end
+    return nothing
+end
+
+# Add every symbol of one expression to the set.
+function writer_collect_symbols!(syms::Set{Symbol}, ex)
+    if ex isa Symbol
+        push!(syms, ex)
+    elseif ex isa Expr
+        for a in ex.args
+            writer_collect_symbols!(syms, a)
+        end
+    end
+    return syms
+end
+
+# Return a vector with one Bool for each item. An item is true when it
+# defines a function that the entry names need. The search follows the
+# names that each needed item uses, until no new function appears. A
+# name with more than one definition brings all of them.
+function writer_needed_items(exprs::Vector{Any}, entries)
+    defs = Dict{Symbol,Vector{Int}}()
+    for k in eachindex(exprs)
+        nm = writer_defined_name(exprs[k])
+        nm === nothing || push!(get!(defs, nm, Int[]), k)
+    end
+    keep = fill(false, length(exprs))
+    seen = Set{Symbol}()
+    todo = Symbol[e for e in entries]
+    while !isempty(todo)
+        nm = pop!(todo)
+        (nm in seen || !haskey(defs, nm)) && continue
+        push!(seen, nm)
+        for k in defs[nm]
+            keep[k] = true
+            syms = writer_collect_symbols!(Set{Symbol}(), exprs[k])
+            for t in syms
+                haskey(defs, t) && !(t in seen) && push!(todo, t)
+            end
+        end
+    end
+    return keep
+end
+
+# Remove the banner blocks and the divider lines of the source from the
+# text of one item. They describe the place in the source file, and not
+# the item.
+function writer_clean_text(text::AbstractString)
+    t = replace(text, r"(?m)^# =+\n# [^\n]*\n# =+\n" => "")
+    t = replace(t, r"(?m)^# ──[^\n]*\n" => "")
+    return strip(t, '\n')
+end
+
+# Return the names of the functions that the mesh program needs first.
+# These are the builder of the mesh type and the function that writes one
+# level. For a hierarchy, they also hold the function that writes all
+# levels.
+function writer_engine_entries(cfg::Dict)
+    entries = [Symbol("_build_" * cfg["mesh_type"]), :_write_level]
+    cfg["hierarchy"] === nothing || push!(entries, :_write_hierarchy)
+    return entries
+end
+
+# Return true when the name is the name of a computing kernel.
+writer_is_kernel_name(name) = name !== nothing && endswith(string(name), "_kernel")
+
+# Return the text of stage 1 of the GPU kernels. The text holds the
+# kernels that the mesh program uses. The first line is a stamp. It
+# changes when the STADE version or the backend changes.
+function writer_kernel_text(cfg::Dict)
+    exprs, texts = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    parts = String[]
+    for k in eachindex(exprs)
+        keep[k] && writer_is_kernel_name(writer_defined_name(exprs[k])) &&
+            push!(parts, writer_clean_text(texts[k]))
+    end
+    stamp = "# Stage 1 of the GPU kernels. Backend: $(cfg["gpu_backend"]). STADE $(pkgversion(STADE))."
+    return stamp * "\n\n" * join(parts, "\n\n") * "\n"
+end
+
+# Return the names of the kernels that the mesh program uses.
+function writer_kernel_names(cfg::Dict)
+    exprs, _ = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    names = Symbol[]
+    for k in eachindex(exprs)
+        nm = writer_defined_name(exprs[k])
+        keep[k] && writer_is_kernel_name(nm) && push!(names, nm)
+    end
+    return names
+end
+
+# Count the calls of the kernels in one item. Stop with an error when the
+# item uses a kernel name in another way, for example as a value.
+function writer_count_kernel_calls(ex, kernels::Set{Symbol}, where_::AbstractString)
+    n = 0
+    function walk(x, isCallee)
+        if x isa Symbol
+            if x in kernels && !isCallee
+                error("writer_file: the function $where_ uses the kernel $x as a value. " *
+                      "The GPU block can only replace a call of a kernel.")
+            end
+        elseif x isa Expr
+            if x.head === :call && !isempty(x.args) && x.args[1] isa Symbol && x.args[1] in kernels
+                n += 1
+                for a in x.args[2:end]
+                    walk(a, false)
+                end
+            else
+                for a in x.args
+                    walk(a, false)
+                end
+            end
+        end
+        return nothing
+    end
+    walk(ex, false)
+    return n
+end
+
+# Return the text of one item with each call of a kernel changed. The call
+# name(args) becomes _dev_call(name_backend, args). The function stops with
+# an error when the number of changes differs from the number of calls.
+function writer_rewrite_calls(text::AbstractString, ex, kernels::Set{Symbol},
+                              backend::AbstractString, where_::AbstractString)
+    expected = writer_count_kernel_calls(ex, kernels, where_)
+    expected == 0 && return String(text)
+    pattern = Regex("(?<![\\w.!\"])(" * join(sort([string(k) for k in kernels]), "|") * ")\\(")
+    changed = 0
+    lines = String[]
+    for line in split(text, "\n")
+        # Keep the comment of the line as it is.
+        cut = findfirst('#', line)
+        code = cut === nothing ? line : line[1:prevind(line, cut)]
+        rest = cut === nothing ? "" : line[cut:end]
+        newCode = replace(code, pattern => m -> begin
+            changed += 1
+            "_dev_call(" * m[1:end-1] * "_" * backend * ", "
+        end)
+        push!(lines, newCode * rest)
+    end
+    changed == expected ||
+        error("writer_file: the function $where_ has $expected kernel calls, and the GPU block changed $changed")
+    return join(lines, "\n")
+end
+
+# Return the code that the mesh program copies from this file. The
+# argument backend is nothing, or the GPU backend. With a backend, each
+# call of a kernel in the other functions goes through _dev_call.
+function writer_engine_text(cfg::Dict, backend = nothing)
+    exprs, texts = writer_split_items(writer_body_text())
+    keep = writer_needed_items(exprs, writer_engine_entries(cfg))
+    kernels = backend === nothing ? Set{Symbol}() : Set(writer_kernel_names(cfg))
+    parts = String[]
+    for k in eachindex(texts)
+        keep[k] || continue
+        text = writer_clean_text(texts[k])
+        nm = writer_defined_name(exprs[k])
+        if backend !== nothing && !writer_is_kernel_name(nm)
+            text = writer_rewrite_calls(text, exprs[k], kernels, backend, nm === nothing ? "(top level)" : string(nm))
+        end
+        push!(parts, text)
+    end
+    return join(parts, "\n\n")
+end
+
+# Return the text of the function _dev_call for a backend. The function
+# copies each array to the device, calls the port of the kernel, and
+# copies each array back. The device array has the element type Int64 or
+# Float64, as the STADE ports expect. An array that appears twice in the
+# arguments has one device copy.
+function writer_dev_call_text(backend::AbstractString)
+    ctor = backend == "cuda" ? "CuArray" : backend == "amdgpu" ? "ROCArray" :
+           backend == "metal" ? "MtlArray" : backend == "jacc" ? "JACC.array" :
+           error("writer_file: unknown GPU backend $backend")
+    return join([
+        "# Return the device copy of an array.",
+        "function _dev_array(a)",
+        "    T = eltype(a) <: Integer ? Int64 : Float64",
+        "    return $ctor(convert(Array{T}, a))",
+        "end",
+        "",
+        "# Call the port of a kernel on the device. The function copies each array",
+        "# to the device before the call and back after it.",
+        "function _dev_call(f, args...)",
+        "    host = IdDict{Any,Any}()",
+        "    dev = map(a -> a isa Array ? get!(() -> _dev_array(a), host, a) : a, args)",
+        "    f(dev...)",
+        "    for (a, d) in host",
+        "        copyto!(a, Array(d))",
+        "    end",
+        "    return nothing",
+        "end"], "\n")
+end
+
+# Return the GPU block of the mesh program, or an empty text. The block
+# holds the STADE text of the kernels with no change. The two marker lines
+# show where it starts and ends. The block also holds _dev_call.
+function writer_gpu_block(backend, stage2)
+    backend === nothing && return ""
+    return join([
+        "# ---- GPU block: start. The next lines are the text of the file with the STADE ports.",
+        "# The header of the text can add the package of the backend to the active project.",
+        chomp(stage2),
+        "# ---- GPU block: end.",
+        "",
+        writer_dev_call_text(backend),
+        "",
+        ""], "\n")
+end
+
+# Return the text of the mesh program. The argument cfg is the checked
+# config. The argument base is the basename of the YAML file. The
+# argument yamlText is the text of the YAML file.
+function writer_program_text(cfg::Dict, base::AbstractString, yamlText::AbstractString,
+                             gpuStage2::Union{Nothing,AbstractString} = nothing)
+    backend = cfg["gpu_backend"]
+    backend === nothing || gpuStage2 !== nothing ||
+        error("writer_file: the config has gpu_backend, and the program needs the STADE text of the kernels")
+    version = pkgversion(Writer)
+    versionText = version === nothing ? "unknown" : string(version)
+    yamlName = base * ".yaml"
+    # The program calls the function for the levels only when the config has a hierarchy.
+    writeLine = cfg["hierarchy"] === nothing ?
+        "    _write_level(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res, nothing)" :
+        "    _write_hierarchy(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res)"
+    return join([
+        "# Mesh program for the config $yamlName.",
+        "# Generated by Writer $versionText. Do not edit this file. Generate it again.",
+        "# Mesh type: $(cfg["mesh_type"]). GPU backend: $(backend === nothing ? "none" : backend).",
+        "# Run: julia $base.jl [stem]. The stem is the path of the output files",
+        "# without extension. The default puts them next to the YAML file.",
+        "",
+        "using HDF5",
+        "using LinearAlgebra",
+        "using Random",
+        "",
+        writer_engine_text(cfg, backend),
+        "",
+        writer_gpu_block(backend, gpuStage2),
+        "# The config of the YAML file, after the config check.",
+        "function _program_config()",
+        "    return $(repr(cfg))",
+        "end",
+        "",
+        "# The text of the YAML file.",
+        "function _program_yaml()",
+        "    return $(repr(String(yamlText)))",
+        "end",
+        "",
+        "# The default stem of the output files. The files go next to the YAML file.",
+        "# The program lies in the folder $base-writer-gen, next to the YAML file.",
+        "function _program_default_stem()",
+        "    return normpath(joinpath(@__DIR__, \"..\", $(repr(String(base)))))",
+        "end",
+        "",
+        "# Build the mesh and write the output files.",
+        "function main(stem::AbstractString)",
+        "    logBuf = IOBuffer()",
+        "    cfg = _program_config()",
+        "    _log(logBuf, \"Building '\$(cfg[\"mesh_type\"])' mesh …\")",
+        "    res = _build_$(cfg["mesh_type"])(logBuf, cfg)",
+        writeLine,
+        "    return nothing",
+        "end",
+        "",
+        "if abspath(PROGRAM_FILE) == @__FILE__",
+        "    main(isempty(ARGS) ? _program_default_stem() : ARGS[1])",
+        "end",
+        ""], "\n")
+end
+
+# Write a text to a file, through a temporary file. Do nothing when the
+# file already holds the text. Return true when the file changed.
+function writer_write_text(path::AbstractString, text::AbstractString)
+    isfile(path) && read(path, String) == text && return false
+    tmp = path * ".tmp" * string(getpid())
+    write(tmp, text)
+    mv(tmp, path; force = true)
+    return true
+end
+
+# Return the name of the root kernel of a mesh type. The derivative file
+# of a config differentiates this kernel.
+function writer_root_name(meshType::AbstractString)
+    meshType == "gridsplit" && return "root_gridsplit_areas"
+    meshType == "equilateral" && return "root_equilateral_areas"
+    meshType == "kuhn" && return "root_kuhn_volumes"
+    meshType == "triangle" && return "root_triangle_areas"
+    meshType == "tetra" && return "root_tetra_volumes"
+    error("writer_file: no root kernel for the mesh type $meshType")
+end
+
+# Return the text of stage 1 of the derivative file. The text holds the
+# root kernel and the kernels that it calls. STADE needs the root kernel
+# at the end of the file. The first line is a stamp. It changes when the
+# STADE version, the mode or the root kernel changes.
+function writer_root_text(rootName::AbstractString, mode::AbstractString)
+    exprs, texts = writer_split_items(writer_body_text())
+    rootSym = Symbol(rootName)
+    keep = writer_needed_items(exprs, [rootSym])
+    rootIdx = findfirst(k -> writer_defined_name(exprs[k]) === rootSym, eachindex(exprs))
+    rootIdx === nothing && error("writer_file: the root kernel $rootName is not in the source")
+    parts = [writer_clean_text(texts[k]) for k in eachindex(texts) if keep[k] && k != rootIdx]
+    push!(parts, writer_clean_text(texts[rootIdx]))
+    stamp = "# Stage 1 of the $mode of $rootName. STADE $(pkgversion(STADE)). keep_push_pop = false."
+    return stamp * "\n\n" * join(parts, "\n\n") * "\n"
+end
+
+# Return the STADE function that makes the GPU port for a backend.
+function writer_port_function(backend::AbstractString)
+    backend == "cuda" && return STADE.stade_cuda_file
+    backend == "amdgpu" && return STADE.stade_amdgpu_file
+    backend == "metal" && return STADE.stade_metal_file
+    backend == "jacc" && return STADE.stade_jacc_file
+    error("writer_file: unknown GPU backend $backend")
+end
+
+# Run STADE on the file stage1 and write the result to the file stage2.
+# The function writes through a temporary name.
+function writer_run_stade(runner, stage1::AbstractString, stage2::AbstractString)
+    tmp = replace(stage2, r"\.jl$" => "") * ".tmp" * string(getpid()) * ".jl"
+    runner(stage1, tmp)
+    mv(tmp, stage2; force = true)
+    return nothing
+end
+
+# Make the derivative file of one config with STADE. For a config
+# dir/name.yaml, the file is name_adjoint.jl or name_tangent.jl in the
+# folder dir/name-writer-gen. The folder also holds stage 1, a file with
+# the name of the root kernel. STADE needs this name. If stage 1 has not
+# changed and the derivative file exists, STADE does not run. Return true
+# when STADE ran.
+function writer_make_derivative(cfg::Dict, outDir::AbstractString, base::AbstractString)
+    rootName = writer_root_name(cfg["mesh_type"])
+    mode = cfg["diff_mode"]
+    stage1 = joinpath(outDir, rootName * ".jl")
+    stage2 = joinpath(outDir, base * "_" * mode * ".jl")
+    text = writer_root_text(rootName, mode)
+    isfile(stage1) && isfile(stage2) && read(stage1, String) == text && return false
+    writer_write_text(stage1, text)
+    # keep_push_pop = false: STADE sizes the stacks before the kernel runs. The
+    # derivative then has no push! and pop! calls, which a GPU port needs.
+    runner = mode == "adjoint" ?
+        (i, o) -> STADE.stade_adjoint_file(i, o; keep_push_pop = false) :
+        (i, o) -> STADE.stade_tangent_file(i, o; keep_push_pop = false)
+    writer_run_stade(runner, stage1, stage2)
+    return true
+end
+
+# Make the STADE text of the GPU kernels of one config. The stage-1 file
+# is base_kernels.jl. The stage-2 file is base_kernels_backend.jl. If
+# stage 1 has not changed and stage 2 exists, STADE does not run. Return
+# the text of stage 2 and true when STADE ran.
+function writer_make_gpu_kernels(cfg::Dict, outDir::AbstractString, base::AbstractString)
+    backend = cfg["gpu_backend"]
+    stage1 = joinpath(outDir, base * "_kernels.jl")
+    stage2 = joinpath(outDir, base * "_kernels_" * backend * ".jl")
+    text = writer_kernel_text(cfg)
+    ran = !(isfile(stage1) && isfile(stage2) && read(stage1, String) == text)
+    if ran
+        writer_write_text(stage1, text)
+        writer_run_stade(writer_port_function(backend), stage1, stage2)
+    end
+    return read(stage2, String), ran
+end
+
+# Make the GPU port of the derivative file. The input is the derivative
+# file. STADE runs when the derivative file was made again in this call,
+# or when the port file does not exist. Return true when STADE ran.
+function writer_make_derivative_port(cfg::Dict, outDir::AbstractString, base::AbstractString,
+                                     derivativeRan::Bool)
+    backend = cfg["gpu_backend"]
+    mode = cfg["diff_mode"]
+    input = joinpath(outDir, base * "_" * mode * ".jl")
+    output = joinpath(outDir, base * "_" * mode * "_" * backend * ".jl")
+    !derivativeRan && isfile(output) && return false
+    writer_run_stade(writer_port_function(backend), input, output)
+    return true
+end
+
+# Make the mesh program of one YAML file. Return the path of the program,
+# the checked config, the output folder and the basename. A config with
+# gpu_backend needs the STADE text of the kernels, so this function runs
+# STADE for them.
+function writer_make_program(pathStr::AbstractString)
+    isfile(pathStr) || error("writer_file: path not found: $pathStr")
+    cfg = load_config(pathStr)
+    base = replace(basename(pathStr), r"\.ya?ml$" => "")
+    outDir = joinpath(dirname(abspath(pathStr)), base * "-writer-gen")
+    mkpath(outDir)
+    program = joinpath(outDir, base * ".jl")
+    gpuStage2 = nothing
+    if cfg["gpu_backend"] !== nothing
+        gpuStage2, ran = writer_make_gpu_kernels(cfg, outDir, base)
+        println("  GPU kernels $(ran ? "written" : "unchanged"): $(joinpath(outDir, base * "_kernels_" * cfg["gpu_backend"] * ".jl"))")
+    end
+    changed = writer_write_text(program, writer_program_text(cfg, base, read(pathStr, String), gpuStage2))
+    println("  program $(changed ? "written" : "unchanged"): $program")
+    return program, cfg, outDir, base
+end
+
+# Generate the files of one YAML file, or of every YAML file of a folder.
+# For the file dir/name.yaml, the function writes the folder
+# dir/name-writer-gen. The folder holds the mesh program name.jl and the
+# derivative file name_adjoint.jl. The key diff_mode of the config can
+# select name_tangent.jl. STADE makes the derivative file. A folder
+# argument gives one such folder for each YAML file that lies directly in
+# it. A config with an error does not stop the others. The function
+# stops with an error at the end and lists the failed configs.
+# The function returns the path of the program, or the list of paths.
+function writer_file(pathStr::AbstractString)
     if isdir(pathStr)
         yamlFiles = sort(filter(f -> endswith(f, ".yaml"), readdir(pathStr, join = true)))
-        if isempty(yamlFiles)
-            println(stderr, "No .yaml files found in directory: $pathStr")
-            exit(1)
-        end
-        println("Found $(length(yamlFiles)) YAML config(s) in $pathStr\n")
+        isempty(yamlFiles) && error("writer_file: no .yaml file in the folder $pathStr")
+        paths = String[]
         failures = String[]
         for (i, yf) in enumerate(yamlFiles)
             println("[$i/$(length(yamlFiles))] $(basename(yf))")
             try
-                main(yf)
+                push!(paths, writer_file(yf))
             catch e
                 println("  [error] $(basename(yf)): $(sprint(showerror, e))")
                 push!(failures, basename(yf))
             end
-            println()
         end
-        if !isempty(failures)
-            println(stderr, "Completed with $(length(failures)) failure(s): $(join(failures, ", "))")
-            exit(1)
-        end
-        return
+        isempty(failures) || error("writer_file: $(length(failures)) config(s) failed: $(join(failures, ", "))")
+        return paths
     end
-    if !isfile(pathStr)
-        println(stderr, "Path not found: $pathStr")
-        exit(1)
+    program, cfg, outDir, base = writer_make_program(pathStr)
+    ran = writer_make_derivative(cfg, outDir, base)
+    println("  derivative file $(ran ? "written" : "unchanged"): $(joinpath(outDir, base * "_" * cfg["diff_mode"] * ".jl"))")
+    if cfg["gpu_backend"] !== nothing
+        portRan = writer_make_derivative_port(cfg, outDir, base, ran)
+        println("  derivative port $(portRan ? "written" : "unchanged"): " *
+                joinpath(outDir, base * "_" * cfg["diff_mode"] * "_" * cfg["gpu_backend"] * ".jl"))
     end
-    main(pathStr)
+    return program
 end
 
-if abspath(PROGRAM_FILE) == @__FILE__
-    if length(ARGS) != 1
-        println(stderr, "Usage: julia $(PROGRAM_FILE) config.yaml | config_dir/")
-        exit(1)
-    end
-    _process_yaml_or_dir(ARGS[1])
-end
+end # module Writer

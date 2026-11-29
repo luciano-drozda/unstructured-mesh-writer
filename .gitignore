@@ -228,3 +228,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Folders that Writer generates next to the YAML files
+*-writer-gen/

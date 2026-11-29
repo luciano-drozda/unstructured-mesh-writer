@@ -1,15 +1,87 @@
 # unstructured-mesh-writer
 A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 
-`writer.jl` is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
-Run `julia --project=. writer.jl config.yaml` or `julia --project=. writer.jl configs_dir/`.
+The package `Writer` (`src/Writer.jl`) is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
+`Writer` is a code generator. For a config file it writes a standalone mesh program, a STADE derivative file and, on request, GPU versions of both (see "Generated programs" below).
 
-It writes `<name>.h5` and `<name>.xdmf` next to the config. The mesh types are
-`gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
-The header of `writer.jl` lists the config keys. The 2-D `diagonal` names are
-`backslash` (default), `slash` and `alternate`.
+```julia
+using Writer
+writer_file("config.yaml")     # one config
+writer_file("configs_dir/")    # every .yaml file that lies directly in the folder
+```
+
+The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
+The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
+The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only.
+
+## Generated programs, derivative files and GPU code (`Writer`)
+
+For the file `dir/config.yaml`, `writer_file` writes the folder `dir/config-writer-gen/`. Git ignores every folder `*-writer-gen/`. You can delete the folder at any time. The next call makes it again.
+
+| File | Content | Written |
+|---|---|---|
+| `config.jl` | The mesh program. It holds the Delaunay and mesh code that the mesh type needs, and the config as a literal. | Always |
+| `root_<type>_<measure>.jl` | Stage 1 of the derivative: the root kernel and the kernels that it calls. STADE needs the name of the root kernel as the file name. | Always |
+| `config_adjoint.jl` or `config_tangent.jl` | Stage 2 of the derivative: the STADE output. | Always |
+| `config_kernels.jl` | Stage 1 of the GPU kernels: the kernels that the program uses. | With `gpu_backend` |
+| `config_kernels_<backend>.jl` | Stage 2 of the GPU kernels: the STADE output. | With `gpu_backend` |
+| `config_<mode>_<backend>.jl` | The GPU port of the derivative file. | With `gpu_backend` |
+
+STADE runs only when its input has changed. Each stage-1 file starts with a stamp line that holds the STADE version and the backend or mode. If stage 1 is the same as in the folder and stage 2 exists, `writer_file` does not call STADE. The first STADE call of a Julia process takes some seconds because of compilation. A call on a folder makes all configs in one process.
+The program is always made again. `writer_file` writes it only when its text changes.
+
+### The mesh program
+
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
+
+### Derivative files
+
+Each config gets a derivative file of one root kernel. The root kernel maps the parameters of the mesh to the signed measure of each cell. The connectivity of the mesh is fixed.
+
+| Mesh type | Root kernel | Active inputs |
+|---|---|---|
+| `gridsplit` | `root_gridsplit_areas` | `lx`, `ly`, `ratioX`, `ratioY` |
+| `equilateral` | `root_equilateral_areas` | `lx`, `ly` |
+| `kuhn` | `root_kuhn_volumes` | `lx`, `ly`, `lz`, `ratioX`, `ratioY`, `ratioZ` |
+| `triangle` | `root_triangle_areas` | `scale` (one factor for each axis) |
+| `tetra` | `root_tetra_volumes` | `scale` (one factor for each axis) |
+
+The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b(nx, ...)`. The tangent file holds `root_..._d`. `writer_file` always calls STADE with `keep_push_pop = false`. The derivative files therefore have no `push!` and no `pop!`: the init function takes the sizes of the problem and makes the stacks as arrays. This is what lets the GPU port run on the device. A kernel that STADE cannot size in this way must take its loop bounds as arguments (see `stretch_positions_kernel`). The equilateral root takes the absolute value of the areas, and does not turn the cells, for the same reason. The section "Derivative files" of `test_writer.jl` shows the call sequence and checks both modes against central differences and the dot-product identity.
+Limits: the derivative follows the minimum and the maximum in the kernels, so it is not defined at exact ties. For `triangle` and `tetra`, the root kernel scales the points of a mesh that was made before. It does not differentiate the Delaunay process.
+
+### GPU code
+
+The key `gpu_backend` selects a GPU backend: `cuda`, `amdgpu`, `metal` or `jacc`. Without the key, `writer_file` makes no GPU code. With the key, `writer_file` calls the matching STADE function (`stade_cuda_file`, `stade_amdgpu_file`, `stade_metal_file` or `stade_jacc_file`) in three places:
+
+1. The kernels of the program give `config_kernels_<backend>.jl`.
+2. The mesh program holds this text with no change, between the lines `# ---- GPU block: start` and `# ---- GPU block: end`. Each call of a kernel in the other functions of the program goes through `_dev_call(name_<backend>, args...)`. `_dev_call` copies each array to the device, calls the port, and copies each array back.
+3. The derivative file gives `config_<mode>_<backend>.jl`.
+
+No GPU package is a dependency of `Writer`. The header of the STADE text can add the package of the backend to the active project (`Pkg.add` when the project has no entry). `writer_file` keeps this header as STADE writes it.
+Status: the `cuda` and `jacc` ports ran on an NVIDIA A30 (Julia 1.11, STADE 0.6.0). The tests check the generated text and run the GPU program with a mock device on the CPU. The files of a GPU run equal the files of the CPU run, except that the float fields differ by 1.1e-13 at most (relative). The `amdgpu` and `metal` ports have no hardware test.
+The measure kernels and `stretch_positions_kernel` write each result as one expression of array reads, with no float temporaries. STADE then makes parallel kernels (one thread for each cell) and not a serial kernel with `threads = 1`. The derivative of the CUDA adjoint for a `kuhn` mesh of 1 296 000 cells fell from 2.10 s to 0.0031 s. The table gives the best call of the derivative on the A30, and the CPU time divided by the GPU time. Details are in `tools/gpu_adjoint_timings.md`.
+
+| Root | Cells | CUDA adjoint | x CPU | JACC adjoint | x CPU |
+|---|---|---|---|---|---|
+| `kuhn` | 1 296 000 | 0.0031 s | 35 | 0.0038 s | 28 |
+| `kuhn` | 4 374 000 | 0.0083 s | 43 | 0.0090 s | 40 |
+| `gridsplit` | 2 000 000 | 0.0023 s | 23 | 0.0024 s | 21 |
+| `triangle` | 2 000 000 | 0.0027 s | 23 | 0.0051 s | 12 |
+| `tetra` | 4 374 000 | 0.0068 s | 23 | 0.0094 s | 16 |
+
+Limits:
+
+- The mesh program does not run faster on a GPU. The whole run is 0.92 to 1.25 times the CPU time, because the mesh kernels are 0.6 to 3 % of the run. The compressed HDF5 write (key `hdf5_deflate`) and the tables of the mesh (edges, vertex-to-cell, normals, quality) hold the rest. The GPU build of the mesh is slower than the CPU build, because `_dev_call` copies the arrays at each call. The GPU port pays off for the derivative and for repeated evaluations.
+- `triangle` and `tetra` call small kernels many times (about 850 and 30 000 calls for small meshes). With a copy of all arrays at each call, these programs are slower on a GPU.
+- Metal has no `Float64`. The programs use `Float64`.
+- The first call of a mesh program with a GPU port takes 9 to 28 s on the A30, because of compilation.
+
+`tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools.
 
 ## HDF5 schema
+
+The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. The edge tables use a bucket sort by the lower vertex of each edge, which is 3 to 5 times faster than the earlier global sort and gives the same tables. See `tools/hdf5_compression.md`.
 
 All matrices are row-major, with the shape (N, k) that XDMF, `h5py` and ParaView expect.
 Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the array back as `(N, k)`.
@@ -30,7 +102,7 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
 `box_length`, `n_vertices`, `n_cells`, `n_edges`.
 
-Quality attributes (floats, angles in degrees; `writer.jl` computes them and logs them):
+Quality attributes (floats, angles in degrees; `Writer` computes them and logs them):
 
 | Mesh | Attributes |
 |---|---|
@@ -40,9 +112,9 @@ Quality attributes (floats, angles in degrees; `writer.jl` computes them and log
 A mesh with a backward-facing step also has the group `domain`. It has the attributes `kind` (`backward_facing_step`), `step_length` and `step_height`. A mesh without a step has no such group.
 Adding attributes or groups does not change `schema_version`.
 
-### Sliver removal in `writer.jl` (`tetra` only)
+### Sliver removal in `Writer` (`tetra` only)
 
-After the Delaunay refinement, `writer.jl` flips faces and edges around the cells whose smallest dihedral angle is below the goal.
+After the Delaunay refinement, `Writer` flips faces and edges around the cells whose smallest dihedral angle is below the goal.
 A flip changes the connectivity of 2 or 3 cells and moves no vertex. The boundary, the markers and the periodic pairs do not change.
 The key `mesh_options: min_dihedral` sets the goal in degrees. The default is 10.0. The value 0 turns the flips off.
 The goal is not a guarantee. The log lists, for each pass, the flips done and the candidates rejected, and the number of cells below the goal before and after. A `[warn]` line appears when cells stay below the goal.
@@ -65,13 +137,13 @@ The value 150 is a reasonable choice, but it is not the default. Without the goa
 The goal helps the multigrid solver only a little. For 4 `tetra` hierarchies of 3 levels (a sphere at 2 mesh sizes, a sphere and a box periodic in `y` and `z` at 2 mesh sizes), the V(2,2) factor for 3 levels fell by 0.00 to 0.04 with the goal 150 and by 0.04 to 0.07 with the goal 140. In every case the angles were as good as without the goal or better. This is why the default stays 0: a default must not change the meshes of existing configs for a small gain.
 The mesh `tet_per_ftt` (periodic in `y` and `z`) keeps 2 cells above 160 degrees. A second flip pass after the smoothing sweeps flips at most 2 cells per mesh at the goal 150. The writer does not run this pass.
 
-## Loading a mesh into kernels (`writer.jl`)
+## Loading a mesh into kernels (`Writer`)
 
 `load_mesh(path)` reads a `.h5` file of either writer and returns a `NamedTuple` with the layout that the kernels expect.
 Matrices have the shape `(N, k)`. Every vertex, cell and edge number is 1-based. The file keeps them 0-based.
 
 ```julia
-include("writer.jl")
+import Writer: load_mesh, signed_measure_3d_kernel
 m = load_mesh("tet_box.h5")
 m.pts      # (N, 3) Float64
 m.cells    # (nCells, 4) Int, 1-based
@@ -83,7 +155,7 @@ signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `periodic`, `perPairs`, `allPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
 The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1.
 
-## Mesh hierarchies (`writer.jl`)
+## Mesh hierarchies (`Writer`)
 
 A config with the key `hierarchy` makes a list of nested meshes for geometric multigrid. You give the coarsest mesh and the number of levels. The writer refines the coarsest mesh again and again.
 The writer does not build transfer operators. It writes each level as a normal mesh file and the relation between two levels as two integer arrays. Your kernels can be finite element, vertex-centered finite volume or cell-centered. They build their own operators from the arrays.
@@ -129,8 +201,10 @@ The order is fixed:
 The next example is not a feature of the writer. It shows how a kernel can read the arrays. It interpolates a nodal field to the next finer level and ran as written:
 
 ```julia
-include("writer.jl")
-main("gallery/hier_triangle_circle.yaml")
+using Writer
+import Writer: load_hierarchy
+program = writer_file("gallery/hier_triangle_circle.yaml")
+run(`julia --project=. $program`)
 levels = load_hierarchy("gallery/hier_triangle_circle.yaml")
 coarse, fine = levels[1], levels[2]
 vp = fine.hierarchy.vertexParents       # (nFine, 2), 1-based coarse vertices
@@ -231,7 +305,7 @@ The folder `gallery/` holds 4 hierarchy configs (`hier_*`) and one image for eac
 
 `hier_gridsplit_stretched` has 4 levels. Its level 3 image is `hier_gridsplit_stretched_L3.png`.
 
-## Backward-facing step (`writer.jl`)
+## Backward-facing step (`Writer`)
 
 The key `step` removes a block from the lower-left corner of the box. The rest is the domain of a backward-facing step. The flow goes along +x. The inlet is the side x = 0 above the step. The outlet is the side x = Lx.
 
@@ -305,20 +379,30 @@ The folder `gallery/` holds 4 step configs (`step_*`), one for each mesh type, w
 
 ## Julia environment
 
-`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17 and HDF5 0.17.4, with every package they need.
+`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17, HDF5 0.17.4 and STADE 0.6.0, with every package they need.
+STADE is not in the General registry. The Manifest holds its source: `https://github.com/cerfacs/STADE.jl`.
 The Manifest was made with Julia 1.10.11. Run `julia --project=. -e 'import Pkg; Pkg.instantiate()'` once in this folder. It installs the exact versions.
 In a clean Julia folder this took about 3 minutes. It needs a network. Without `--project=.`, Julia uses your global environment instead.
 
 ## Tests
 
-`julia --project=. test_writer.jl [writer.jl]` runs the unit, config, end-to-end and gallery tests of `writer.jl`.
+`julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh writer.jl <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3355 checks and no failure. See `tools/README.md` for the other tools.
+The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
 
-The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `writer.jl` writes.
+The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `Writer` writes.
 The names show the group: `step_*` are backward-facing steps, `hier_*` are hierarchies with one image for each level, and the other names are plain meshes.
+Git tracks the YAML files and the images. Git ignores the `.h5` and `.xdmf` files and the `*-writer-gen/` folders. To make them again:
+
+```bash
+julia --project=. -e 'using Writer; for p in writer_file("gallery/"); run(`$(Base.julia_cmd()) --project=. $p`); end'
+pvbatch --force-offscreen-rendering render.py gallery/
+```
+
+The images need ParaView (`pvbatch`). The last check ran every gallery config with the current `Writer`. The cells are the same as in the stored files. The points are the same, except for 6e-17 at most in the stretched grids, so the images are still correct.
 
 ### Triangle
 
