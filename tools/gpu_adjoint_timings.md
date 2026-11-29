@@ -152,6 +152,70 @@ All other fields are still compared bit by bit.
 `stretching_ratio` must be greater than 0. The old code accepted any number.
 A ratio such as 3.0 with n = 1000 overflows, as it did before.
 
+## Triangle and tetra roots on the A30 (v0.0.40, 2026-11-29)
+
+Local check of the CUDA and JACC ports: 0 serial kernels, 0 host loops, 0 scalar reads. Nothing needed a fix.
+(The two `for` loops in the CUDA file are device-side block loops of the scale reduction.)
+Job time-tritet-1. Best call in seconds. The mesh is a structured grid cut into triangles or tetrahedra.
+The roots copy the points, scale them with a 2 or 3 entry array, and compute the signed measure.
+
+| Root | n | Cells | CUDA primal | x CPU | CUDA adjoint | x CPU | JACC primal | x CPU | JACC adjoint | x CPU |
+|------|---|-------|-------------|-------|--------------|-------|-------------|-------|--------------|-------|
+| triangle | 100 | 20 000 | 0.00004 | 3.3 | 0.00012 | 4.8 | 0.00011 | 1.4 | 0.00027 | 2.2 |
+| triangle | 400 | 320 000 | 0.00008 | 26 | 0.00053 | 18 | 0.00015 | 15 | 0.00101 | 9.2 |
+| triangle | 1000 | 2 000 000 | 0.00038 | 36 | 0.00268 | 23 | 0.00036 | 38 | 0.00505 | 12 |
+| triangle | 2000 | 8 000 000 | 0.00098 | 56 | 0.01014 | 25 | 0.00112 | 49 | 0.01952 | 13 |
+| tetra | 10 | 6 000 | 0.00004 | 1.9 | 0.00011 | 2.0 | 0.00009 | 0.8 | 0.00025 | 0.9 |
+| tetra | 30 | 162 000 | 0.00006 | 28 | 0.00043 | 13 | 0.00013 | 13 | 0.00062 | 8.9 |
+| tetra | 60 | 1 296 000 | 0.00017 | 79 | 0.00207 | 21 | 0.00025 | 53 | 0.00293 | 15 |
+| tetra | 90 | 4 374 000 | 0.00052 | 87 | 0.00682 | 23 | 0.00062 | 73 | 0.00943 | 16 |
+
+The adjoint is 12 to 25 times faster than the CPU at the largest sizes. The JACC adjoint is about 2 times slower
+than the CUDA adjoint here, because its reduction for the gradient of `scale` is less efficient.
+
+Differences from the CPU: tetra primal 4e-16, adjoint below 5e-13. The triangle primal differs by up to 1.4e-11
+(relative to the largest area) at n = 2000. This comes from the formula of `signed_measure_2d_kernel`, which subtracts
+absolute coordinates. The cancellation grows as the cells get small (areas of 1e-6 against terms of 1e-3), and the GPU
+uses fused multiply-add. The 3-D kernel uses edge vectors from the first vertex and is not affected.
+A form with edge vectors, 0.5 * ((x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0)), would reduce this error, but it changes the output bits of all 2-D meshes.
+
+## Full mesh programs on the A30 (v0.0.40, 2026-11-29)
+
+Job time-prog-1. The program of a config with and without `gpu_backend`, run as `main(stem)`. Times after a warm-up run
+(first call: 8 s for kuhn CPU, 28 s for kuhn CUDA, 9 s for kuhn JACC, 3 to 8 s for gridsplit). In seconds.
+"Build" is `_build_kuhn` or `_build_gridsplit` (the mesh kernels). "Main" is the whole run. The rest of the run is
+`_write_level`: the edge tables, the derived fields, the quality statistics, and the HDF5 file with `deflate = 4`.
+
+| Root | n | Cells | Backend | Build | x CPU | Main | x CPU | Main minus build | Largest relative difference of the float outputs |
+|------|---|-------|---------|-------|-------|------|-------|------------------|-----|
+| kuhn | 10 | 6 000 | CPU | 0.0003 | 1 | 0.050 | 1 | 0.049 | |
+| kuhn | 10 | 6 000 | CUDA | 0.0011 | 0.25 | 0.040 | 1.25 | 0.039 | 6.5e-16 |
+| kuhn | 10 | 6 000 | JACC | 0.0014 | 0.20 | 0.041 | 1.22 | 0.039 | 6.5e-16 |
+| kuhn | 30 | 162 000 | CPU | 0.0072 | 1 | 0.526 | 1 | 0.519 | |
+| kuhn | 30 | 162 000 | CUDA | 0.0124 | 0.58 | 0.490 | 1.07 | 0.478 | 9.1e-16 |
+| kuhn | 30 | 162 000 | JACC | 0.0091 | 0.80 | 0.491 | 1.07 | 0.482 | 9.1e-16 |
+| kuhn | 50 | 750 000 | CPU | 0.0287 | 1 | 2.530 | 1 | 2.501 | |
+| kuhn | 50 | 750 000 | CUDA | 0.0439 | 0.65 | 2.493 | 1.01 | 2.449 | 8.5e-16 |
+| kuhn | 50 | 750 000 | JACC | 0.0401 | 0.72 | 2.442 | 1.04 | 2.402 | 1.1e-15 |
+| gridsplit | 100 | 20 000 | CPU | 0.0003 | 1 | 0.062 | 1 | 0.062 | |
+| gridsplit | 100 | 20 000 | CUDA | 0.0016 | 0.22 | 0.064 | 0.96 | 0.063 | 8.5e-15 |
+| gridsplit | 100 | 20 000 | JACC | 0.0018 | 0.19 | 0.065 | 0.96 | 0.063 | 8.5e-15 |
+| gridsplit | 400 | 320 000 | CPU | 0.0054 | 1 | 0.703 | 1 | 0.698 | |
+| gridsplit | 400 | 320 000 | CUDA | 0.0145 | 0.37 | 0.716 | 0.98 | 0.702 | 3.5e-14 |
+| gridsplit | 400 | 320 000 | JACC | 0.0148 | 0.36 | 0.716 | 0.98 | 0.702 | 3.5e-14 |
+| gridsplit | 1000 | 2 000 000 | CPU | 0.0353 | 1 | 4.699 | 1 | 4.664 | |
+| gridsplit | 1000 | 2 000 000 | CUDA | 0.1278 | 0.28 | 5.091 | 0.92 | 4.963 | 1.1e-13 |
+| gridsplit | 1000 | 2 000 000 | JACC | 0.1065 | 0.33 | 5.058 | 0.93 | 4.952 | 1.1e-13 |
+
+- The output files agree: no field other than a float differs, and the floats differ by 1e-13 at most.
+- The whole run is 0.92 to 1.25 times the CPU time. The GPU port gives no useful gain for a mesh program.
+- The mesh kernels are 0.6 to 3 % of the run. The GPU build is 1.2 to 5 times slower than the CPU build, because
+  `_dev_call` copies every array to the device and back at each call, and the kernels do little work.
+- More than 95 % of the run is in `_write_level`. A test rewrite of the same datasets without compression took
+  0.06 s at kuhn n = 50 and 0.13 s at gridsplit n = 1000. So the compressed write (`deflate = 4`) and the edge tables
+  hold the time. The profile in `step0_times.md` gives the HDF5 write 68 to 79 %.
+
 ## Next step
 
-Time the full mesh program (with HDF5 output) on the GPU, and the JACC and CUDA ports of the other roots.
+Measure the effect of the compression level on the run time (a `deflate` option in the config), and the share of
+`_build_edge_registry`. The GPU port pays off for derivatives and repeated evaluations, not for the one-off mesh build.
