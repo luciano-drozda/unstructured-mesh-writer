@@ -2871,49 +2871,98 @@ end
 # cell) and a tetrahedron (4 vertices per cell).
 
 # Build the edge-to-vertex array and the cell-to-edge array of a mesh of
-# triangles (dim 2) or of tetrahedra (dim 3). A sort of the edge keys
-# replaces a Dict. The sort is stable, so the first member of each group
-# is the first appearance. The vertex numbers must be less than 2^32.
+# triangles (dim 2) or of tetrahedra (dim 3).
+#
+# Method, with m = nLocal * nCells pairs of a cell and a local edge:
+# 1. Each pair has a position p = nLocal * (cell - 1) + local edge. The
+#    pair goes into the bucket of the lower vertex of its edge.
+# 2. In a bucket, the pairs are sorted by the key (higher vertex, p). A
+#    run of equal higher vertices is one edge, and the first pair of the
+#    run has the lowest p. That p is the first appearance of the edge.
+# 3. The number of an edge is the count of first appearances up to its p,
+#    minus 1. This is the order in which the edges first appear.
+# The work is O(m) plus the sorts of the buckets, which are short. The
+# vertex numbers must be less than 2^31 and m less than 2^32.
 function _build_edge_registry(cells::Matrix{Int}, dim::Int)
     localEdges = dim == 2 ? _tri_local_edges() : _tet_local_edges()
     nLocal = length(localEdges)
     nC = size(cells, 1)
     m = nLocal * nC
-    edgeKey = Vector{Int}(undef, m)
-    for c in 1:nC
-        for (li, (a, b)) in enumerate(localEdges)
+    mask = 0xffffffff
+    # Lower and higher vertex of each pair. The loop runs over the columns
+    # of cells, which is the fast order for a column-major matrix.
+    lo = Vector{Int}(undef, m)
+    hi = Vector{Int}(undef, m)
+    for li in 1:nLocal
+        a, b = localEdges[li]
+        for c in 1:nC
             va = cells[c, a]
             vb = cells[c, b]
-            edgeKey[nLocal * (c - 1) + li] = va < vb ? (va << 32) | vb : (vb << 32) | va
+            p = nLocal * (c - 1) + li
+            if va < vb
+                lo[p] = va
+                hi[p] = vb
+            else
+                lo[p] = vb
+                hi[p] = va
+            end
         end
     end
-    perm = sortperm(edgeKey; alg = MergeSort)
-    groupOf = Vector{Int}(undef, m)
-    firstOcc = Int[]
-    repKey = Int[]
-    g = 0
-    for j in 1:m
-        if j == 1 || edgeKey[perm[j]] != edgeKey[perm[j - 1]]
-            g += 1
-            push!(firstOcc, perm[j])
-            push!(repKey, edgeKey[perm[j]])
+    nV = m == 0 ? 0 : maximum(lo)
+    # Bucket sizes, then the first slot of each bucket.
+    start = zeros(Int, nV + 1)
+    for p in 1:m
+        start[lo[p] + 1] += 1
+    end
+    start[1] = 1
+    for v in 1:nV
+        start[v + 1] += start[v]
+    end
+    # Fill the buckets. The pairs enter each bucket in the order of p.
+    slot = start[1:nV]
+    skeys = Vector{Int}(undef, m)
+    for p in 1:m
+        v = lo[p]
+        skeys[slot[v]] = (hi[p] << 32) | p
+        slot[v] += 1
+    end
+    # Sort each bucket by (higher vertex, p). Mark the first pair of each edge.
+    isFirst = zeros(Int, m)
+    nE = 0
+    for v in 1:nV
+        first = start[v]
+        last = start[v + 1] - 1
+        first < last && sort!(view(skeys, first:last))
+        for k in first:last
+            if k == first || (skeys[k] >> 32) != (skeys[k - 1] >> 32)
+                nE += 1
+                isFirst[skeys[k] & mask] = 1
+            end
         end
-        groupOf[perm[j]] = g
     end
-    order = sortperm(firstOcc)
-    rank = Vector{Int}(undef, g)
-    for (r, gi) in enumerate(order)
-        rank[gi] = r - 1
+    # The number of the edge that first appears at p.
+    rank = Vector{Int}(undef, m)
+    running = 0
+    for p in 1:m
+        running += isFirst[p]
+        rank[p] = running - 1
     end
-    edges = Matrix{Int}(undef, g, 2)
-    for gi in 1:g
-        r = rank[gi] + 1
-        edges[r, 1] = repKey[gi] >> 32
-        edges[r, 2] = repKey[gi] & 0xffffffff
-    end
+    edges = Matrix{Int}(undef, nE, 2)
     c2e = Matrix{Int}(undef, nC, nLocal)
-    for c in 1:nC, li in 1:nLocal
-        c2e[c, li] = rank[groupOf[nLocal * (c - 1) + li]]
+    for v in 1:nV
+        first = start[v]
+        cur = -1
+        for k in first:start[v + 1] - 1
+            key = skeys[k]
+            p = key & mask
+            if k == first || (key >> 32) != (skeys[k - 1] >> 32)
+                cur = rank[p]
+                edges[cur + 1, 1] = v
+                edges[cur + 1, 2] = key >> 32
+            end
+            c = div(p - 1, nLocal) + 1
+            c2e[c, p - nLocal * (c - 1)] = cur
+        end
     end
     return edges, c2e
 end

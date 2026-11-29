@@ -41,3 +41,23 @@ Profile of the uncompressed run (kuhn, 0.8 s): `_write_level` 54 % (it holds `_b
 
 The config key `hdf5_deflate` (integer 0 to 9, default 2) sets the level. Level 0 writes no compression. A level above 0 uses
 `shuffle = ()` and then `deflate = level`. The values in the datasets do not change, only the stored bytes.
+
+## `_build_edge_registry` (v0.0.42)
+
+The old version made a key for each pair of a cell and a local edge and sorted all keys with a stable merge sort.
+The new version puts each pair into the bucket of the lower vertex of its edge, sorts each short bucket by
+(higher vertex, position), and numbers the edges by their first position. The edge numbers, the edge table and
+the cell-to-edge table are the same as before, entry by entry. A test compares the two versions on 300 random
+meshes and on a kuhn mesh.
+
+| Case | Old (s) | New (s) | Speed-up |
+|---|---|---|---|
+| kuhn 50 x 50 x 50 (750 000 tetrahedra), the function alone | 0.292 | 0.18 | 1.6 |
+| gridsplit 1000 x 1000 (2 000 000 triangles), the function alone | 0.470 | 0.149 | 3.2 |
+| kuhn n = 50, whole run with the default compression | 1.51 | 1.33 | 1.14 |
+| gridsplit n = 1000, whole run with the default compression | 3.07 | 2.77 | 1.11 |
+
+Phases of the new function on kuhn, in ms: lower and higher vertex 42, sort of the buckets 28,
+final pass 25, fill 19, count 7, rank 7. No phase dominates, so a further gain needs a change of the data layout (for
+example 32-bit integers), and it would be small. What is left in a run is the compressed write (see above), the
+quality statistics, and the derived fields.

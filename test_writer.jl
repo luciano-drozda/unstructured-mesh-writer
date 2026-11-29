@@ -1092,6 +1092,70 @@ let
     check("stretching: closed form agrees with a high-precision sum to 2e-15 (worst $(worstStretch))", worstStretch < 2e-15)
     check("stretching: ratio 1 gives i / n exactly", exactUniform)
 
+    # The edge registry. The reference is the earlier version, which sorts a
+    # key for each pair of a cell and a local edge. The new version must give
+    # the same edges and the same cell-to-edge table, on random meshes (with
+    # shuffled vertex numbers and empty meshes) and on a real mesh.
+    function edgeRegistryOld(cells::Matrix{Int}, dim::Int)
+        localEdges = dim == 2 ? WCore._tri_local_edges() : WCore._tet_local_edges()
+        nLocal = length(localEdges)
+        nC = size(cells, 1)
+        m = nLocal * nC
+        edgeKey = Vector{Int}(undef, m)
+        for c in 1:nC
+            for (li, (a, b)) in enumerate(localEdges)
+                va = cells[c, a]
+                vb = cells[c, b]
+                edgeKey[nLocal * (c - 1) + li] = va < vb ? (va << 32) | vb : (vb << 32) | va
+            end
+        end
+        perm = sortperm(edgeKey; alg = MergeSort)
+        groupOf = Vector{Int}(undef, m)
+        firstOcc = Int[]
+        repKey = Int[]
+        g = 0
+        for j in 1:m
+            if j == 1 || edgeKey[perm[j]] != edgeKey[perm[j - 1]]
+                g += 1
+                push!(firstOcc, perm[j])
+                push!(repKey, edgeKey[perm[j]])
+            end
+            groupOf[perm[j]] = g
+        end
+        order = sortperm(firstOcc)
+        rank = Vector{Int}(undef, g)
+        for (r, gi) in enumerate(order)
+            rank[gi] = r - 1
+        end
+        edges = Matrix{Int}(undef, g, 2)
+        for gi in 1:g
+            r = rank[gi] + 1
+            edges[r, 1] = repKey[gi] >> 32
+            edges[r, 2] = repKey[gi] & 0xffffffff
+        end
+        c2e = Matrix{Int}(undef, nC, nLocal)
+        for c in 1:nC, li in 1:nLocal
+            c2e[c, li] = rank[groupOf[nLocal * (c - 1) + li]]
+        end
+        return edges, c2e
+    end
+    edgeDiffs = 0
+    for trial in 1:300
+        nCr = rand(0:80); dimR = rand((2, 3)); kR = dimR + 1; nvR = rand(kR:50)
+        cellsR = zeros(Int, nCr, kR)
+        for c in 1:nCr
+            cellsR[c, :] = randperm(nvR)[1:kR]
+        end
+        e1, c1 = edgeRegistryOld(cellsR, dimR)
+        e2, c2 = WCore._build_edge_registry(cellsR, dimR)
+        edgeDiffs += (e1 == e2 && c1 == c2) ? 0 : 1
+    end
+    check("edge registry: same result as the earlier version on 300 random meshes", edgeDiffs == 0)
+    resEdge = WCore._build_kuhn(IOBuffer(), Dict{Any,Any}(WCore._check_config(Dict("mesh_type" => "kuhn", "box_length" => [1.0, 1.0, 1.0], "n_divisions" => [6, 5, 4], "periodic" => [false, true, false]))))
+    eOld, cOld = edgeRegistryOld(resEdge.cells, 3)
+    eNew, cNew = WCore._build_edge_registry(resEdge.cells, 3)
+    check("edge registry: same result as the earlier version on a kuhn mesh", eOld == eNew && cOld == cNew)
+
     # The key hdf5_deflate: default, validation, and the same values at every level.
     cfgBase = Dict("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [3, 3], "periodic" => [false, false])
     check("hdf5_deflate: the default is 2", WCore._check_config(deepcopy(cfgBase))["hdf5_deflate"] == 2)
