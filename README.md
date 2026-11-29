@@ -13,6 +13,7 @@ writer_file("configs_dir/")    # every .yaml file that lies directly in the fold
 The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
 The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
 The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only.
 
 ## Generated programs, derivative files and GPU code (`Writer`)
 
@@ -32,7 +33,7 @@ The program is always made again. `writer_file` writes it only when its text cha
 
 ### The mesh program
 
-The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
 
 ### Derivative files
 
@@ -58,18 +59,29 @@ The key `gpu_backend` selects a GPU backend: `cuda`, `amdgpu`, `metal` or `jacc`
 3. The derivative file gives `config_<mode>_<backend>.jl`.
 
 No GPU package is a dependency of `Writer`. The header of the STADE text can add the package of the backend to the active project (`Pkg.add` when the project has no entry). `writer_file` keeps this header as STADE writes it.
-Status: no GPU has run this code yet. The tests check the generated text and run the GPU program with a mock device on the CPU. The outputs are identical to the outputs of the CPU program. The tests on GPU hardware come later.
+Status: the `cuda` and `jacc` ports ran on an NVIDIA A30 (Julia 1.11, STADE 0.6.0). The tests check the generated text and run the GPU program with a mock device on the CPU. The files of a GPU run equal the files of the CPU run, except that the float fields differ by 1.1e-13 at most (relative). The `amdgpu` and `metal` ports have no hardware test.
+The measure kernels and `stretch_positions_kernel` write each result as one expression of array reads, with no float temporaries. STADE then makes parallel kernels (one thread for each cell) and not a serial kernel with `threads = 1`. The derivative of the CUDA adjoint for a `kuhn` mesh of 1 296 000 cells fell from 2.10 s to 0.0031 s. The table gives the best call of the derivative on the A30, and the CPU time divided by the GPU time. Details are in `tools/gpu_adjoint_timings.md`.
+
+| Root | Cells | CUDA adjoint | x CPU | JACC adjoint | x CPU |
+|---|---|---|---|---|---|
+| `kuhn` | 1 296 000 | 0.0031 s | 35 | 0.0038 s | 28 |
+| `kuhn` | 4 374 000 | 0.0083 s | 43 | 0.0090 s | 40 |
+| `gridsplit` | 2 000 000 | 0.0023 s | 23 | 0.0024 s | 21 |
+| `triangle` | 2 000 000 | 0.0027 s | 23 | 0.0051 s | 12 |
+| `tetra` | 4 374 000 | 0.0068 s | 23 | 0.0094 s | 16 |
+
 Limits:
 
-- The kernels hold 2 % to 6 % of the run time of a mesh program (`tools/step0_times.md`). The compression of the HDF5 file (key `hdf5_deflate`) and the edge tables hold most of the rest.
+- The mesh program does not run faster on a GPU. The whole run is 0.92 to 1.25 times the CPU time, because the mesh kernels are 0.6 to 3 % of the run. The compressed HDF5 write (key `hdf5_deflate`) and the tables of the mesh (edges, vertex-to-cell, normals, quality) hold the rest. The GPU build of the mesh is slower than the CPU build, because `_dev_call` copies the arrays at each call. The GPU port pays off for the derivative and for repeated evaluations.
 - `triangle` and `tetra` call small kernels many times (about 850 and 30 000 calls for small meshes). With a copy of all arrays at each call, these programs are slower on a GPU.
 - Metal has no `Float64`. The programs use `Float64`.
+- The first call of a mesh program with a GPU port takes 9 to 28 s on the A30, because of compilation.
 
 `tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools.
 
 ## HDF5 schema
 
-The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. See `tools/hdf5_compression.md`.
+The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. The edge tables use a bucket sort by the lower vertex of each edge, which is 3 to 5 times faster than the earlier global sort and gives the same tables. See `tools/hdf5_compression.md`.
 
 All matrices are row-major, with the shape (N, k) that XDMF, `h5py` and ParaView expect.
 Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the array back as `(N, k)`.
@@ -376,12 +388,21 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3355 checks and no failure. See `tools/README.md` for the other tools.
+The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
 
 The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `Writer` writes.
 The names show the group: `step_*` are backward-facing steps, `hier_*` are hierarchies with one image for each level, and the other names are plain meshes.
+Git tracks the YAML files and the images. Git ignores the `.h5` and `.xdmf` files and the `*-writer-gen/` folders. To make them again:
+
+```bash
+julia --project=. -e 'using Writer; for p in writer_file("gallery/"); run(`$(Base.julia_cmd()) --project=. $p`); end'
+pvbatch --force-offscreen-rendering render.py gallery/
+```
+
+The images need ParaView (`pvbatch`). The last check ran every gallery config with the current `Writer`. The cells are the same as in the stored files. The points are the same, except for 6e-17 at most in the stretched grids, so the images are still correct.
 
 ### Triangle
 
