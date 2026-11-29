@@ -57,6 +57,62 @@ Kuhn root, adjoint call only, best of two calls, in seconds. Job adj-a30-sweep-6
 - At n = 10 the run is limited by the launches of the 54 short serial kernels of `stretch_positions_kernel`.
 - JACC and gridsplit were not timed.
 
+## Primal and adjoint on the A30, CPU, CUDA and JACC (2026-11-29)
+
+Writer v0.0.39. Jobs time-kuhn-2 and time-gridsplit-2. Best call in seconds. The primal is the
+root function of the derivative file (`root_kuhn_volumes`, `root_gridsplit_areas`) and the adjoint is its `_b` function.
+"x CPU" is the CPU time divided by the GPU time, so a value below 1 means the GPU is slower.
+
+Kuhn (3-D, n x n x n divisions)
+
+| n  | cells     | Backend | Primal  | x CPU | Adjoint | x CPU | Relative difference of the adjoint |
+|----|-----------|---------|---------|-------|---------|-------|------------------------------------|
+| 10 | 6 000     | CPU     | 0.00018 | 1     | 0.00046 | 1     | |
+| 10 | 6 000     | CUDA    | 0.00020 | 0.88  | 0.00103 | 0.45  | 4.6e-16 |
+| 10 | 6 000     | JACC    | 0.00062 | 0.28  | 0.00440 | 0.10  | 1.8e-15 |
+| 30 | 162 000   | CPU     | 0.00461 | 1     | 0.01445 | 1     | |
+| 30 | 162 000   | CUDA    | 0.00023 | 19.8  | 0.00135 | 10.7  | 2.2e-14 |
+| 30 | 162 000   | JACC    | 0.00156 | 3.0   | 0.01061 | 1.4   | 1.7e-14 |
+| 60 | 1 296 000 | CPU     | 0.03688 | 1     | 0.10997 | 1     | |
+| 60 | 1 296 000 | CUDA    | 0.00043 | 85    | 0.00332 | 33    | 3.4e-14 |
+| 60 | 1 296 000 | JACC    | 0.00292 | 12.6  | 0.02224 | 4.9   | 4.0e-14 |
+
+Gridsplit (2-D, n x n divisions)
+
+| n    | cells     | Backend | Primal  | x CPU | Adjoint | x CPU | Relative difference of the adjoint |
+|------|-----------|---------|---------|-------|---------|-------|------------------------------------|
+| 100  | 20 000    | CPU     | 0.00017 | 1     | 0.00050 | 1     | |
+| 100  | 20 000    | CUDA    | 0.00016 | 1.08  | 0.00070 | 0.72  | 2.6e-14 |
+| 100  | 20 000    | JACC    | 0.00261 | 0.06  | 0.02173 | 0.02  | 1.5e-14 |
+| 300  | 180 000   | CPU     | 0.00147 | 1     | 0.00501 | 1     | |
+| 300  | 180 000   | CUDA    | 0.00026 | 5.6   | 0.00105 | 4.8   | 4.4e-13 |
+| 300  | 180 000   | JACC    | 0.00777 | 0.19  | 0.06297 | 0.08  | 4.0e-13 |
+| 1000 | 2 000 000 | CPU     | 0.01684 | 1     | 0.05404 | 1     | |
+| 1000 | 2 000 000 | CUDA    | 0.00087 | 19.4  | 0.00379 | 14.3  | 8.2e-14 |
+| 1000 | 2 000 000 | JACC    | 0.02541 | 0.66  | 0.20868 | 0.26  | 1.2e-13 |
+
+The primal results agree with the CPU to 2.4e-16 (relative). The first call of a GPU variant costs
+5 to 29 s of compilation.
+
+### JACC check: are the offloadable loops parallelized?
+
+Checked locally on the generated JACC ports of the kuhn, gridsplit and equilateral roots.
+
+- Every cell loop and point loop is a `JACC.parallel_for`: 1 launch per kernel in the primal and 2 in the adjoint.
+  This includes `signed_measure_2d_kernel` and `signed_measure_3d_kernel`.
+- The equilateral root has no host loop at all: 36 launches in the adjoint, 0 host loops, 0 scalar reads.
+- The only host loops left are the loops of `stretch_positions_kernel` (a true recurrence).
+  In the adjoint each of them reads device scalars one by one (`CUDA.@allowscalar`: 39 blocks in kuhn, 26 in gridsplit).
+  In the primal they use one small glue kernel launch per iteration.
+
+### Why JACC is slow for gridsplit
+
+The JACC time grows with n, not with the cell count. For gridsplit, n grows 10 times
+(100 to 1000) and the cell count grows 100 times. The JACC adjoint grows 9.6 times and the JACC primal grows 9.7 times.
+The CUDA port runs the stretch loops as single-thread kernels, so a loop iteration costs a few instructions.
+The JACC port pays one kernel launch or one device-to-host copy for each iteration.
+
 ## Next step
 
-Time gridsplit, and check the JACC port of the kuhn adjoint.
+Give `stretch_positions_kernel` a closed form for the position of point i (a geometric series), so that STADE
+sees an independent loop. Then the stretch loops become parallel in JACC and CUDA.
