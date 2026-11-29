@@ -2875,7 +2875,9 @@ end
 #
 # Method, with m = nLocal * nCells pairs of a cell and a local edge:
 # 1. Each pair has a position p = nLocal * (cell - 1) + local edge. The
-#    pair goes into the bucket of the lower vertex of its edge.
+#    pair goes into the bucket of the lower vertex of its edge. One pass
+#    counts the bucket sizes. A second pass fills the buckets with the
+#    key (higher vertex, p) packed in one integer.
 # 2. In a bucket, the pairs are sorted by the key (higher vertex, p). A
 #    run of equal higher vertices is one edge, and the first pair of the
 #    run has the lowest p. That p is the first appearance of the edge.
@@ -2889,45 +2891,41 @@ function _build_edge_registry(cells::Matrix{Int}, dim::Int)
     nC = size(cells, 1)
     m = nLocal * nC
     mask = 0xffffffff
-    # Lower and higher vertex of each pair. The loop runs over the columns
-    # of cells, which is the fast order for a column-major matrix.
-    lo = Vector{Int}(undef, m)
-    hi = Vector{Int}(undef, m)
+    nV = m == 0 ? 0 : maximum(cells)
+    # Count the pairs of each bucket, then find the first slot of each bucket.
+    # The loops run over the columns of cells, which is the fast order for
+    # a column-major matrix. Two passes (count, then fill) need no array
+    # for the lower and higher vertex of each pair. This saves memory.
+    start = zeros(Int, nV + 1)
     for li in 1:nLocal
         a, b = localEdges[li]
         for c in 1:nC
             va = cells[c, a]
             vb = cells[c, b]
-            p = nLocal * (c - 1) + li
-            if va < vb
-                lo[p] = va
-                hi[p] = vb
-            else
-                lo[p] = vb
-                hi[p] = va
-            end
+            start[min(va, vb) + 1] += 1
         end
-    end
-    nV = m == 0 ? 0 : maximum(lo)
-    # Bucket sizes, then the first slot of each bucket.
-    start = zeros(Int, nV + 1)
-    for p in 1:m
-        start[lo[p] + 1] += 1
     end
     start[1] = 1
     for v in 1:nV
         start[v + 1] += start[v]
     end
-    # Fill the buckets. The pairs enter each bucket in the order of p.
+    # Fill the buckets. The order inside a bucket does not matter, because
+    # the sort below puts it right.
     slot = start[1:nV]
     skeys = Vector{Int}(undef, m)
-    for p in 1:m
-        v = lo[p]
-        skeys[slot[v]] = (hi[p] << 32) | p
-        slot[v] += 1
+    for li in 1:nLocal
+        a, b = localEdges[li]
+        for c in 1:nC
+            va = cells[c, a]
+            vb = cells[c, b]
+            v = min(va, vb)
+            skeys[slot[v]] = (max(va, vb) << 32) | (nLocal * (c - 1) + li)
+            slot[v] += 1
+        end
     end
-    # Sort each bucket by (higher vertex, p). Mark the first pair of each edge.
-    isFirst = zeros(Int, m)
+    # Sort each bucket by (higher vertex, p). Mark the first pair of each
+    # edge in rank at the position p of that pair.
+    rank = zeros(Int, m)
     nE = 0
     for v in 1:nV
         first = start[v]
@@ -2936,16 +2934,14 @@ function _build_edge_registry(cells::Matrix{Int}, dim::Int)
         for k in first:last
             if k == first || (skeys[k] >> 32) != (skeys[k - 1] >> 32)
                 nE += 1
-                isFirst[skeys[k] & mask] = 1
+                rank[skeys[k] & mask] = 1
             end
         end
     end
-    # The number of the edge that first appears at p.
-    rank = Vector{Int}(undef, m)
-    running = 0
-    for p in 1:m
-        running += isFirst[p]
-        rank[p] = running - 1
+    # Running sum in place: rank[p] is now the number of the edge that first
+    # appears at p, plus 1.
+    for p in 2:m
+        rank[p] += rank[p - 1]
     end
     edges = Matrix{Int}(undef, nE, 2)
     c2e = Matrix{Int}(undef, nC, nLocal)
@@ -2956,7 +2952,7 @@ function _build_edge_registry(cells::Matrix{Int}, dim::Int)
             key = skeys[k]
             p = key & mask
             if k == first || (key >> 32) != (skeys[k - 1] >> 32)
-                cur = rank[p]
+                cur = rank[p] - 1
                 edges[cur + 1, 1] = v
                 edges[cur + 1, 2] = key >> 32
             end

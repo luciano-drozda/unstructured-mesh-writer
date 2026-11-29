@@ -42,7 +42,7 @@ Profile of the uncompressed run (kuhn, 0.8 s): `_write_level` 54 % (it holds `_b
 The config key `hdf5_deflate` (integer 0 to 9, default 2) sets the level. Level 0 writes no compression. A level above 0 uses
 `shuffle = ()` and then `deflate = level`. The values in the datasets do not change, only the stored bytes.
 
-## `_build_edge_registry` (v0.0.42)
+## `_build_edge_registry` (v0.0.42 and v0.0.43)
 
 The old version made a key for each pair of a cell and a local edge and sorted all keys with a stable merge sort.
 The new version puts each pair into the bucket of the lower vertex of its edge, sorts each short bucket by
@@ -50,14 +50,43 @@ The new version puts each pair into the bucket of the lower vertex of its edge, 
 the cell-to-edge table are the same as before, entry by entry. A test compares the two versions on 300 random
 meshes and on a kuhn mesh.
 
-| Case | Old (s) | New (s) | Speed-up |
-|---|---|---|---|
-| kuhn 50 x 50 x 50 (750 000 tetrahedra), the function alone | 0.292 | 0.18 | 1.6 |
-| gridsplit 1000 x 1000 (2 000 000 triangles), the function alone | 0.470 | 0.149 | 3.2 |
-| kuhn n = 50, whole run with the default compression | 1.51 | 1.33 | 1.14 |
-| gridsplit n = 1000, whole run with the default compression | 3.07 | 2.77 | 1.11 |
+v0.0.43 removes the arrays of lower and higher vertices. The function now counts the bucket sizes in one pass
+and packs the key (higher vertex, position) into one integer in a second pass. The array `rank` holds the first-appearance
+marker and then the running sum. The function allocates 119 MiB on kuhn n = 50.
 
-Phases of the new function on kuhn, in ms: lower and higher vertex 42, sort of the buckets 28,
-final pass 25, fill 19, count 7, rank 7. No phase dominates, so a further gain needs a change of the data layout (for
-example 32-bit integers), and it would be small. What is left in a run is the compressed write (see above), the
-quality statistics, and the derived fields.
+| Case | Old (s) | v0.0.43 (s) | Speed-up |
+|---|---|---|---|
+| kuhn 50 x 50 x 50 (750 000 tetrahedra), the function alone | 0.305 | 0.099 | 3.1 |
+| gridsplit 1000 x 1000 (2 000 000 triangles), the function alone | 0.505 | 0.103 | 4.9 |
+
+In a fresh process the first call is slower (0.14 s on kuhn) because of page faults on new memory, and a garbage
+collection can add 0.08 s to one call.
+
+## Quality statistics and derived fields (measured, no change made)
+
+Times on kuhn n = 50 (750 000 tetrahedra, 132 651 points), best of three calls in one process, no compression:
+
+| Step | Time (ms) | Allocated (MiB) |
+|---|---|---|
+| `tet_dihedral_kernel` | 44.5 | 0 |
+| circumcenter kernel | 14.8 | 0 |
+| quality kernel | 11.8 | 0 |
+| `_cell_quality` as a whole (kernels and 10 work arrays) | 83.3 | 60.3 |
+| `cell_vertex_normal_3d_kernel` | 9.3 | 0 |
+| `zeros(nCells, 4, 3)` for the normals | 32.5 | 68.7 |
+| `vertex_volume_kernel` | 14.1 | 0 |
+| `_vertex_to_cell` | 19.2 | 26.9 |
+| `cells .- 1` | 3.8 | 22.9 |
+
+The computing is small. Inside a whole run, the same steps take longer: the phase of the quality statistics takes
+about 200 ms and the phase of the normals about 64 ms. The extra time is the cost of new memory. The operating system
+maps the pages of a large new array at the first write, and the garbage collector runs after large allocations. The
+cost of the normals array (32.5 ms to make, 9.3 ms to fill) shows this.
+
+Possible changes, none made:
+- Reuse the work arrays of `_cell_quality` (`ids`, `hAt`, `sizeRatio`, the circumcenter arrays). This removes about 40 MiB
+  and saves an estimated 10 to 20 ms of 900 ms.
+- Write the normals into a buffer that the HDF5 writer reuses. This changes the program structure for a gain below 5 percent.
+
+The kernels use the same code path on the CPU and the GPU, so a change here must keep the output bit for bit. The
+estimated gains are too small for that risk, so v0.0.43 leaves these steps as they are.
