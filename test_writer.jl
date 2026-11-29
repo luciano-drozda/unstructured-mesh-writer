@@ -1055,6 +1055,52 @@ let
     posS1 = zeros(2)
     WCore.stretch_positions_kernel(1, 0, 1, 1.5, 1, posS1)
     check("stretching: symmetric with n = 1 is a single cell", posS1 == [0.0, 1.0])
+
+    # Closed form against a high-precision sum of the cell widths
+    # (width of cell k is ratio^(k-1)). The three branches of the kernel
+    # are all used: ratio within 1e-10 of 1, small n * log(ratio), large n * log(ratio).
+    function stretchRef(n, nLeft, nRight, r, sym)
+        rb = BigFloat(r)
+        G(i) = r == 1 ? BigFloat(i) : (rb^i - 1) / (rb - 1)
+        out = zeros(BigFloat, n + 1)
+        if sym == 1 && n >= 2
+            for i in 1:nLeft
+                out[i + 1] = G(i) / G(nLeft) / 2
+            end
+            out[n + 1] = 1
+            for i in 1:nRight - 1
+                out[n - i + 1] = 1 - G(i) / G(nRight) / 2
+            end
+        else
+            for i in 1:n
+                out[i + 1] = G(i) / G(n)
+            end
+        end
+        return out
+    end
+    worstStretch = 0.0
+    exactUniform = true
+    for n in (1, 2, 3, 7, 8, 40, 300), r in (1.0, 1.0 + 1e-12, 1.0 + 3e-4, 0.9999, 1.05, 1.3, 0.6), sym in (0, 1)
+        pS = zeros(n + 1)
+        WCore.stretch_positions_kernel(n, div(n, 2), n - div(n, 2), r, sym, pS)
+        exS = stretchRef(n, div(n, 2), n - div(n, 2), r, sym)
+        worstStretch = max(worstStretch, maximum(abs.(pS .- Float64.(exS))))
+        if r == 1.0 && sym == 0
+            exactUniform = exactUniform && pS == [i / n for i in 0:n]
+        end
+    end
+    check("stretching: closed form agrees with a high-precision sum to 2e-15 (worst $(worstStretch))", worstStretch < 2e-15)
+    check("stretching: ratio 1 gives i / n exactly", exactUniform)
+    for badRatio in (0.0, -1.2)
+        errR = try
+            WCore._check_config(Dict("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [3, 3],
+                "periodic" => [false, false], "stretching_ratio" => [badRatio, 1.0]))
+            ""
+        catch e
+            sprint(showerror, e)
+        end
+        check("stretching: ratio $(badRatio) is refused", occursin("stretching_ratio", errR))
+    end
 end
 
 # ── Config check ─────────────────────────────────────────────────────────
@@ -3091,7 +3137,17 @@ begin
                     a = read_all(joinpath(gdir, r))
                     haveNew = isfile(joinpath(work, r))
                     b = haveNew ? read_all(joinpath(work, r)) : Dict{String,Any}()
-                    same = haveNew && keys(a) == keys(b) && all(a[k] isa AbstractArray{Float64} ? reinterpret(UInt64, a[k]) == reinterpret(UInt64, b[k]) : a[k] == b[k] for k in keys(a))
+                    # A config with stretching has float fields that differ from the old
+                    # output at rounding level (the closed form of the breakpoints has
+                    # another rounding than the old running sum). Those fields are
+                    # compared with a relative tolerance of 1e-13. All other fields,
+                    # and every field of the other configs, are compared bit by bit.
+                    tolF = occursin("stretching_ratio", read(joinpath(work, f), String)) ? 1e-13 : 0.0
+                    sameField(x, y) = x isa AbstractArray{Float64} ?
+                        (tolF == 0.0 ? reinterpret(UInt64, x) == reinterpret(UInt64, y) :
+                         size(x) == size(y) && all(abs.(x .- y) .<= tolF .* max.(1.0, abs.(x)))) :
+                        x isa AbstractFloat && tolF > 0.0 ? abs(x - y) <= tolF * max(1.0, abs(x)) : x == y
+                    same = haveNew && keys(a) == keys(b) && all(sameField(a[k], b[k]) for k in keys(a))
                     check("regression: $group/$r equals the reference output", same)
                     nCmp[] += 1
                 end

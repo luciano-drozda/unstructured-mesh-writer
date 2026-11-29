@@ -235,66 +235,75 @@ end
 # Fill pos with n+1 breakpoints in [0,1], from a geometric-ratio
 # grading, for later scaling by a box length.
 #
+# The cell k has the width ratio^(k-1), up to a factor. The sum of the
+# first i widths is (ratio^i - 1) / (ratio - 1). Every breakpoint then has
+# a closed form, so each loop below has independent iterations and
+# STADE can run it as one GPU thread for each point. The closed form
+# has three branches, so that its rounding error stays near 1e-16:
+# - ratio within 1e-10 of 1: first-order expansion around the uniform
+#   grid. At ratio = 1 it gives i / n exactly.
+# - n * log(ratio) below 1 in size: a sinh form, free of cancellation.
+# - other ratios: the power form (ratio^i - 1) / (ratio^n - 1).
+# A ratio of 3 with n = 1000 overflows, as the older loop did.
+#
 # n: number of cells
 # nLeft: number of cells of the left half, div(n, 2). The caller gives
 #   it, so that STADE can size its stacks before the kernel runs.
 # nRight: number of cells of the right half, n - div(n, 2)
-# ratio: ratio between consecutive cell widths (1.0 gives uniform
-#   spacing)
+# ratio: ratio between consecutive cell widths, greater than 0 (1.0 gives
+#   uniform spacing)
 # symmetric: 0 grades from one side to the other. 1 grades from both
 #   ends toward the middle. Each side has its own one-sided grading,
 #   and the two sides mirror each other. With an odd n the right half
 #   has one cell more. With n = 1 the grading is one-sided.
 # pos: length n+1 output array; pos[i] is the i-th breakpoint, 1-based
 function stretch_positions_kernel(n, nLeft, nRight, ratio, symmetric, pos)
+    # log of the ratio, the base of the closed forms
+    lr = log(ratio)
     if symmetric == 1 && n >= 2
-        # With an odd n the right half gets the extra cell.
-        wSumLeft = 0.0
-        w = 1.0
-        # total raw (unnormalized) left-side width -- carried sum
-        for i = 1:nLeft
-            wSumLeft += w
-            w *= ratio
-        end
         pos[1] = 0.0
-        w = 1.0
-        acc = 0.0
-        for i = 1:nLeft
-            acc += w
-            pos[i + 1] = 0.5 * acc / wSumLeft
-            w *= ratio
-        end
-        wSumRight = 0.0
-        w = 1.0
-        for i = 1:nRight
-            wSumRight += w
-            w *= ratio
-        end
         pos[n + 1] = 1.0
-        w = 1.0
-        acc = 0.0
-        # The right side starts at its own end and moves inward, toward
-        # the midpoint that the left loop set. The last term would set
-        # that midpoint again, so the loop leaves it out.
-        for i = 1:nRight - 1
-            acc += w
-            pos[n - i + 1] = 1.0 - 0.5 * acc / wSumRight
-            w *= ratio
+        if abs(lr) < 1.0e-10
+            # left half
+            for i = 1:nLeft
+                pos[i + 1] = 0.5 * (1.0 * i / nLeft) * (1.0 + 0.5 * (i - nLeft) * lr)
+            end
+            for i = 1:nRight - 1
+                pos[n - i + 1] = 1.0 - 0.5 * (1.0 * i / nRight) * (1.0 + 0.5 * (i - nRight) * lr)
+            end
+        else
+            if abs(nLeft * lr) < 1.0 && abs(nRight * lr) < 1.0
+                for i = 1:nLeft
+                    pos[i + 1] = 0.5 * sinh(0.5 * i * lr) / sinh(0.5 * nLeft * lr) * exp(0.5 * (i - nLeft) * lr)
+                end
+                for i = 1:nRight - 1
+                    pos[n - i + 1] = 1.0 - 0.5 * sinh(0.5 * i * lr) / sinh(0.5 * nRight * lr) * exp(0.5 * (i - nRight) * lr)
+                end
+            else
+                for i = 1:nLeft
+                    pos[i + 1] = 0.5 * (ratio^i - 1.0) / (ratio^nLeft - 1.0)
+                end
+                for i = 1:nRight - 1
+                    pos[n - i + 1] = 1.0 - 0.5 * (ratio^i - 1.0) / (ratio^nRight - 1.0)
+                end
+            end
         end
     else
-        wSum = 0.0
-        w = 1.0
-        for i = 1:n
-            wSum += w
-            w *= ratio
-        end
         pos[1] = 0.0
-        w = 1.0
-        acc = 0.0
-        for i = 1:n
-            acc += w
-            pos[i + 1] = acc / wSum
-            w *= ratio
+        if abs(lr) < 1.0e-10
+            for i = 1:n
+                pos[i + 1] = (1.0 * i / n) * (1.0 + 0.5 * (i - n) * lr)
+            end
+        else
+            if abs(n * lr) < 1.0
+                for i = 1:n
+                    pos[i + 1] = sinh(0.5 * i * lr) / sinh(0.5 * n * lr) * exp(0.5 * (i - n) * lr)
+                end
+            else
+                for i = 1:n
+                    pos[i + 1] = (ratio^i - 1.0) / (ratio^n - 1.0)
+                end
+            end
         end
     end
     return nothing
@@ -7393,6 +7402,8 @@ function _check_config(cfg)
         if length(cfg["stretching_ratio"]) != dim || length(cfg["stretching_symmetric"]) != dim
             error("'stretching_ratio' and 'stretching_symmetric' need $dim entries")
         end
+        all(r -> r isa Real && r > 0, cfg["stretching_ratio"]) ||
+            error("'stretching_ratio' needs positive numbers, the ratio between consecutive cell widths")
     end
 
     # ---- Convert the values.

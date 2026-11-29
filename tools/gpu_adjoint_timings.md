@@ -112,7 +112,46 @@ The JACC time grows with n, not with the cell count. For gridsplit, n grows 10 t
 The CUDA port runs the stretch loops as single-thread kernels, so a loop iteration costs a few instructions.
 The JACC port pays one kernel launch or one device-to-host copy for each iteration.
 
+## Closed-form `stretch_positions_kernel` on the A30 (v0.0.40, 2026-11-29)
+
+The breakpoints now have a closed form (the sum of the first i widths is (ratio^i - 1) / (ratio - 1)),
+so every loop of the kernel is independent. There are three branches, which keep the rounding error near 1e-16:
+a first-order expansion for ratio within 1e-10 of 1, a sinh form for small n * log(ratio), and a power form for the rest.
+
+Effect on the generated derivative:
+
+- The adjoint stack shrinks. The branch stack of the kernel has 5 entries and does not depend on n.
+- No host loop over `i` is left in the JACC port (kuhn 36 before, gridsplit 24 before).
+- No serial kernel is left in the CUDA port, except one-off branch reads.
+- The derivative agrees with central differences in all branches, including ratio = 1 exactly.
+
+Job time-all-1, one job for both roots, 153 s in total. Best call in seconds. "x CPU" is the CPU time divided by the GPU time.
+
+| Root | n | Cells | CUDA primal | x CPU | CUDA adjoint | x CPU | JACC primal | x CPU | JACC adjoint | x CPU |
+|------|---|-------|-------------|-------|--------------|-------|-------------|-------|--------------|-------|
+| kuhn | 10 | 6 000 | 0.00010 | 1.7 | 0.00077 | 0.57 | 0.00028 | 0.63 | 0.00158 | 0.28 |
+| kuhn | 30 | 162 000 | 0.00015 | 31 | 0.00118 | 11.7 | 0.00037 | 12.8 | 0.00166 | 8.3 |
+| kuhn | 60 | 1 296 000 | 0.00034 | 111 | 0.00309 | 35 | 0.00062 | 60 | 0.00376 | 28 |
+| kuhn | 90 | 4 374 000 | 0.00083 | 151 | 0.00832 | 43 | 0.00114 | 111 | 0.00895 | 40 |
+| gridsplit | 100 | 20 000 | 0.00008 | 2.1 | 0.00055 | 1.0 | 0.00024 | 0.74 | 0.00116 | 0.49 |
+| gridsplit | 300 | 180 000 | 0.00013 | 11.8 | 0.00062 | 7.2 | 0.00031 | 4.8 | 0.00096 | 4.7 |
+| gridsplit | 1000 | 2 000 000 | 0.00054 | 31 | 0.00225 | 22.6 | 0.00073 | 23 | 0.00238 | 21 |
+| gridsplit | 2000 | 8 000 000 | 0.00147 | 72 | 0.00700 | 36 | 0.00168 | 63 | 0.00629 | 40 |
+
+Before the closed form, at gridsplit n = 1000 the JACC primal took 0.0254 s and the JACC adjoint took 0.2087 s.
+They now take 0.00073 s and 0.00238 s (35 times and 88 times faster).
+
+Differences from the CPU: primal below 3e-15, adjoint below 1.1e-12 (relative). The adjoint values are sums over
+millions of cells, so their rounding differences are larger than those of the primal.
+
+Numerical change in the output: the breakpoints of a stretched mesh differ from the old running sum by at most
+1.3e-15 (the closed form is the more accurate one for ratios near 1). Meshes with ratio 1 are bit-identical.
+The regression test compares the float fields of the 5 configs with stretching with a relative tolerance of 1e-13.
+All other fields are still compared bit by bit.
+
+`stretching_ratio` must be greater than 0. The old code accepted any number.
+A ratio such as 3.0 with n = 1000 overflows, as it did before.
+
 ## Next step
 
-Give `stretch_positions_kernel` a closed form for the position of point i (a geometric series), so that STADE
-sees an independent loop. Then the stretch loops become parallel in JACC and CUDA.
+Time the full mesh program (with HDF5 output) on the GPU, and the JACC and CUDA ports of the other roots.
