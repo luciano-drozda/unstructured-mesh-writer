@@ -32,7 +32,7 @@ The program is always made again. `writer_file` writes it only when its text cha
 
 ### The mesh program
 
-The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The output files are identical to the files that the earlier `writer.jl` wrote, bit by bit. The program takes an optional argument: the path of the output files without extension.
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
 
 ### Derivative files
 
@@ -61,13 +61,15 @@ No GPU package is a dependency of `Writer`. The header of the STADE text can add
 Status: no GPU has run this code yet. The tests check the generated text and run the GPU program with a mock device on the CPU. The outputs are identical to the outputs of the CPU program. The tests on GPU hardware come later.
 Limits:
 
-- The kernels hold 2 % to 6 % of the run time of a mesh program (`tools/step0_times.md`). Writing the HDF5 file and the edge tables hold most of the rest.
+- The kernels hold 2 % to 6 % of the run time of a mesh program (`tools/step0_times.md`). The compression of the HDF5 file (key `hdf5_deflate`) and the edge tables hold most of the rest.
 - `triangle` and `tetra` call small kernels many times (about 850 and 30 000 calls for small meshes). With a copy of all arrays at each call, these programs are slower on a GPU.
 - Metal has no `Float64`. The programs use `Float64`.
 
 `tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools.
 
 ## HDF5 schema
+
+The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. See `tools/hdf5_compression.md`.
 
 All matrices are row-major, with the shape (N, k) that XDMF, `h5py` and ParaView expect.
 Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the array back as `(N, k)`.

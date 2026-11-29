@@ -41,6 +41,10 @@ Keys in the YAML file:
     gpu_backend         Optional: cuda, amdgpu, Optional: cuda, amdgpu,
                         metal or jacc. No key:  metal or jacc. No key:
                         no GPU code.            no GPU code.
+    hdf5_deflate        Optional: 0 to 9, the    Optional: 0 to 9, the
+                        compression level of    compression level of
+                        the HDF5 file. Default: the HDF5 file. Default:
+                        2. 0: no compression.   2. 0: no compression.
     gmsh_options        Error.                  Error.
 
 A config that has mesh_options and no mesh_type is an error. An error
@@ -7359,6 +7363,14 @@ function _check_config(cfg)
     end
     cfg["gpu_backend"] = gb === nothing ? nothing : String(gb)
 
+    # ---- The compression level of the HDF5 file. 0 means no compression.
+    # A level above 0 turns on the shuffle filter too (see tools/hdf5_compression.md).
+    hd = get(cfg, "hdf5_deflate", 2)
+    if !(hd isa Integer) || hd isa Bool || hd < 0 || hd > 9
+        error("hdf5_deflate must be an integer from 0 to 9, got '$hd'")
+    end
+    cfg["hdf5_deflate"] = Int(hd)
+
     # ---- Keys that no type accepts, and keys that one family rejects.
     haskey(cfg, "gmsh_options") &&
         error("'gmsh_options' is not valid for mesh_type='$mt'. This file does not use Gmsh.")
@@ -7548,6 +7560,10 @@ end
 
 # ── HDF5 and XDMF output ──────────────────────────────────────────────────
 
+# The compression level for the datasets. _write_level sets it from the key
+# hdf5_deflate of the config. 0 gives no compression.
+const _H5_DEFLATE = Ref(2)
+
 # Write one dataset. Skip an empty array.
 function _write_ds(loc, name::AbstractString, data)
     length(data) == 0 && return
@@ -7556,7 +7572,14 @@ function _write_ds(loc, name::AbstractString, data)
     # more. The dataset then has the shape (N, k) that XDMF, h5py and
     # ParaView expect, and _read_ds undoes it for the Julia kernels.
     out = ndims(data) >= 2 ? permutedims(data, ndims(data):-1:1) : data
-    d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = size(out), deflate = 4)
+    level = _H5_DEFLATE[]
+    if level == 0
+        d = create_dataset(loc, name, datatype(out), dataspace(out))
+    else
+        # The shuffle filter, then deflate. Shuffle puts the bytes of equal
+        # weight together, so deflate packs the data better and not slower.
+        d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = size(out), shuffle = (), deflate = level)
+    end
     write(d, out)
 end
 
@@ -7955,6 +7978,7 @@ end
 # level 0 instead of the program source.
 function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::AbstractString, stem::AbstractString, cfg::Dict, res, hier)
     mt, dim, per, box = cfg["mesh_type"], cfg["dim"], cfg["periodic"], cfg["box_length"]
+    _H5_DEFLATE[] = get(cfg, "hdf5_deflate", 2)
     cells = res.cells::Matrix{Int}
     resPts = res.pts::Matrix{Float64}
     ptMk = res.ptMk::Vector{Int32}
@@ -8092,6 +8116,10 @@ function writer_defined_name(ex)
             r === nothing || return r
         end
         return nothing
+    end
+    # A constant, for example: const _NAME = Ref(0)
+    if ex.head === :const && ex.args[1] isa Expr && ex.args[1].head === :(=) && ex.args[1].args[1] isa Symbol
+        return ex.args[1].args[1]
     end
     if ex.head === :function || (ex.head === :(=) && ex.args[1] isa Expr)
         sig = ex.args[1]

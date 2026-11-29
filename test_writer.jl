@@ -1091,6 +1091,38 @@ let
     end
     check("stretching: closed form agrees with a high-precision sum to 2e-15 (worst $(worstStretch))", worstStretch < 2e-15)
     check("stretching: ratio 1 gives i / n exactly", exactUniform)
+
+    # The key hdf5_deflate: default, validation, and the same values at every level.
+    cfgBase = Dict("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [3, 3], "periodic" => [false, false])
+    check("hdf5_deflate: the default is 2", WCore._check_config(deepcopy(cfgBase))["hdf5_deflate"] == 2)
+    check("hdf5_deflate: 0 and 9 are accepted",
+          WCore._check_config(merge(deepcopy(cfgBase), Dict("hdf5_deflate" => 0)))["hdf5_deflate"] == 0 &&
+          WCore._check_config(merge(deepcopy(cfgBase), Dict("hdf5_deflate" => 9)))["hdf5_deflate"] == 9)
+    for badLevel in (-1, 10, 2.5, "high", true)
+        errH = try
+            WCore._check_config(merge(deepcopy(cfgBase), Dict("hdf5_deflate" => badLevel)))
+            ""
+        catch e
+            sprint(showerror, e)
+        end
+        check("hdf5_deflate: $(repr(badLevel)) is refused", occursin("hdf5_deflate", errH))
+    end
+    dirH = mktempdir()
+    sizesH = Dict{Int,Int}()
+    dataH = Dict{Int,Any}()
+    for level in (0, 1, 2, 9)
+        yamlH = joinpath(dirH, "defl$(level).yaml")
+        write(yamlH, "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [12, 12, 12]\nperiodic: [false, false, false]\nhdf5_deflate: $(level)\n")
+        genmain(yamlH)
+        h5H = joinpath(dirH, "defl$(level).h5")
+        sizesH[level] = filesize(h5H)
+        dataH[level] = WCore.HDF5.h5open(h5H, "r") do f
+            Dict(k => read(f[k]) for k in keys(f) if f[k] isa WCore.HDF5.Dataset)
+        end
+    end
+    check("hdf5_deflate: the datasets have the same values at every level", all(dataH[l] == dataH[0] for l in (1, 2, 9)))
+    check("hdf5_deflate: level 0 makes the largest file, level 2 is smaller (sizes $(sizesH))", sizesH[0] > 3 * sizesH[2] && sizesH[1] >= sizesH[2] >= sizesH[9])
+    check("hdf5_deflate: the program text sets the level", occursin("_H5_DEFLATE", read(Writer.writer_make_program(joinpath(dirH, "defl2.yaml"))[1], String)))
     for badRatio in (0.0, -1.2)
         errR = try
             WCore._check_config(Dict("mesh_type" => "gridsplit", "box_length" => [1.0, 1.0], "n_divisions" => [3, 3],

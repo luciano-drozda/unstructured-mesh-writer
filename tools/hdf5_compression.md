@@ -37,7 +37,7 @@ Profile of the uncompressed run (kuhn, 0.8 s): `_write_level` 54 % (it holds `_b
 `_cell_quality` 5 %, and the HDF5 calls 15 %), `_build_kuhn` 29 %. The mesh kernels (for example
 `tet_dihedral_kernel`) hold 3 %. Gridsplit has the same shape: `_write_level` 59 %, `_build_edge_registry` 22 %, kernels 2 to 4 %.
 
-## Suggested change (not done)
+## Change made (v0.0.41)
 
-Add a config key for the deflate level, and write with `shuffle = ()` before `deflate`. Default: `shuffle + deflate 2`.
-The values of the datasets do not change, only the stored bytes.
+The config key `hdf5_deflate` (integer 0 to 9, default 2) sets the level. Level 0 writes no compression. A level above 0 uses
+`shuffle = ()` and then `deflate = level`. The values in the datasets do not change, only the stored bytes.
