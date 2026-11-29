@@ -1,0 +1,43 @@
+# HDF5 compression and the run time of a mesh program
+
+Date: 2026-11-29. Writer v0.0.40. Machine: 2 CPU cores, no GPU. CPU program, no `gpu_backend`.
+Each time is the best of 2 runs of `main(stem)` after a warm-up run in the same process. The program writes
+every dataset with `create_dataset(...; chunk = size(out), deflate = 4)`. For each row, the text of the
+generated program was changed in that one call. Cases: kuhn with 50 x 50 x 50 divisions (750 000 cells) and
+gridsplit with 1000 x 1000 divisions (2 000 000 cells).
+
+## Run time and file size
+
+| Setting | kuhn main (s) | kuhn file (MiB) | gridsplit main (s) | gridsplit file (MiB) |
+|---|---|---|---|---|
+| no chunk, no compression | 0.79 to 0.83 | 173.8 | 1.69 to 1.70 | 389.2 |
+| chunk, no compression | 0.94 | 173.8 | 1.67 | 389.3 |
+| deflate 1 | 1.74 to 1.81 | 24.0 | 3.41 | 41.7 |
+| deflate 4 (current) | 2.12 | 21.3 | 4.68 | 36.8 |
+| deflate 9 | 63.9 | 18.0 | 157.9 | 35.7 |
+| shuffle + deflate 1 | 1.66 | 4.1 | 3.08 | 7.4 |
+| shuffle + deflate 2 | 1.38 | 3.6 | 3.29 | 6.8 |
+| shuffle + deflate 4 | 1.77 | 2.3 | 4.18 | 4.9 |
+
+## What this shows
+
+- Compression is the largest single cost of a run. At the current setting it takes about 1.2 s of 2.1 s (kuhn) and
+  3.0 s of 4.7 s (gridsplit), which is 57 % and 64 % of the time.
+- Level 9 is not usable: it is 30 times slower than level 4 and saves 15 % of the file.
+- The byte-shuffle filter makes the same compression better and not slower. `shuffle + deflate 4` is 17 % faster than
+  the current setting on kuhn (1.77 s against 2.12 s), 11 % faster on gridsplit, and the file is 9 times smaller
+  (2.3 MiB against 21.3 MiB, and 4.9 MiB against 36.8 MiB).
+- `shuffle + deflate 1` or 2 is the best trade-off: 21 to 35 % faster than the current setting, and the file is
+  still 5 to 6 times smaller than the current one.
+- Without compression a run is 2.5 times faster, but the file is 8 to 10 times larger than with `deflate 4`.
+
+## What is left without compression
+
+Profile of the uncompressed run (kuhn, 0.8 s): `_write_level` 54 % (it holds `_build_edge_registry` 23 %,
+`_cell_quality` 5 %, and the HDF5 calls 15 %), `_build_kuhn` 29 %. The mesh kernels (for example
+`tet_dihedral_kernel`) hold 3 %. Gridsplit has the same shape: `_write_level` 59 %, `_build_edge_registry` 22 %, kernels 2 to 4 %.
+
+## Suggested change (not done)
+
+Add a config key for the deflate level, and write with `shuffle = ()` before `deflate`. Default: `shuffle + deflate 2`.
+The values of the datasets do not change, only the stored bytes.
