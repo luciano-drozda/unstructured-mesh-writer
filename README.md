@@ -4,6 +4,8 @@ A writer of 2D Triangular and 3D Tetrahedral unstructured meshes
 The package `Writer` (`src/Writer.jl`) is written in Julia. It uses no mesher library, because the Delaunay refinement is built in.
 `Writer` is a code generator. For a config file it writes a standalone mesh program, a STADE derivative file and, on request, GPU versions of both (see "Generated programs" below).
 
+This branch (`main`) holds the package, the gallery, the meshes and `render.py`. The tests (`test_writer.jl`) and the tools, the measurements and the notes (`tools/`) are in the branch `claude`. The text below names them where it uses them.
+
 ```julia
 using Writer
 writer_file("config.yaml")     # one config
@@ -47,7 +49,7 @@ Each config gets a derivative file of one root kernel. The root kernel maps the 
 | `triangle` | `root_triangle_areas` | `scale` (one factor for each axis) |
 | `tetra` | `root_tetra_volumes` | `scale` (one factor for each axis) |
 
-The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b(nx, ...)`. The tangent file holds `root_..._d`. `writer_file` always calls STADE with `keep_push_pop = false`. The derivative files therefore have no `push!` and no `pop!`: the init function takes the sizes of the problem and makes the stacks as arrays. This is what lets the GPU port run on the device. A kernel that STADE cannot size in this way must take its loop bounds as arguments (see `stretch_positions_kernel`). The equilateral root takes the absolute value of the areas, and does not turn the cells, for the same reason. The section "Derivative files" of `test_writer.jl` shows the call sequence and checks both modes against central differences and the dot-product identity.
+The key `diff_mode` selects the mode: `adjoint` (the default) or `tangent`. The adjoint file holds `root_..._b` and `initstacks_root_..._b(nx, ...)`. The tangent file holds `root_..._d`. `writer_file` always calls STADE with `keep_push_pop = false`. The derivative files therefore have no `push!` and no `pop!`: the init function takes the sizes of the problem and makes the stacks as arrays. This is what lets the GPU port run on the device. A kernel that STADE cannot size in this way must take its loop bounds as arguments (see `stretch_positions_kernel`). The equilateral root takes the absolute value of the areas, and does not turn the cells, for the same reason. The section "Derivative files" of `test_writer.jl` (branch `claude`) shows the call sequence and checks both modes against central differences and the dot-product identity.
 Limits: the derivative follows the minimum and the maximum in the kernels, so it is not defined at exact ties. For `triangle` and `tetra`, the root kernel scales the points of a mesh that was made before. It does not differentiate the Delaunay process.
 
 ### GPU code
@@ -60,7 +62,7 @@ The key `gpu_backend` selects a GPU backend: `cuda`, `amdgpu`, `metal` or `jacc`
 
 No GPU package is a dependency of `Writer`. The header of the STADE text can add the package of the backend to the active project (`Pkg.add` when the project has no entry). `writer_file` keeps this header as STADE writes it.
 Status: the `cuda` and `jacc` ports ran on an NVIDIA A30 (Julia 1.11, STADE 0.6.0). The tests check the generated text and run the GPU program with a mock device on the CPU. The files of a GPU run equal the files of the CPU run, except that the float fields differ by 1.1e-13 at most (relative). The `amdgpu` and `metal` ports have no hardware test.
-The measure kernels and `stretch_positions_kernel` write each result as one expression of array reads, with no float temporaries. STADE then makes parallel kernels (one thread for each cell) and not a serial kernel with `threads = 1`. The derivative of the CUDA adjoint for a `kuhn` mesh of 1 296 000 cells fell from 2.10 s to 0.0031 s. The table gives the best call of the derivative on the A30, and the CPU time divided by the GPU time. Details are in `tools/gpu_adjoint_timings.md`.
+The measure kernels and `stretch_positions_kernel` write each result as one expression of array reads, with no float temporaries. STADE then makes parallel kernels (one thread for each cell) and not a serial kernel with `threads = 1`. The derivative of the CUDA adjoint for a `kuhn` mesh of 1 296 000 cells fell from 2.10 s to 0.0031 s. The table gives the best call of the derivative on the A30, and the CPU time divided by the GPU time. Details are in `tools/gpu_adjoint_timings.md` (branch `claude`).
 
 | Root | Cells | CUDA adjoint | x CPU | JACC adjoint | x CPU |
 |---|---|---|---|---|---|
@@ -77,11 +79,11 @@ Limits:
 - Metal has no `Float64`. The programs use `Float64`.
 - The first call of a mesh program with a GPU port takes 9 to 28 s on the A30, because of compilation.
 
-`tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools.
+`tools/kernel_audit.md` lists the functions that could become kernels. `tools/README.md` describes the tools. Both files are in the branch `claude`.
 
 ## HDF5 schema
 
-The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. The edge tables use a bucket sort by the lower vertex of each edge, which is 3 to 5 times faster than the earlier global sort and gives the same tables. See `tools/hdf5_compression.md`.
+The key `hdf5_deflate` sets the compression of every dataset: an integer from 0 to 9, with 2 as the default. Level 0 writes no compression. A level above 0 uses the shuffle filter, then deflate. The values in the file do not depend on the level. Measured on 750 000 kuhn cells: the earlier setting (deflate 4 with no shuffle) took 2.1 s and made a file of 21.3 MiB. The default (shuffle and deflate 2) takes 1.4 s and makes 3.6 MiB. Level 0 takes 0.8 s and makes 174 MiB. Level 9 is not useful: it takes 30 times longer than level 4. The edge tables use a bucket sort by the lower vertex of each edge, which is 3 to 5 times faster than the earlier global sort and gives the same tables. See `tools/hdf5_compression.md` (branch `claude`).
 
 All matrices are row-major, with the shape (N, k) that XDMF, `h5py` and ParaView expect.
 Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the array back as `(N, k)`.
@@ -266,7 +268,7 @@ A boundary that moves onto the true shape (`projected`) is possible, but it need
 No flip and no smoothing run on a fine level, because either one would break the nesting. The quality of level 0 therefore sets the bound.
 - **2-D.** The 4 children of a triangle are similar to the parent. Every level has the angles of level 0.
 - **3-D.** The 4 corner children are similar to the parent. The 4 children in the middle depend on the diagonal of the octahedron. The writer tests the 3 diagonals for each cell. It keeps the one whose worst interior child has the best mean-ratio shape (a max-min rule, after Liu and Joe, *Math. Comp.* 65, 1996). A poor rule can degrade the shape without limit.
-- **Measured here** (one run for each case, with `tools/hierarchy_quality.jl`):
+- **Measured here** (one run for each case, with the script `tools/hierarchy_quality.jl` of the branch `claude`):
 
 | Mesh | Smallest dihedral angle, max-min rule | With one fixed diagonal |
 |---|---|---|
@@ -280,7 +282,7 @@ No flip and no smoothing run on a fine level, because either one would break the
 
 ### Check a hierarchy with a multigrid solver
 
-The script `tools/hierarchy_multigrid_check.jl` reads the level files with `load_hierarchy`, like a solver does, and uses only the stored arrays. It makes five checks:
+The script `tools/hierarchy_multigrid_check.jl` (branch `claude`) reads the level files with `load_hierarchy`, like a solver does, and uses only the stored arrays. It makes five checks:
 
 1. The prolongation matrix `P` copies every linear function from level `k` to level `k+1`. The script builds `P` from `fine_vertex_parents`: each fine vertex gets the weight 0.5 from each of its two parents.
 2. On a periodic mesh, a periodic function of level `k` is still periodic after `P`. The two images of a fine vertex get the same value. The script takes the periodic images from `all_pairs` and makes them one unknown.
@@ -288,7 +290,7 @@ The script `tools/hierarchy_multigrid_check.jl` reads the level files with `load
 4. A fine vertex on the boundary has no free coarse vertex as parent, so the zero values on the boundary nest.
 5. A V(2,2)-cycle with Gauss-Seidel smoothing and a direct solve on level 0 solves a Poisson problem with zero values on the obstacles, on the step and on the box sides without periodicity. A mesh that is periodic in every direction and has no obstacle gets a lumped mass term, because the Laplace matrix alone is singular.
 
-Measured here (`julia --project=. tools/hierarchy_multigrid_check.jl`): on all 14 test hierarchies (2-D and 3-D, with and without periodic directions, with and without a step) the errors of checks 1 and 3 are between 1e-16 and 6e-15 on all levels, the jump between periodic images is 0, and no fine boundary vertex has a free coarse parent.
+Measured here (`julia --project=. tools/hierarchy_multigrid_check.jl` in a checkout of `claude`): on all 14 test hierarchies (2-D and 3-D, with and without periodic directions, with and without a step) the errors of checks 1 and 3 are between 1e-16 and 6e-15 on all levels, the jump between periodic images is 0, and no fine boundary vertex has a free coarse parent.
 The convergence factor of the V-cycle, for a hierarchy with level 0 and 1 to 4 finer levels:
 
 | Hierarchy | Factor, 1 finer level | 2 | 3 | 4 |
@@ -420,9 +422,9 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 ## Tests
 
-`julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
+The branch `main` has no tests. The branch `claude` has them, with the tools. In a checkout of `claude`, `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3355 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3489 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
