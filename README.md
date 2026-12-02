@@ -13,7 +13,7 @@ writer_file("configs_dir/")    # every .yaml file that lies directly in the fold
 The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
 The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
 The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
-Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers").
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers"). The key `boundary_layers` puts layers of thin cells next to walls of `triangle` meshes (see the same section).
 
 ## Generated programs, derivative files and GPU code (`Writer`)
 
@@ -100,7 +100,9 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 | `boundary/face_vertices` | (nBoundaryFaces, 3) | 3-D only. The vertices of each boundary face. They go around the face so that its normal points out of the domain. |
 | `boundary/face_cell` | (nBoundaryFaces) | 3-D only. The cell that holds each boundary face. |
 | `boundary/face_markers` | (nBoundaryFaces) | 3-D only. The marker of each boundary face (see "Markers"). |
-| `layers/wall_distance`, `layers/wall_distance_cell` | (nVertices), (nCells) | Only with `stretching_first_height`. The distance of each vertex and of each cell centroid to the nearest wall. |
+| `layers/wall_distance`, `layers/wall_distance_cell` | (nVertices), (nCells) | Only with `stretching_first_height` or `boundary_layers`. The distance of each vertex and of each cell centroid to the nearest wall. |
+| `layers/cell_layer` | (nCells) | Only with `boundary_layers`. The layer number of each cell. It is 0 for the cells of the outer mesh and k for the cells of the layer k from the wall (1 is the first layer). |
+| `layers/record_<i>` | group | Only with `boundary_layers`. One group for each record, counted from 0. Its attributes are `walls`, `first_height`, `growth`, `growth_given`, `n_layers`, `thickness` and, if the record has it, `top_size`. |
 | `periodicity/*_pairs`, `all_pairs` | (nPairs, 2) | Periodic vertex pairs; only for periodic axes. |
 | `periodicity/*_edge_pairs`, `all_edge_pairs` | (nPairs, 2) | Periodic edge pairs: rows of `vertex_to_vertex`. |
 | `periodicity/*_face_pairs` | (nPairs, 2) | 3-D only. Periodic face pairs: rows of `boundary/face_vertices`. |
@@ -143,6 +145,8 @@ Quality attributes (floats, angles in degrees; `Writer` computes them and logs t
 |---|---|
 | 2-D | `min_angle_deg`, `max_angle_deg`: the smallest and the largest interior angle of the triangles |
 | 3-D | `min_dihedral_deg`, `max_dihedral_deg`: the smallest and the largest dihedral angle of the tetrahedra; `max_radius_edge_ratio`: the largest ratio of circumradius to shortest edge (0.612 for a regular tetrahedron) |
+
+A mesh with `boundary_layers` also has the attributes `outer_*` (the figures of the table above for the cells that are not in a layer), `layer_max_aspect_ratio`, `layer_max_growth` (the largest growth of the records), `layer_min_volume_ratio` (the smallest ratio of the volumes of two cells that are neighbors in a column) and `layer_max_column_ratio` (the longest column divided by the thickness of its layers; 1 for straight columns and the square root of 2 at a mitre corner). The plain attributes keep their names and cover all cells.
 
 A mesh with a backward-facing step also has the group `domain`. It has the attributes `kind` (`backward_facing_step`), `step_length` and `step_height`. A mesh without a step has no such group.
 Adding attributes or groups does not change `schema_version`.
@@ -192,7 +196,7 @@ The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stop
 
 ## Wall grading and boundary layers (`Writer`)
 
-This section describes the grading of the grid types toward walls. The graded ends of the axes are the walls.
+This section describes the grading of the grid types toward walls and the layers of thin cells on `triangle` meshes.
 
 ### First-height grading on grids
 
@@ -212,6 +216,46 @@ A positive value grades toward the low end of the axis. A negative value grades 
 The writer logs the ratio and the range of the widths. The HDF5 file gets the group `layers`. Its attributes are `kind` (`grid_first_height`), `first_height`, `stretching_ratio`, `stretching_symmetric` (one entry for each axis) and `wall_markers` (the box side markers of the graded ends). Its datasets are `wall_distance` (each vertex) and `wall_distance_cell` (each cell centroid). The distance is the distance to the nearest graded end. The group exists only when the key is present, so the other files do not change.
 
 The derivative of the mesh with respect to the first height is not a separate input. The independent variable of the derivative file stays the ratio. The ratio is a function of the first height, the length and the number of cells. Use the chain rule outside the derivative file.
+
+### Boundary layers on `triangle` meshes
+
+The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` meshes with layers. It does not accept the key for the grid types or for `equilateral`, and it does not work together with `hierarchy` yet. `tetra` follows in a later version.
+
+```yaml
+mesh_type: triangle
+box_length: [4.0, 2.0]
+periodic: [true, false]
+mesh_options:
+  mesh_size: 0.4
+  mesh_size_obstacle: 0.15
+obstacles:
+  - shape: circle
+    center: [2.0, 1.0]
+    radius: 0.3
+boundary_layers:
+  - walls: [1, 3]          # the bottom and the top of the box
+    first_height: 0.02
+    growth: 1.2
+    layers: 4
+  - walls: [10]            # the first obstacle
+    first_height: 0.01
+    growth: 1.25
+    thickness: 0.06        # the writer fits the number of layers
+```
+
+| Key | Meaning |
+|---|---|
+| `walls` | List of marker numbers: the box sides 1 to 4, the step markers 5 and 6, and the obstacle markers 10, 11, … (see "Markers"). A side with `periodic: true` is not a wall. With a step, the inlet side 4 cannot have layers. A wall is in one record only. |
+| `first_height` | Height of the first layer at the wall. Required. |
+| `growth` | Ratio of the heights of two layers. 1 or more. Required. The value 1 gives layers of equal height. |
+| `layers` or `thickness` | Give exactly one. With `layers` the thickness is `first_height` times the geometric sum. With `thickness` the writer takes the nearest whole number of layers that fits, and it solves the growth again so that the layers fill the thickness. The log shows the growth that the writer used. It can be larger than the growth you gave. |
+| `top_size` | Optional. The size of the outer mesh next to the layer top of a body or a step. The smallest value among such records replaces `mesh_size_obstacle`. The box sides use `mesh_size`. |
+
+The writer meshes a reduced domain with the Delaunay mesher. The wall sides move inward and the bodies grow outward by the thickness. For each vertex on the layer top the writer finds the closest point of the wall. The segment between them is a column. The writer puts the layer points on the column and cuts each quadrilateral into 2 triangles. The cut depends on the vertex numbers only, so that cells of neighbor columns always match. The wall vertices lie on the exact geometry: on the circle, on the sides of the rectangle and on the box sides. The markers are made again on the final mesh from the true geometry.
+
+At a convex corner of a plane wall, for example a rectangle or the meeting of 2 box sides, the columns form a mitre. The corner column has the length of the square root of 2 times the thickness, and the layers form a fan around the corner. The thickness of the 2 records must be the same where 2 walls meet at a vertex. A corner where one of the walls is a circle is an error.
+
+The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
 
 ## Mesh hierarchies (`Writer`)
 
@@ -448,7 +492,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3571 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3740 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery

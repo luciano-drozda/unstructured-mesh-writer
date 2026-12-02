@@ -2843,6 +2843,199 @@ begin
         end
     end
 
+    println("Boundary layers (2-D)")
+    let
+        blDir = joinpath(dir, "layers2")
+        mkpath(blDir)
+        # Layer stack: the thickness follows from the layers, and the layers follow from the thickness.
+        nS, gS, TS = W._layer_stack(0.01, 1.2, 10, 0.0)
+        check("layer stack: the thickness of 10 layers is the geometric sum", nS == 10 && gS == 1.2 && abs(TS - 0.01 * (1.2^10 - 1) / 0.2) < 1e-14)
+        nT, gT, TT = W._layer_stack(0.01, 1.2, 0, TS)
+        check("layer stack: the thickness of 10 layers gives 10 layers back (growth $(gT))", nT == 10 && abs(gT - 1.2) < 1e-9 && abs(TT - TS) < 1e-14)
+        nU, gU, TU = W._layer_stack(0.01, 1.2, 0, 0.1)
+        check("layer stack: a thickness between two stacks adjusts the growth so that the layers fill it",
+              abs(0.01 * (gU^nU - 1) / (gU - 1) - 0.1) < 1e-13 && abs(TU - 0.1) < 1e-13 && gU > 1.2)
+        check("layer stack: a thickness below the first height is an error", occursin("smaller than the first height", something(errmsg(() -> W._layer_stack(0.01, 1.2, 0, 0.005)), "")))
+        check("layer stack: one layer with a thickness that is not the first height is an error",
+              occursin("one layer", something(errmsg(() -> W._layer_stack(0.01, 1.2, 0, 0.012)), "")))
+        frac = W._layer_fractions(0.01, 1.2, 6)
+        TF = 0.01 * (1.2^6 - 1) / 0.2
+        check("layer fractions: the first is 0, the last is exactly 1, the others follow the formula",
+              frac[1] == 0.0 && frac[end] == 1.0 && all(abs(frac[k + 1] - 0.01 * (1.2^k - 1) / 0.2 / TF) < 1e-14 for k in 1:5))
+        # The config check of the key.
+        baseT() = Dict{Any,Any}("mesh_type" => "triangle", "box_length" => [4.0, 2.0], "periodic" => [true, false],
+                                "mesh_options" => Dict("mesh_size" => 0.4),
+                                "boundary_layers" => [Dict("walls" => [1, 3], "first_height" => 0.01, "growth" => 1.2, "layers" => 8)])
+        ccT = W._check_config(baseT())
+        check("boundary layers: the config check makes a record with the thickness and the layer count",
+              length(ccT["boundary_layers"]) == 1 && ccT["boundary_layers"][1].nLayers == 8 &&
+              abs(ccT["boundary_layers"][1].thickness - 0.01 * (1.2^8 - 1) / 0.2) < 1e-14)
+        for (label, edit, word) in [
+                ("an unknown key", c -> c["boundary_layers"][1]["foo"] = 1, "unknown key 'foo'"),
+                ("no first height", c -> delete!(c["boundary_layers"][1], "first_height"), "'first_height' is required"),
+                ("layers and thickness together", c -> c["boundary_layers"][1]["thickness"] = 0.1, "exactly one of"),
+                ("neither layers nor thickness", c -> delete!(c["boundary_layers"][1], "layers"), "exactly one of"),
+                ("a growth below 1", c -> c["boundary_layers"][1]["growth"] = 0.9, "'growth' must be 1 or more"),
+                ("a wall in two records", c -> push!(c["boundary_layers"], Dict("walls" => [3], "first_height" => 0.01, "growth" => 1.1, "layers" => 3)), "is in two records"),
+                ("an empty wall list", c -> c["boundary_layers"][1]["walls"] = Int[], "list of marker numbers"),
+                ("a list that is not a list", c -> c["boundary_layers"] = Dict("a" => 1), "must be a list"),
+            ]
+            c = baseT(); edit(c)
+            msg = errmsg(() -> W._check_config(c))
+            check("boundary layers: $label is an error", msg !== nothing && occursin(word, msg))
+        end
+        cGrid = Dict{Any,Any}("mesh_type" => "gridsplit", "box_length" => [2.0, 1.0], "n_divisions" => [4, 4],
+                              "boundary_layers" => [Dict("walls" => [1], "first_height" => 0.01, "growth" => 1.2, "layers" => 3)])
+        check("boundary layers: a grid type rejects the key and names the key",
+              occursin("'boundary_layers'", something(errmsg(() -> W._check_config(cGrid)), "")))
+        cHier = baseT(); cHier["hierarchy"] = Dict("levels" => 2)
+        check("boundary layers: a hierarchy is refused for now", occursin("hierarchy", something(errmsg(() -> W._check_config(cHier)), "")))
+        # Errors of the build: a wall on a periodic side, a missing wall, a box that the layers fill.
+        for (label, edit, word) in [
+                ("a wall on a periodic side", c -> c["boundary_layers"][1]["walls"] = [2], "periodic side"),
+                ("a wall marker that does not exist", c -> c["boundary_layers"][1]["walls"] = [1, 7], "does not exist"),
+                ("a step wall without a step", c -> c["boundary_layers"][1]["walls"] = [5], "does not exist"),
+                ("layers that fill the box", c -> (c["boundary_layers"][1]["layers"] = 30; c["boundary_layers"][1]["first_height"] = 0.1), "fill the box"),
+            ]
+            c = baseT(); edit(c)
+            msg = errmsg(() -> W._build_mesh(IOBuffer(), W._check_config(c)))
+            check("boundary layers: $label is an error", msg !== nothing && occursin(word, msg))
+        end
+        # Closest-point kernels against a dense sample of the shape.
+        function sampleCheck(label, kernel, shape, dimK, npts, samples)
+            Random.seed!(11)
+            pts = zeros(npts, 3)
+            for i in 1:npts, a in 1:dimK
+                pts[i, a] = 4.0 * rand() - 2.0
+            end
+            feet = zeros(npts, 3); dist = zeros(npts)
+            kernel(npts, dimK, pts, feet, dist)
+            worstOn = 0.0
+            worstClose = 0.0
+            for i in 1:npts
+                # A point inside a solid shape is its own foot, so only the outside points count.
+                dist[i] > 1e-12 && (worstOn = max(worstOn, shape.distanceToShape(feet[i, 1:dimK])))
+                dmin = minimum(norm(pts[i, 1:dimK] - s) for s in samples)
+                worstClose = max(worstClose, dist[i] - dmin)
+                check_ok = abs(norm(pts[i, 1:dimK] - feet[i, 1:dimK]) - dist[i]) < 1e-12
+                check_ok || (worstOn = Inf)
+            end
+            check("closest point $label: the foot lies on the shape (worst $(worstOn))", worstOn < 1e-12)
+            check("closest point $label: no sampled point is closer (worst excess $(worstClose))", worstClose < 1e-12)
+        end
+        # A plane piece in 2-D: the segment x in [0.5, 1.5] on the line y = 0.3.
+        segSamples = [[x, 0.3] for x in range(0.5, 1.5, length = 4001)]
+        sampleCheck("plane piece", (n, d, p, f, ds) -> W.closest_point_plane_kernel(n, d, p, 2, 0.3, [0.5, -1e300], [1.5, 1e300], f, ds),
+                    (distanceToShape = x -> abs(x[2] - 0.3) + max(0.0, 0.5 - x[1]) + max(0.0, x[1] - 1.5),), 2, 200, segSamples)
+        circSamples = [[0.2 + 0.7 * cos(a), -0.1 + 0.7 * sin(a)] for a in range(0, 2pi, length = 8001)]
+        sampleCheck("circle", (n, d, p, f, ds) -> W.closest_point_sphere_kernel(n, d, p, [0.2, -0.1], 0.7, f, ds),
+                    (distanceToShape = x -> abs(norm(x - [0.2, -0.1]) - 0.7),), 2, 200, circSamples)
+        rectSamples = vcat([[x, y] for x in range(-0.5, 1.0, length = 1501) for y in (-0.3, 0.4)],
+                           [[x, y] for y in range(-0.3, 0.4, length = 801) for x in (-0.5, 1.0)])
+        sampleCheck("rectangle", (n, d, p, f, ds) -> W.closest_point_box_kernel(n, d, p, [0.25, 0.05], [0.75, 0.35], f, ds),
+                    (distanceToShape = x -> abs(max(abs(x[1] - 0.25) - 0.75, abs(x[2] - 0.05) - 0.35)),), 2, 200, rectSamples)
+        # A sphere and a box in 3-D.
+        sphSamples = [[0.1 + 0.6 * sin(t) * cos(a), 0.2 + 0.6 * sin(t) * sin(a), -0.3 + 0.6 * cos(t)]
+                      for t in range(0, pi, length = 201) for a in range(0, 2pi, length = 401)]
+        sampleCheck("sphere", (n, d, p, f, ds) -> W.closest_point_sphere_kernel(n, d, p, [0.1, 0.2, -0.3], 0.6, f, ds),
+                    (distanceToShape = x -> abs(norm(x - [0.1, 0.2, -0.3]) - 0.6),), 3, 100, sphSamples)
+
+        cases = [
+            ("bl_channel", "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [true, false]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [1, 3]\n    first_height: 0.01\n    growth: 1.2\n    layers: 8\n",
+                 4.0, 2.0, true, false, 0, 4.0 * 2.0),
+            ("bl_uniform", "mesh_type: triangle\nbox_length: [2.0, 1.0]\nmesh_options:\n  mesh_size: 0.3\nboundary_layers:\n  - walls: [1]\n    first_height: 0.02\n    growth: 1.0\n    thickness: 0.1\n",
+                 2.0, 1.0, false, false, 0, 2.0),
+            ("bl_corner", "mesh_type: triangle\nbox_length: [3.0, 2.0]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [1, 4]\n    first_height: 0.02\n    growth: 1.3\n    layers: 5\n",
+                 3.0, 2.0, false, false, 0, 6.0),
+            ("bl_four", "mesh_type: triangle\nbox_length: [3.0, 2.0]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [1, 2, 3, 4]\n    first_height: 0.02\n    growth: 1.3\n    layers: 5\n",
+                 3.0, 2.0, false, false, 0, 6.0),
+            ("bl_rect", "mesh_type: triangle\nbox_length: [4.0, 2.0]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: rectangle\n    center: [2.0, 1.0]\n    half_extents: [0.4, 0.2]\nboundary_layers:\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 5\n",
+                 4.0, 2.0, false, false, 1, 8.0 - 0.32),
+            ("bl_circle", "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [true, false]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: circle\n    center: [2.0, 1.0]\n    radius: 0.3\nboundary_layers:\n  - walls: [1, 3]\n    first_height: 0.02\n    growth: 1.2\n    layers: 4\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 6\n",
+                 4.0, 2.0, true, false, 1, nothing),
+            ("bl_step", "mesh_type: triangle\nbox_length: [6.0, 2.0]\nmesh_options:\n  mesh_size: 0.4\nstep:\n  length: 1.5\n  height: 0.8\nboundary_layers:\n  - walls: [1, 3, 5, 6]\n    first_height: 0.02\n    growth: 1.25\n    layers: 5\n",
+                 6.0, 2.0, false, false, 0, 12.0 - 1.2),
+        ]
+        for (name, yamlText, Lx, Ly, px, py, nObs, exact) in cases
+            yf = joinpath(blDir, name * ".yaml")
+            write(yf, yamlText)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(blDir, name * ".h5"))
+            check_mesh2(name, Lx, Ly, px, py, fill(0, nObs), (m.pts, m.cells, m.edges, m.ptMk, m.edgeMk, (minAngleDeg = 90.0,));
+                        exactArea = exact)
+            L = m.layers
+            nLay = count(>(0), L.cellLayer)
+            check("$name: the layers group has the records, the cell layers and the wall distance",
+                  L !== nothing && L.kind == "boundary_layers" && length(L.cellLayer) == size(m.cells, 1) &&
+                  length(L.wallDistance) == size(m.pts, 1) && length(L.wallDistanceCell) == size(m.cells, 1) && nLay > 0)
+            check("$name: the layer numbers run from 0 to the largest layer count",
+                  minimum(L.cellLayer) == 0 && maximum(L.cellLayer) == maximum(r.nLayers for r in L.records))
+            check("$name: the quality attributes have the outer and the layer figures",
+                  haskey(m.quality, "outer_min_angle_deg") && haskey(m.quality, "layer_max_aspect_ratio") &&
+                  haskey(m.quality, "layer_min_volume_ratio") && m.quality["layer_max_growth"] >= 1.0)
+            check("$name: every wall has vertices with its marker", all(w -> any(==(w), m.ptMk), vcat([r.walls for r in L.records]...)))
+            # The wall distance is 0 on the walls and positive elsewhere. The layer cells are near the walls.
+            wallMk = Set(vcat([r.walls for r in L.records]...))
+            onWall = [Int(m.ptMk[i]) in wallMk for i in 1:size(m.pts, 1)]
+            check("$name: the wall distance is 0 on the wall vertices", all(L.wallDistance[onWall] .< 1e-12))
+            check("$name: the layer cells lie nearer to the walls than the thickest layer region",
+                  maximum(L.wallDistanceCell[L.cellLayer .> 0]) <= maximum(r.thickness for r in L.records) * 1.5 + 1e-12)
+        end
+        # The channel: the heights follow the formula, and the wall distance is the distance to the 2 walls.
+        let m = W.load_mesh(joinpath(blDir, "bl_channel.h5"))
+            h1, g, N = 0.01, 1.2, 8
+            expected = [h1 * (g^k - 1) / (g - 1) for k in 0:N]
+            ys = sort(unique(round.(m.pts[:, 2], digits = 12)))
+            low = filter(y -> y < expected[end] + 1e-9, ys)
+            check("bl_channel: the vertices at the bottom wall have the layer heights of the formula",
+                  length(low) == N + 1 && maximum(abs.(low .- expected)) < 1e-12)
+            high = sort(2.0 .- filter(y -> y > 2.0 - expected[end] - 1e-9, ys))
+            check("bl_channel: the vertices at the top wall have the same layer heights",
+                  length(high) == N + 1 && maximum(abs.(high .- expected)) < 1e-12)
+            check("bl_channel: all columns are straight, the longest column is the thickness", abs(m.quality["layer_max_column_ratio"] - 1.0) < 1e-12)
+            wdRef = [min(m.pts[i, 2], 2.0 - m.pts[i, 2]) for i in 1:size(m.pts, 1)]
+            check("bl_channel: the vertex wall distance is the distance to the 2 walls", maximum(abs.(m.layers.wallDistance .- wdRef)) < 1e-12)
+            nWallEdges = count(e -> e == 1 || e == 3, m.edgeMk)
+            check("bl_channel: the quadrilaterals give 2 triangles each ($(count(>(0), m.layers.cellLayer)) layer cells)",
+                  count(>(0), m.layers.cellLayer) == 2 * 8 * nWallEdges && count(==(1), m.layers.cellLayer) == 2 * nWallEdges)
+            check("bl_channel: the periodic pairs of the layer columns match", size(m.perPairs["x"], 1) == count(i -> abs(m.pts[i, 1]) < 1e-12, 1:size(m.pts, 1)))
+        end
+        # The corner of two walls has a mitre column of the length sqrt(2) T. The thickness is 0.02 (1.3^5 - 1) / 0.3.
+        let m = W.load_mesh(joinpath(blDir, "bl_corner.h5"))
+            check("bl_corner: the mitre column is sqrt(2) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(2)) < 1e-9)
+            check("bl_corner: the wall corner is a vertex", any(i -> abs(m.pts[i, 1]) < 1e-12 && abs(m.pts[i, 2]) < 1e-12, 1:size(m.pts, 1)))
+        end
+        let m = W.load_mesh(joinpath(blDir, "bl_rect.h5"))
+            check("bl_rect: the corner columns have the length sqrt(2) T", abs(m.quality["layer_max_column_ratio"] - sqrt(2)) < 1e-9)
+            # The vertices with the marker 10 form the exact rectangle.
+            vs = [i for i in 1:size(m.pts, 1) if m.ptMk[i] == 10]
+            onRect = all(i -> abs(max(abs(m.pts[i, 1] - 2.0) / 0.4, abs(m.pts[i, 2] - 1.0) / 0.2) - 1.0) < 1e-12, vs)
+            check("bl_rect: the wall vertices lie on the rectangle", onRect)
+            corners = [(2.0 + sx * 0.4, 1.0 + sy * 0.2) for sx in (-1, 1) for sy in (-1, 1)]
+            check("bl_rect: the 4 corners of the rectangle are vertices",
+                  all(c -> any(i -> abs(m.pts[i, 1] - c[1]) < 1e-12 && abs(m.pts[i, 2] - c[2]) < 1e-12, vs), corners))
+        end
+        let m = W.load_mesh(joinpath(blDir, "bl_circle.h5"))
+            vs = [i for i in 1:size(m.pts, 1) if m.ptMk[i] == 10]
+            check("bl_circle: the wall vertices lie on the circle", all(i -> abs(hypot(m.pts[i, 1] - 2.0, m.pts[i, 2] - 1.0) - 0.3) < 1e-12, vs))
+            check("bl_circle: 2 records are in the file", length(m.layers.records) == 2 && m.layers.records[2].nLayers == 6)
+            T2 = 0.01 * (1.25^6 - 1) / 0.25
+            check("bl_circle: the first layer around the circle is 0.01 high",
+                  abs(minimum(filter(>(1e-12), [abs(hypot(m.pts[i, 1] - 2.0, m.pts[i, 2] - 1.0) - 0.3) for i in 1:size(m.pts, 1)
+                                                if hypot(m.pts[i, 1] - 2.0, m.pts[i, 2] - 1.0) < 0.3 + T2 + 1e-9])) - 0.01) < 1e-12)
+        end
+        let m = W.load_mesh(joinpath(blDir, "bl_step.h5"))
+            check("bl_step: the step has its markers 5 and 6 on the wall vertices", any(==(5), m.ptMk) && any(==(6), m.ptMk))
+            check("bl_step: the step corner is a vertex", any(i -> abs(m.pts[i, 1] - 1.5) < 1e-12 && abs(m.pts[i, 2] - 0.8) < 1e-12, 1:size(m.pts, 1)))
+            check("bl_step: the corner of the step face and the floor is a vertex", any(i -> abs(m.pts[i, 1] - 1.5) < 1e-12 && abs(m.pts[i, 2]) < 1e-12, 1:size(m.pts, 1)))
+        end
+        # A config without the key gives the same mesh as before: the builder is not called.
+        cNo = W._check_config(Dict{Any,Any}("mesh_type" => "triangle", "box_length" => [2.0, 1.0], "mesh_options" => Dict("mesh_size" => 0.3)))
+        check("boundary layers: a config without the key has an empty record list", isempty(cNo["boundary_layers"]))
+    end
+
     println("Boundary faces and periodic pairs")
     let
         bfDir = joinpath(dir, "bface")
