@@ -3029,11 +3029,192 @@ begin
         let m = W.load_mesh(joinpath(blDir, "bl_step.h5"))
             check("bl_step: the step has its markers 5 and 6 on the wall vertices", any(==(5), m.ptMk) && any(==(6), m.ptMk))
             check("bl_step: the step corner is a vertex", any(i -> abs(m.pts[i, 1] - 1.5) < 1e-12 && abs(m.pts[i, 2] - 0.8) < 1e-12, 1:size(m.pts, 1)))
+            check("bl_step: only the corners are mitre columns, so the longest column is sqrt(2) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(2)) < 1e-9)
             check("bl_step: the corner of the step face and the floor is a vertex", any(i -> abs(m.pts[i, 1] - 1.5) < 1e-12 && abs(m.pts[i, 2]) < 1e-12, 1:size(m.pts, 1)))
         end
         # A config without the key gives the same mesh as before: the builder is not called.
         cNo = W._check_config(Dict{Any,Any}("mesh_type" => "triangle", "box_length" => [2.0, 1.0], "mesh_options" => Dict("mesh_size" => 0.3)))
         check("boundary layers: a config without the key has an empty record list", isempty(cNo["boundary_layers"]))
+    end
+
+    println("Boundary layers (3-D)")
+    let
+        bl3Dir = joinpath(dir, "layers3")
+        mkpath(bl3Dir)
+        # The prism cut: for every order of the 3 column numbers, the 3 tetrahedra fill the prism.
+        let
+            colIds = [1 11; 2 12; 3 13]
+            tets = zeros(Int, 3, 4)
+            tl = zeros(Int, 3)
+            pts = [0.0 0 0; 1 0 0; 0 1 0; 0 0 1; 0 0 0; 0 0 0; 0 0 0; 0 0 0; 0 0 0; 0 0 0; 1 0 1; 0 1 1; 0.0 0 0]
+            # The wall-side points are the rows 1 to 3 and the top-side points are the rows 11 to 13.
+            pts = zeros(13, 3)
+            pts[1, :] = [0.0, 0.0, 0.0]; pts[2, :] = [1.0, 0.0, 0.0]; pts[3, :] = [0.0, 1.0, 0.0]
+            pts[11, :] = [0.0, 0.0, 1.0]; pts[12, :] = [1.0, 0.0, 1.0]; pts[13, :] = [0.0, 1.0, 1.0]
+            allOk = true
+            for perm in ([1, 2, 3], [1, 3, 2], [2, 1, 3], [2, 3, 1], [3, 1, 2], [3, 2, 1])
+                colNum = Float64.(perm)
+                W.layer_split_prisms_3d_kernel(1, 1, reshape([1, 2, 3], 1, 3), colIds, colNum, tets, tl)
+                meas = zeros(3)
+                W.signed_measure_3d_kernel(tets, pts, 3, meas)
+                allOk = allOk && abs(sum(abs.(meas)) - 0.5) < 1e-14 && all(!=(0.0), meas) && all(==(1), tl)
+                # The 3 tetrahedra all have one sign after the orientation fix.
+                W.fix_orientation_kernel(meas, 3, 4, tets)
+                W.signed_measure_3d_kernel(tets, pts, 3, meas)
+                allOk = allOk && all(>(0), meas)
+            end
+            check("prism cut: the 3 tetrahedra fill the prism for all 6 orders of the column numbers", allOk)
+        end
+        # Marker kernel: box sides, a sphere, a box obstacle and the step.
+        let
+            pts = [0.0 0.5 0.5; 2.0 0.5 0.5; 1.0 0.0 0.5; 1.0 1.0 0.5; 1.0 0.5 0.0; 1.0 0.5 1.0; 1.0 0.5 0.5;
+                   1.3 0.5 0.5; 0.7 0.5 0.5; 1.5 0.2 0.3; 0.5 0.3 0.5; 0.5 0.0 0.3]
+            mk = zeros(Int32, size(pts, 1))
+            W.point_markers_3d_domain_kernel(pts, size(pts, 1), 2.0, 1.0, 1.0, 1e-9, [1, 2], [1.0, 1.5], [0.5, 0.5], [0.5, 0.5],
+                                             [0.3, 0.2], [0.3, 0.2], [0.3, 0.2], 2, 0.0, 0.0, mk)
+            check("marker kernel 3-D: box sides 1 to 6, interior 0, obstacle 100 on the sphere and 0 inside",
+                  mk[1:6] == [1, 2, 3, 4, 5, 6] && mk[7] == 0 && mk[8] == 100 && mk[9] == 100 && mk[10] == 0 || mk[10] == 101)
+            check("marker kernel 3-D: the lowest marker wins on an edge of the box", mk[12] == 3)
+            mk2 = zeros(Int32, 4)
+            W.point_markers_3d_domain_kernel([0.5 0.5 0.5; 1.0 0.5 0.2; 0.5 0.8 0.2; 1.0 0.8 0.0], 4, 3.0, 2.0, 1.0, 1e-9, Int[], Float64[], Float64[], Float64[],
+                                             Float64[], Float64[], Float64[], 0, 1.0, 0.8, mk2)
+            check("marker kernel 3-D: the step gives 7 on the floor and 8 on the face, the side wins at an edge", mk2 == [0, 8, 7, 5])
+        end
+
+        cases = [
+            ("bl3_channel", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [true, false, true]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [3, 4]\n    first_height: 0.02\n    growth: 1.3\n    layers: 4\n",
+                 (2.0, 1.0, 1.0), (true, false, true), [], 2.0),
+            ("bl3_edge", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [3, 5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n",
+                 (2.0, 1.0, 1.0), (false, false, false), [], 2.0),
+            ("bl3_corner", "mesh_type: tetra\nbox_length: [1.5, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [1, 3, 5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n",
+                 (1.5, 1.0, 1.0), (false, false, false), [], 1.5),
+            ("bl3_sphere", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [false, true, true]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: sphere\n    center: [1.0, 0.5, 0.5]\n    radius: 0.25\nboundary_layers:\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 4\n",
+                 (2.0, 1.0, 1.0), (false, true, true), [(1, 1.0, 0.5, 0.5, 0.25, 0.25, 0.25)], nothing),
+            ("bl3_boxobs", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: box\n    center: [1.0, 0.5, 0.5]\n    half_extents: [0.2, 0.15, 0.15]\nboundary_layers:\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 3\n",
+                 (2.0, 1.0, 1.0), (false, false, false), [(2, 1.0, 0.5, 0.5, 0.2, 0.15, 0.15)], 2.0 - 8 * 0.2 * 0.15 * 0.15),
+            ("bl3_step", "mesh_type: tetra\nbox_length: [4.0, 2.0, 1.0]\nperiodic: [false, false, true]\nmesh_options:\n  mesh_size: 0.5\nstep:\n  length: 1.0\n  height: 0.8\nboundary_layers:\n  - walls: [3, 4, 7, 8]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n",
+                 (4.0, 2.0, 1.0), (false, false, true), [], 8.0 - 0.8),
+            ("bl3_all", "mesh_type: tetra\nbox_length: [1.5, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.4\nboundary_layers:\n  - walls: [1, 2, 3, 4, 5, 6]\n    first_height: 0.03\n    growth: 1.2\n    layers: 3\n",
+                 (1.5, 1.0, 1.0), (false, false, false), [], 1.5),
+            ("bl3_two", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [true, false, true]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: sphere\n    center: [1.0, 0.5, 0.5]\n    radius: 0.2\nboundary_layers:\n  - walls: [3, 4]\n    first_height: 0.02\n    growth: 1.2\n    thickness: 0.08\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 3\n",
+                 (2.0, 1.0, 1.0), (true, false, true), [(1, 1.0, 0.5, 0.5, 0.2, 0.2, 0.2)], nothing),
+        ]
+        for (name, yamlText, L, per, obs, exact) in cases
+            yf = joinpath(bl3Dir, name * ".yaml")
+            write(yf, yamlText)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(bl3Dir, name * ".h5"))
+            info = (boxSize = Tuple(m.boxLength), maxRatio = 0.0)
+            if name == "bl3_step"
+                # check_mesh3 does not know the step markers. The step has its own checks here.
+                nC = size(m.cells, 1)
+                meas = zeros(nC)
+                W.signed_measure_3d_kernel(m.cells, m.pts, nC, meas)
+                check("$name: every cell has a positive volume", all(>(0), meas))
+                check("$name: the volume equals the exact volume", abs(sum(meas) - exact) < 1e-8 * prod(L))
+                table = face_table(m.cells)
+                check("$name: each face belongs to 1 or 2 cells", all(v -> length(v) in (1, 2), values(table)))
+                edgeCount = Dict{Tuple{Int,Int},Int}()
+                for (key, owners) in table
+                    length(owners) == 1 || continue
+                    for (u, w) in ((key[1], key[2]), (key[1], key[3]), (key[2], key[3]))
+                        edgeCount[(u, w)] = get(edgeCount, (u, w), 0) + 1
+                    end
+                end
+                check("$name: the boundary surface is closed", all(==(2), values(edgeCount)))
+                nPts = size(m.pts, 1)
+                check("$name: Euler characteristic is 1", nPts - size(m.edges, 1) + length(table) - nC == 1)
+            else
+                check_mesh3(name, L, per, obs, (m.pts, m.cells, m.edges, m.c2e .- 1, m.ptMk, info); exactVolume = exact, hObs = 0.15)
+            end
+            Lr = m.layers
+            check("$name: the layers group has the records, the cell layers and the wall distance",
+                  Lr !== nothing && Lr.kind == "boundary_layers" && length(Lr.cellLayer) == size(m.cells, 1) &&
+                  length(Lr.wallDistance) == size(m.pts, 1) && length(Lr.wallDistanceCell) == size(m.cells, 1) && any(>(0), Lr.cellLayer))
+            check("$name: the layer numbers run from 0 to the largest layer count",
+                  minimum(Lr.cellLayer) == 0 && maximum(Lr.cellLayer) == maximum(r.nLayers for r in Lr.records))
+            check("$name: the boundary faces all have a marker", m.faceMk !== nothing && all(>(0), m.faceMk))
+            wallMk = Set(vcat([r.walls for r in Lr.records]...))
+            onWall = [Int(m.ptMk[i]) in wallMk for i in 1:size(m.pts, 1)]
+            check("$name: the wall distance is 0 on the wall vertices", all(Lr.wallDistance[onWall] .< 1e-12))
+            check("$name: every wall marker has boundary faces", all(w -> any(==(w), m.faceMk), wallMk))
+            # Faces of the periodic sides: every face has a partner, and the partner is the same face moved by the length.
+            for (a, ax) in enumerate(("x", "y", "z"))
+                per[a] || continue
+                fp = m.perFacePairs[ax]
+                cen(i) = vec(sum(m.pts[m.faceVerts[i, :], :], dims = 1)) ./ 3
+                ok = size(fp, 1) > 0
+                for r in 1:size(fp, 1)
+                    d = cen(fp[r, 2]) - cen(fp[r, 1])
+                    shift = zeros(3); shift[a] = m.boxLength[a]
+                    ok = ok && norm(d - shift) < 1e-9
+                end
+                nLow = count(i -> abs(sum(m.pts[m.faceVerts[i, :], a]) / 3) < 1e-9, 1:size(m.faceVerts, 1))
+                check("$name: the faces of the periodic side $ax are all paired and match ($(size(fp, 1)) pairs)", ok && size(fp, 1) == nLow)
+            end
+        end
+        # The channel: layer heights, the wall distance and the straight columns.
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_channel.h5"))
+            h1, g, N = 0.02, 1.3, 4
+            expected = [h1 * (g^k - 1) / (g - 1) for k in 0:N]
+            ys = sort(unique(round.(m.pts[:, 2], digits = 12)))
+            low = filter(y -> y < expected[end] + 1e-9, ys)
+            check("bl3_channel: the vertices at the bottom wall have the layer heights of the formula",
+                  length(low) == N + 1 && maximum(abs.(low .- expected)) < 1e-12)
+            Ly = m.boxLength[2]
+            high = sort(Ly .- filter(y -> y > Ly - expected[end] - 1e-9, ys))
+            # The 3-D mesher puts the box on a lattice. The box height changes by about 1e-11.
+            check("bl3_channel: the vertices at the top wall have the same layer heights",
+                  length(high) == N + 1 && maximum(abs.(high .- expected)) < 1e-10)
+            check("bl3_channel: all columns are straight", abs(m.quality["layer_max_column_ratio"] - 1.0) < 1e-12)
+            wdRef = [min(m.pts[i, 2], Ly - m.pts[i, 2]) for i in 1:size(m.pts, 1)]
+            check("bl3_channel: the vertex wall distance is the distance to the 2 walls", maximum(abs.(m.layers.wallDistance .- wdRef)) < 1e-10)
+            nWallFaces = count(mk -> mk == 3 || mk == 4, m.faceMk)
+            check("bl3_channel: each wall face is the base of one prism, so 3 tetrahedra in layer 1 ($(count(>(0), m.layers.cellLayer)) layer cells)",
+                  count(==(1), m.layers.cellLayer) == 3 * nWallFaces)
+            area(mk) = sum(0.5 * norm(cross(m.pts[m.faceVerts[i, 2], :] - m.pts[m.faceVerts[i, 1], :], m.pts[m.faceVerts[i, 3], :] - m.pts[m.faceVerts[i, 1], :]))
+                           for i in 1:size(m.faceVerts, 1) if m.faceMk[i] == mk)
+            check("bl3_channel: the wall faces have the exact area", abs(area(3) - 2.0) < 1e-9 && abs(area(4) - 2.0) < 1e-9)
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_edge.h5"))
+            check("bl3_edge: the mitre column of a box edge is sqrt(2) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(2)) < 1e-9)
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_corner.h5"))
+            check("bl3_corner: the corner column is sqrt(3) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(3)) < 1e-9)
+            check("bl3_corner: the box corner is a vertex", any(i -> all(abs.(m.pts[i, :]) .< 1e-12), 1:size(m.pts, 1)))
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_all.h5"))
+            check("bl3_all: the 6 walls have faces with their markers", all(w -> any(==(w), m.faceMk), 1:6))
+            check("bl3_all: the corner columns are sqrt(3) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(3)) < 1e-9)
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_sphere.h5"))
+            vs = [i for i in 1:size(m.pts, 1) if m.ptMk[i] == 100]
+            check("bl3_sphere: the wall vertices lie on the sphere", !isempty(vs) &&
+                  all(i -> abs(norm(m.pts[i, :] - [1.0, 0.5, 0.5]) - 0.25) < 1e-12, vs))
+            check("bl3_sphere: the columns are straight", abs(m.quality["layer_max_column_ratio"] - 1.0) < 1e-9)
+            check("bl3_sphere: the faces on the sphere have the marker 100", count(==(100), m.faceMk) > 0)
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_boxobs.h5"))
+            check("bl3_boxobs: the corner columns are sqrt(3) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(3)) < 1e-9)
+            vs = [i for i in 1:size(m.pts, 1) if m.ptMk[i] == 100]
+            check("bl3_boxobs: the wall vertices lie on the box", all(i -> abs(max(abs(m.pts[i, 1] - 1.0) / 0.2, abs(m.pts[i, 2] - 0.5) / 0.15, abs(m.pts[i, 3] - 0.5) / 0.15) - 1.0) < 1e-12, vs))
+            corners = [(1.0 + sx * 0.2, 0.5 + sy * 0.15, 0.5 + sz * 0.15) for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]
+            check("bl3_boxobs: the 8 corners of the box are vertices",
+                  all(c -> any(i -> norm(m.pts[i, :] - collect(c)) < 1e-12, vs), corners))
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_step.h5"))
+            check("bl3_step: the step has its markers 7 and 8 on the wall faces", any(==(7), m.faceMk) && any(==(8), m.faceMk))
+            check("bl3_step: the step edge is a vertex line", count(i -> abs(m.pts[i, 1] - m.step.length) < 1e-12 && abs(m.pts[i, 2] - m.step.height) < 1e-12, 1:size(m.pts, 1)) >= 2)
+            check("bl3_step: the corner columns are sqrt(2) times the thickness", abs(m.quality["layer_max_column_ratio"] - sqrt(2)) < 1e-9)
+        end
+        let m = W.load_mesh(joinpath(bl3Dir, "bl3_two.h5"))
+            check("bl3_two: 2 records are in the file", length(m.layers.records) == 2 && m.layers.records[2].nLayers == 3)
+        end
+        # A config without the key makes the mesh as before.
+        cNo = W._check_config(Dict{Any,Any}("mesh_type" => "tetra", "box_length" => [1.0, 1.0, 1.0], "mesh_options" => Dict("mesh_size" => 0.4)))
+        check("boundary layers 3-D: a config without the key has an empty record list", isempty(cNo["boundary_layers"]))
     end
 
     println("Boundary faces and periodic pairs")

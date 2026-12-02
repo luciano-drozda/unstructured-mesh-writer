@@ -13,7 +13,7 @@ writer_file("configs_dir/")    # every .yaml file that lies directly in the fold
 The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
 The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
 The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
-Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers"). The key `boundary_layers` puts layers of thin cells next to walls of `triangle` meshes (see the same section).
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers"). The key `boundary_layers` puts layers of thin cells next to walls of `triangle` and `tetra` meshes (see the same section).
 
 ## Generated programs, derivative files and GPU code (`Writer`)
 
@@ -217,9 +217,9 @@ The writer logs the ratio and the range of the widths. The HDF5 file gets the gr
 
 The derivative of the mesh with respect to the first height is not a separate input. The independent variable of the derivative file stays the ratio. The ratio is a function of the first height, the length and the number of cells. Use the chain rule outside the derivative file.
 
-### Boundary layers on `triangle` meshes
+### Boundary layers on `triangle` and `tetra` meshes
 
-The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` meshes with layers. It does not accept the key for the grid types or for `equilateral`, and it does not work together with `hierarchy` yet. `tetra` follows in a later version.
+The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` and `tetra` meshes with layers. It does not accept the key for the grid types or for `equilateral`, and it does not work together with `hierarchy` yet. The 3-D marker numbers are the box sides 1 to 6, the step floor 7, the step face 8, and the obstacles 100, 101, …
 
 ```yaml
 mesh_type: triangle
@@ -253,7 +253,11 @@ boundary_layers:
 
 The writer meshes a reduced domain with the Delaunay mesher. The wall sides move inward and the bodies grow outward by the thickness. For each vertex on the layer top the writer finds the closest point of the wall. The segment between them is a column. The writer puts the layer points on the column and cuts each quadrilateral into 2 triangles. The cut depends on the vertex numbers only, so that cells of neighbor columns always match. The wall vertices lie on the exact geometry: on the circle, on the sides of the rectangle and on the box sides. The markers are made again on the final mesh from the true geometry.
 
-At a convex corner of a plane wall, for example a rectangle or the meeting of 2 box sides, the columns form a mitre. The corner column has the length of the square root of 2 times the thickness, and the layers form a fan around the corner. The thickness of the 2 records must be the same where 2 walls meet at a vertex. A corner where one of the walls is a circle is an error.
+At a convex corner of a plane wall, for example a rectangle or the meeting of 2 box sides, the columns form a mitre. The corner column has the length of the square root of 2 times the thickness, and the layers form a fan around the corner. In 3-D this holds at the edges of a box, of the step and of a box obstacle. A corner of 3 walls has a column of the square root of 3 times the thickness. The thickness of the 2 records must be the same where 2 walls meet at a vertex. A corner where one of the walls is a circle is an error.
+
+In 3-D each triangle of the layer top is the base of a prism. The writer cuts each prism into 3 tetrahedra. The cut depends on the column numbers only, so neighbor prisms always match. The column number is the same for the 2 images of a vertex on opposite periodic sides. Therefore the faces of the 2 periodic sides still match, and the file has the face pairs and the cell pairs as before. A prism with 2 columns that start in the same corner point gives a tetrahedron with a repeated vertex. The writer drops it.
+
+On a sphere, the mesher puts some vertices on the flat facets of its polyhedron. These vertices lie inside the sphere. Their columns end on the true sphere and are shorter than the thickness, so the first layer there is thinner than `first_height`. The columns on plane walls have exactly the thickness, except at corners. `layer_max_column_ratio` is the longest column divided by the thickness. `layer_min_volume_ratio` shows the effect of short columns on the cells.
 
 The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
 
@@ -492,7 +496,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3740 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3913 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery

@@ -2782,6 +2782,150 @@ function layer_split_quads_2d_kernel(nEdges, nLayers, edgeCols, colIds, colNum, 
     return nothing
 end
 
+# layer_split_prisms_3d_kernel(nFaces, nLayers, faceCols, colIds, colNum, tets, tetLayer)
+#
+# Cut each prism of a 3-D layer into 3 tetrahedra. The layer k of a top
+# face lies between the points k - 1 and k of its 3 columns. The kernel
+# sorts the 3 columns by their numbers, from a to c. The tetrahedra are
+# (a0, b0, c0, c1), (a0, b0, b1, c1) and (a0, a1, b1, c1). The index 0
+# is the wall-side point and the index 1 is the top-side point. Each
+# quadrilateral side has the diagonal from the wall-side point of the
+# column with the lower number to the top-side point of the other one.
+# This rule depends on the column numbers only, so the prisms that share
+# a side always agree. A prism with equal wall-side points gives
+# tetrahedra with a repeated vertex. The caller removes them.
+#
+# nFaces: number of top faces
+# nLayers: number of layers
+# faceCols: nFaces-by-3 column numbers of the 3 vertices
+# colIds: array with one row for each column. Entry k + 1 is the vertex number of the point k
+# colNum: for each column, the number that sets the diagonals
+# tets: 3 * nFaces * nLayers-by-4 output array of vertex numbers
+# tetLayer: length 3 * nFaces * nLayers output array of layer numbers
+function layer_split_prisms_3d_kernel(nFaces, nLayers, faceCols, colIds, colNum, tets, tetLayer)
+    for idx = 1:nFaces * nLayers
+        f = div(idx - 1, nLayers) + 1
+        k = mod(idx - 1, nLayers) + 1
+        ca = faceCols[f, 1]
+        cb = faceCols[f, 2]
+        cc = faceCols[f, 3]
+        # sort the 3 columns by number with 3 compare-and-swap steps
+        if colNum[ca] > colNum[cb]
+            ct = ca
+            ca = cb
+            cb = ct
+        end
+        if colNum[cb] > colNum[cc]
+            ct = cb
+            cb = cc
+            cc = ct
+        end
+        if colNum[ca] > colNum[cb]
+            ct = ca
+            ca = cb
+            cb = ct
+        end
+        a0 = colIds[ca, k]
+        a1 = colIds[ca, k + 1]
+        b0 = colIds[cb, k]
+        b1 = colIds[cb, k + 1]
+        c0 = colIds[cc, k]
+        c1 = colIds[cc, k + 1]
+        t1 = 3 * idx - 2
+        t2 = 3 * idx - 1
+        t3 = 3 * idx
+        tets[t1, 1] = a0; tets[t1, 2] = b0; tets[t1, 3] = c0; tets[t1, 4] = c1
+        tets[t2, 1] = a0; tets[t2, 2] = b0; tets[t2, 3] = b1; tets[t2, 4] = c1
+        tets[t3, 1] = a0; tets[t3, 2] = a1; tets[t3, 3] = b1; tets[t3, 4] = c1
+        tetLayer[t1] = k
+        tetLayer[t2] = k
+        tetLayer[t3] = k
+    end
+    return nothing
+end
+
+# point_markers_3d_domain_kernel(pts, n, Lx, Ly, Lz, tol, obsKind, obsCx, obsCy,
+#                                obsCz, obsHx, obsHy, obsHz, nObs, stepL, stepH, ptMk)
+#
+# Set the marker of each vertex from its coordinates. The markers are
+# 1 xmin, 2 xmax, 3 ymin, 4 ymax, 5 zmin, 6 zmax, 7 step floor and 8 step
+# face. Obstacle number i, counted from 0, has the marker 100 + i. An
+# interior vertex gets 0. Each write replaces the earlier one, and the
+# writes go from the highest marker to the lowest. The lowest marker wins
+# at a shared vertex. A step wins over an obstacle, and a box side wins
+# over a step. The step block spans the full width along z.
+#
+# pts: vertex array with x, y, z in the columns 1 to 3
+# n: number of vertices
+# Lx: box length along x
+# Ly: box length along y
+# Lz: box length along z
+# tol: distance below which a vertex lies on a boundary
+# obsKind: 1 means sphere. 2 means box.
+# obsCx: x coordinate of each obstacle center
+# obsCy: y coordinate of each obstacle center
+# obsCz: z coordinate of each obstacle center
+# obsHx: radius of a sphere, or half the x extent of a box
+# obsHy: radius of a sphere, or half the y extent of a box
+# obsHz: radius of a sphere, or half the z extent of a box
+# nObs: number of obstacles
+# stepL: length of the step block along x, or 0 for a domain without step
+# stepH: height of the step block along y
+# ptMk: length-n output array
+function point_markers_3d_domain_kernel(pts, n, Lx, Ly, Lz, tol, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz, nObs, stepL, stepH, ptMk)
+    for v = 1:n
+        x = pts[v, 1]
+        y = pts[v, 2]
+        z = pts[v, 3]
+        mk = 0
+        # Obstacles first. The highest obstacle number goes first. This
+        # loop carries a value, because the last write wins.
+        for k = 1:nObs
+            i = nObs - k + 1
+            dx = x - obsCx[i]
+            dy = y - obsCy[i]
+            dz = z - obsCz[i]
+            val = abs(sqrt(dx * dx + dy * dy + dz * dz) - obsHx[i])
+            if obsKind[i] == 2
+                val = abs(max(abs(dx) - obsHx[i], max(abs(dy) - obsHy[i], abs(dz) - obsHz[i])))
+            end
+            if val < tol
+                mk = 99 + i
+            end
+        end
+        # The step after the obstacles. The face (8) goes before the floor (7).
+        if stepL > 0.0
+            if abs(x - stepL) < tol && y < stepH + tol
+                mk = 8
+            end
+            if abs(y - stepH) < tol && x < stepL + tol
+                mk = 7
+            end
+        end
+        # Box sides last. Marker 1 is the last write, so it wins.
+        if abs(z - Lz) < tol
+            mk = 6
+        end
+        if abs(z) < tol
+            mk = 5
+        end
+        if abs(y - Ly) < tol
+            mk = 4
+        end
+        if abs(y) < tol
+            mk = 3
+        end
+        if abs(x - Lx) < tol
+            mk = 2
+        end
+        if abs(x) < tol
+            mk = 1
+        end
+        ptMk[v] = mk
+    end
+    return nothing
+end
+
 # =====================================================================
 # end of computing kernels
 # =====================================================================
@@ -7532,12 +7676,16 @@ end
 # mask of the walls that have a layer top through each vertex. Return also
 # the foot of the column of each vertex. A Bool for each vertex tells if
 # it is a top vertex. A vertex is on the top of a wall when its distance
-# to the wall is the thickness T. The distance of a plane piece and of a
-# box is the largest coordinate difference to the foot. This gives the
-# mitre corners. The distance of a sphere is the Euclidean distance. A
+# to the wall is the thickness T. A vertex is on the top of a plane piece
+# when it is T above the plane. It may lie beyond the end of the piece by
+# at most T. This gives the mitre corners and the fans. The distance of a box
+# is the largest coordinate difference to the foot. The distance of a
+# sphere is the Euclidean distance. A
 # vertex on the tops of two or three plane pieces is a mitre vertex.
-# Its foot is the point where the planes meet.
-function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64)
+# Its foot is the point where the planes meet. The argument ptMk is the
+# marker array of the vertices, or nothing. With it, a sphere has the
+# top vertices that carry its marker. The 3-D mesher needs this rule.
+function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk = nothing)
     n = size(pts, 1)
     nW = length(walls)
     mask = falses(n, nW)
@@ -7552,8 +7700,19 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64)
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
         for i in 1:n
-            if w.kind == :sphere
+            if w.kind == :sphere && ptMk !== nothing
+                # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
+                mask[i, j] = ptMk[i] == w.marker
+            elseif w.kind == :sphere
                 mask[i, j] = abs(dist[i] - w.T) < tol
+            elseif w.kind == :plane
+                # The vertex is on the top when it is T above the plane. It may lie beyond the
+                # end of the piece by at most T. That part is the fan of a corner.
+                over = 0.0
+                for a in 1:dim
+                    a == w.axis || (over = max(over, abs(pts[i, a] - feetW[j][i, a])))
+                end
+                mask[i, j] = abs(abs(pts[i, w.axis] - w.coord) - w.T) < tol && over < w.T + tol
             else
                 dMax = 0.0
                 for a in 1:dim
@@ -7957,10 +8116,216 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
                            cfg["box_length"], info, :given, (), step)
 end
 
+# Return the number of the periodic class of each top vertex. Two
+# vertices that lie on opposite periodic sides at the same place have the
+# same class. The class number is the lowest column number of the class.
+# The diagonals of the layers use this number. Then the cut of a side face
+# on one periodic side matches the cut on the other side.
+function _layer_periodic_classes(ptsTop::Matrix{Float64}, per, low::Vector{Float64}, high::Vector{Float64}, scale::Float64)
+    n = size(ptsTop, 1)
+    q = 1.0e-9 * scale
+    seen = Dict{NTuple{3,Int},Int}()
+    cls = zeros(Int, n)
+    for j in 1:n
+        key = (0, 0, 0)
+        c = zeros(Int, 3)
+        for a in 1:3
+            x = ptsTop[j, a]
+            # A vertex on the high periodic side has the class of the low side.
+            a <= length(per) && per[a] && abs(x - high[a]) < q && (x = low[a])
+            c[a] = round(Int, x / q)
+        end
+        key = (c[1], c[2], c[3])
+        cls[j] = get!(seen, key, j)
+    end
+    return cls
+end
+
+# Build one tetrahedral mesh of a box with boundary layers. The mesher
+# makes the reduced domain. The layers fill the space between its
+# boundary and the walls. See the comment at the top of the section on
+# boundary layers.
+function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
+    per = cfg["periodic"]
+    obstacles = cfg["obstacles"]
+    opts = cfg["mesh_options"]
+    step = cfg["step"]
+    recs = cfg["boundary_layers"]
+    walls0 = _layer_walls(cfg, recs, 3)
+    red = _layer_reduced_domain(cfg, recs, walls0, 3)
+    hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : red.hBody
+    try
+        _validate_obstacles3(logBuf, red.obstacles, red.box, hObs, red.step)
+    catch e
+        e isa ErrorException || rethrow()
+        error("boundary_layers: the reduced domain is not valid. " * e.msg)
+    end
+    nObs = length(obstacles)
+    obsKind = zeros(Int, nObs)
+    obsCx = zeros(Float64, nObs); obsCy = zeros(Float64, nObs); obsCz = zeros(Float64, nObs)
+    obsHx = zeros(Float64, nObs); obsHy = zeros(Float64, nObs); obsHz = zeros(Float64, nObs)
+    for (i, obs) in enumerate(red.obstacles)
+        obsCx[i], obsCy[i], obsCz[i] = obs["center"]
+        if obs["shape"] == "sphere"
+            obsKind[i] = 1
+            obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]; obsHz[i] = obs["radius"]
+        else
+            obsKind[i] = 2
+            obsHx[i], obsHy[i], obsHz[i] = obs["half_extents"]
+        end
+    end
+    _log(logBuf, "  boundary layers: reduced box $(round.(collect(red.box), sigdigits = 8)), shift $(round.(red.shift, sigdigits = 8))")
+    ptsR0, cellsR, edgesR, c2eR, ptMkR, infoR = _triangulate_domain3(logBuf,
+        red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
+        opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
+        opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height)
+    nR = size(ptsR0, 1)
+    ptsR = zeros(Float64, nR, 3)
+    for a in 1:3
+        ptsR[:, a] = ptsR0[:, a] .+ red.shift[a]
+    end
+    _log(logBuf, "  tetra: reduced mesh has $(nR) vertices, $(size(cellsR, 1)) cells")
+
+    # The mesher moves the box and the step by a tiny amount to its lattice.
+    # The true geometry follows the mesh, so the walls are exact for it.
+    lowT = red.shift
+    highT = zeros(Float64, 3)
+    for w in walls0
+        if 1 <= w.marker <= 6
+            axis, high = _side_axis_high(3, w.marker)
+            high && (highT[axis] = w.T)
+        end
+    end
+    floorMk, faceMk = _step_markers(3)
+    tFloor = 0.0
+    tFace = 0.0
+    for w in walls0
+        w.marker == floorMk && (tFloor = w.T)
+        w.marker == faceMk && (tFace = w.T)
+    end
+    boxQ = Tuple(collect(infoR.boxSize) .+ lowT .+ highT)
+    stepQ = nothing
+    if step !== nothing
+        stepQ = (length = infoR.step.length + lowT[1] - tFace, height = infoR.step.height + lowT[2] - tFloor)
+    end
+    cfgQ = copy(cfg)
+    cfgQ["box_length"] = boxQ
+    cfgQ["step"] = stepQ
+    walls = _layer_walls(cfgQ, recs, 3)
+
+    # The boundary of the reduced mesh.
+    faceVR, faceCR = _boundary_faces3(cellsR, ptsR)
+    bV = sort(unique(vec(faceVR)))
+    scale = maximum(boxQ)
+    tol = 1.0e-9 * scale
+    mask, feet, isTop = _layer_feet(ptsR[bV, :], walls, 3, tol, ptMkR[bV])
+    topV = bV[isTop]
+    topMask = mask[isTop, :]
+    topFeet = feet[isTop, :]
+    for (j, w) in enumerate(walls)
+        any(@view topMask[:, j]) ||
+            error("boundary_layers: the wall $(w.marker) has no layer top in the reduced mesh. Check the thickness against the size of the box and of the bodies.")
+    end
+    nTop = length(topV)
+    recOf = [walls[findfirst(@view topMask[j, :])].rec for j in 1:nTop]
+    topIndex = zeros(Int, nR)
+    for (j, v) in enumerate(topV)
+        topIndex[v] = j
+    end
+    ptsAll, colIds = _layer_number_columns(ptsR, topV, topFeet, recOf, recs, 3, scale)
+
+    # The columns: the longest column against the thickness.
+    colLen = zeros(Float64, nTop)
+    for j in 1:nTop
+        d = 0.0
+        for a in 1:3
+            d += (ptsR[topV[j], a] - topFeet[j, a])^2
+        end
+        colLen[j] = sqrt(d)
+    end
+    maxColRatio = maximum(colLen[j] / recs[recOf[j]].thickness for j in 1:nTop)
+
+    # The column numbers for the diagonals. They do not change across a periodic side.
+    cls = _layer_periodic_classes(ptsR[topV, :], per, lowT, collect(infoR.boxSize) .+ lowT, scale)
+
+    # The top faces of the reduced mesh that lie on a wall, grouped by record.
+    rows = Vector{NTuple{3,Int}}()
+    topFaceRec = Int[]
+    for f in 1:size(faceVR, 1)
+        u, v, w = faceVR[f, 1], faceVR[f, 2], faceVR[f, 3]
+        (topIndex[u] > 0 && topIndex[v] > 0 && topIndex[w] > 0) || continue
+        ju, jv, jw = topIndex[u], topIndex[v], topIndex[w]
+        shared = findfirst(@view(topMask[ju, :]) .& @view(topMask[jv, :]) .& @view(topMask[jw, :]))
+        shared === nothing && continue
+        push!(rows, (ju, jv, jw))
+        push!(topFaceRec, walls[shared].rec)
+    end
+    topFaceCols = zeros(Int, length(rows), 3)
+    for (r, p) in enumerate(rows)
+        topFaceCols[r, 1] = p[1]; topFaceCols[r, 2] = p[2]; topFaceCols[r, 3] = p[3]
+    end
+    tetsAll = Matrix{Int}(undef, 0, 4)
+    layerAll = Int[]
+    for (ri, rec) in enumerate(recs)
+        sel = findall(==(ri), topFaceRec)
+        isempty(sel) && continue
+        N = rec.nLayers
+        fc = topFaceCols[sel, :]
+        tets = zeros(Int, 3 * length(sel) * N, 4)
+        tetLayer = zeros(Int, 3 * length(sel) * N)
+        layer_split_prisms_3d_kernel(length(sel), N, fc, colIds, cls, tets, tetLayer)
+        # A tetrahedron with a repeated vertex has no volume. It comes from a prism with equal wall-side points.
+        keep = [length(unique(@view tets[t, :])) == 4 for t in 1:size(tets, 1)]
+        tetsAll = vcat(tetsAll, tets[keep, :])
+        append!(layerAll, tetLayer[keep])
+    end
+    nLayerCells = size(tetsAll, 1)
+    meas = zeros(Float64, nLayerCells)
+    signed_measure_3d_kernel(tetsAll, ptsAll, nLayerCells, meas)
+    fix_orientation_kernel(meas, nLayerCells, 4, tetsAll)
+    cells = vcat(cellsR, tetsAll)
+    cellLayer = vcat(zeros(Int32, size(cellsR, 1)), Int32.(layerAll))
+    nCells = size(cells, 1)
+    nPts = size(ptsAll, 1)
+    _log(logBuf, "  boundary layers: $(nTop) columns, $(nLayerCells) layer cells, longest column $(round(maxColRatio, sigdigits = 5)) times the thickness")
+    for (ri, rec) in enumerate(recs)
+        _log(logBuf, "  boundary layers record $ri: walls $(rec.walls), first height $(rec.firstHeight), growth $(round(rec.growth, sigdigits = 8)), " *
+             "$(rec.nLayers) layers, thickness $(round(rec.thickness, sigdigits = 8))")
+        if rec.growth != rec.growthGiven
+            _log(logBuf, "    the growth changed from $(rec.growthGiven) to fill the thickness with $(rec.nLayers) layers")
+        end
+    end
+
+    # Edges and markers of the final mesh. The markers use the true box, bodies and step.
+    edges, c2e = _build_edge_registry(cells, 3)
+    kindT = zeros(Int, nObs); cxT = zeros(nObs); cyT = zeros(nObs); czT = zeros(nObs)
+    hxT = zeros(nObs); hyT = zeros(nObs); hzT = zeros(nObs)
+    obstacleMeta = NamedTuple[]
+    for (i, obs) in enumerate(obstacles)
+        c = Float64.(obs["center"])
+        cxT[i], cyT[i], czT[i] = c
+        if obs["shape"] == "sphere"
+            kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]; hzT[i] = hxT[i]
+        else
+            kindT[i] = 2; hxT[i], hyT[i], hzT[i] = Float64.(obs["half_extents"])
+        end
+        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1)))
+    end
+    stepL = stepQ === nothing ? 0.0 : stepQ.length
+    stepH = stepQ === nothing ? 0.0 : stepQ.height
+    ptMk = zeros(Int32, nPts)
+    point_markers_3d_domain_kernel(ptsAll, nPts, boxQ[1], boxQ[2], boxQ[3], tol, kindT, cxT, cyT, czT, hxT, hyT, hzT, nObs, stepL, stepH, ptMk)
+    info = (nVertices = nPts, nCells = nCells, nEdges = size(edges, 1), boxSize = boxQ, step = stepQ,
+            sweepsDone = infoR.sweepsDone)
+    layers = (kind = "boundary_layers", records = recs, walls = walls, cellLayer = cellLayer,
+              maxColumnRatio = maxColRatio, nOuterCells = size(cellsR, 1))
+    return _builder_result(ptsAll, cells, ptMk, nothing, edges, c2e, obstacleMeta, boxQ, info, :none, (), stepQ, layers)
+end
+
 # Build one tetrahedral mesh of a box with obstacles from a config.
 function _build_tetra(logBuf::IOBuffer, cfg::Dict)
-    isempty(get(cfg, "boundary_layers", NamedTuple[])) ||
-        error("boundary_layers is not available for mesh_type='tetra' yet")
+    isempty(get(cfg, "boundary_layers", NamedTuple[])) || return _build_tetra_layers(logBuf, cfg)
     L = cfg["box_length"]
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
