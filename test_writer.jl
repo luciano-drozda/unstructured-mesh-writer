@@ -2884,6 +2884,26 @@ begin
                     check("$name: a 2-D mesh has no face pairs", isempty(m.perFacePairs))
                 end
             end
+            # Cell pairs: the cells that touch each other across a periodic side.
+            for (d, dn) in enumerate(("x", "y", "z")[1:dimC])
+                if !m.periodic[d]
+                    check("$name: axis $dn is not periodic, so it has no cell pairs", !haskey(m.perCellPairs, dn))
+                    continue
+                end
+                cp = m.perCellPairs[dn]
+                loc = dimC == 3 ? m.perFacePairs[dn] : m.perEdgePairs[dn]
+                loVerts(r) = dimC == 3 ? m.faceVerts[loc[r, 1], :] : m.edges[loc[r, 1], :]
+                hiVerts(r) = dimC == 3 ? m.faceVerts[loc[r, 2], :] : m.edges[loc[r, 2], :]
+                okC = size(cp, 1) == size(loc, 1)
+                for r in 1:size(cp, 1)
+                    okC &= all(v -> v in m.cells[cp[r, 1], :], loVerts(r)) && all(v -> v in m.cells[cp[r, 2], :], hiVerts(r))
+                end
+                check("$name: axis $dn: row r of the cell pairs holds the cells of row r of the " * (dimC == 3 ? "face" : "edge") * " pairs", okC)
+                check("$name: axis $dn: the cells are in the mesh", all(1 .<= cp .<= size(m.cells, 1)))
+                if dimC == 3
+                    check("$name: axis $dn: face_cell gives the cell pairs", cp == hcat(m.faceCell[loc[:, 1]], m.faceCell[loc[:, 2]]))
+                end
+            end
             # all_edge_pairs joins the edges that map onto each other over several axes.
             nAxes = count(m.periodic)
             if nAxes == 0

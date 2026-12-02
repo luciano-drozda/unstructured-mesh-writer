@@ -7747,6 +7747,34 @@ function _periodic_edge_face_pairs(logBuf::IOBuffer, nPts::Int, edges::Matrix{In
     return edgePairs, facePairs
 end
 
+# Find the pairs of cells that touch each other across a periodic side. A
+# row of the result for an axis belongs to the same row of the face pairs
+# (3-D) or of the edge pairs (2-D). It holds the cell of the low side face
+# or edge, then the cell of the high side one. Every number is 0-based. The
+# argument faceCell holds the cell of each boundary face of a 3-D mesh.
+# The argument c2e is the 0-based cell-to-edge array. A 2-D mesh takes the
+# cell of a boundary edge from it, because a boundary edge is in one cell.
+function _periodic_cell_pairs(dim::Int, nEdges::Int, c2e::Matrix{Int}, faceCell::Vector{Int},
+                              edgePairs::Dict{String,Matrix{Int}}, facePairs::Dict{String,Matrix{Int}})
+    cellPairs = Dict{String,Matrix{Int}}()
+    if dim == 3
+        for (dname, fp) in facePairs
+            cellPairs[dname] = isempty(fp) ? zeros(Int, 0, 2) : hcat(faceCell[fp[:, 1] .+ 1], faceCell[fp[:, 2] .+ 1])
+        end
+    else
+        edgeCell = fill(-1, nEdges)
+        if any(!isempty, values(edgePairs))
+            for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+                edgeCell[c2e[c, k] + 1] = c - 1
+            end
+        end
+        for (dname, ep) in edgePairs
+            cellPairs[dname] = isempty(ep) ? zeros(Int, 0, 2) : hcat(edgeCell[ep[:, 1] .+ 1], edgeCell[ep[:, 2] .+ 1])
+        end
+    end
+    return cellPairs
+end
+
 function _enforce_periodicity_vertex_field(vertexField::Vector{Float64}, perPairs::Dict{String,Matrix{Int}})
     groups = _periodic_groups(perPairs)
     isempty(groups) && return vertexField
@@ -7824,6 +7852,8 @@ end
 # allPairs: all pairs, (nPairs, 2).
 # perEdgePairs and allEdgePairs: the same for the edges (rows of edges).
 # perFacePairs: a Dict from x, y, z to pairs of rows of faceVerts (3-D only).
+# perCellPairs: a Dict from x, y, z to pairs of cells. Row r is the pair of
+# cells of row r of perFacePairs (3-D) or of perEdgePairs (2-D).
 # obstacles: a list of NamedTuples.
 # hierarchy: nothing, or the fields level, nLevels, refinement, boundary,
 # childrenPerCell, vertexParents and cellParent. The last two are nothing
@@ -7859,9 +7889,11 @@ function load_mesh(path::AbstractString)
         allPairs = haskey(p, "all_pairs") ? Int.(rd(p, "all_pairs")) .+ 1 : zeros(Int, 0, 2)
         perEdgePairs = Dict{String,Matrix{Int}}()
         perFacePairs = Dict{String,Matrix{Int}}()
+        perCellPairs = Dict{String,Matrix{Int}}()
         for d in _dirs()[1:dim]
             haskey(p, "$(d)_edge_pairs") && (perEdgePairs[d] = Int.(rd(p, "$(d)_edge_pairs")) .+ 1)
             haskey(p, "$(d)_face_pairs") && (perFacePairs[d] = Int.(rd(p, "$(d)_face_pairs")) .+ 1)
+            haskey(p, "$(d)_cell_pairs") && (perCellPairs[d] = Int.(rd(p, "$(d)_cell_pairs")) .+ 1)
         end
         allEdgePairs = haskey(p, "all_edge_pairs") ? Int.(rd(p, "all_edge_pairs")) .+ 1 : zeros(Int, 0, 2)
         faceVerts = haskey(f, "boundary/face_vertices") ? Int.(rd(f["boundary"], "face_vertices")) .+ 1 : nothing
@@ -7903,6 +7935,7 @@ function load_mesh(path::AbstractString)
                 faceVerts = faceVerts, faceCell = faceCell, faceMk = faceMk,
                 periodic = periodic, perPairs = perPairs, allPairs = allPairs,
                 perEdgePairs = perEdgePairs, allEdgePairs = allEdgePairs, perFacePairs = perFacePairs,
+                perCellPairs = perCellPairs,
                 obstacles = obstacles,
                 hierarchy = hierarchy, step = step)
     end
@@ -8043,6 +8076,9 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
             _write_ds(p, "all_edge_pairs", topo.allEdgePairs)
             for (dname, arr) in topo.facePairs
                 _write_ds(p, "$(dname)_face_pairs", arr)
+            end
+            for (dname, arr) in topo.cellPairs
+                _write_ds(p, "$(dname)_cell_pairs", arr)
             end
         end
 
@@ -8315,6 +8351,7 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
     _log(logBuf, "Pairing the edges and the faces of the periodic sides …")
     edgePairs, facePairs = _periodic_edge_face_pairs(logBuf, nPts, edgesOut, faceVertsOut, perPairs)
     allEdgePairs = _all_periodic_pairs(edgePairs)
+    cellPairs = _periodic_cell_pairs(dim, size(edges, 1), c2e, faceCellOut, edgePairs, facePairs)
 
     hdf5Path = stem * ".h5"
     xdmfPath = stem * ".xdmf"
@@ -8322,7 +8359,8 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
                v2cOff, v2cIdx, ptMk, edgeMk, quality, per, perPairs, allPairs, box, dim,
                res.obstacles, hier, res.step,
                (faceVerts = faceVertsOut, faceCell = faceCellOut, faceMk = faceMk,
-                edgePairs = edgePairs, allEdgePairs = allEdgePairs, facePairs = facePairs))
+                edgePairs = edgePairs, allEdgePairs = allEdgePairs, facePairs = facePairs,
+                cellPairs = cellPairs))
     write_xdmf(logBuf, xdmfPath, hdf5Path, nPts, nCells, size(edges, 1), dim, mt)
 
     terminalText = String(take!(logBuf))

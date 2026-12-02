@@ -112,3 +112,7 @@ cells with no marked vertex would be faster, but a vertex with a wrong marker wo
 Tests: 134 new checks (face set against an independent count, outward normals, closed surface, areas of the sides, the step
 and a box obstacle, edge and face pairs for 5 periodic meshes, the warning for an edge with no image). The regression
 against the reference outputs now accepts datasets that only the new file has. The old datasets stay bit-identical.
+
+Periodic cell pairs (v0.0.45): a 3-D mesh takes the cells from `face_cell` of the face pairs. A 2-D mesh makes an array of the
+cell of each edge from `cell_to_edge`, and only when an axis is periodic. The cost is below 1 ms for the meshes of the tests.
+The tests have 41 more checks, 3530 in total.

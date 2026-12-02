@@ -103,6 +103,7 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 | `periodicity/*_pairs`, `all_pairs` | (nPairs, 2) | Periodic vertex pairs; only for periodic axes. |
 | `periodicity/*_edge_pairs`, `all_edge_pairs` | (nPairs, 2) | Periodic edge pairs: rows of `vertex_to_vertex`. |
 | `periodicity/*_face_pairs` | (nPairs, 2) | 3-D only. Periodic face pairs: rows of `boundary/face_vertices`. |
+| `periodicity/*_cell_pairs` | (nPairs, 2) | Periodic cell pairs: the cells that touch across a periodic side. Row r belongs to row r of `*_face_pairs` (3-D) or `*_edge_pairs` (2-D). |
 
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
 `box_length`, `n_vertices`, `n_cells`, `n_edges` and, in 3-D, `n_boundary_faces`.
@@ -129,9 +130,10 @@ A periodic axis does not wrap the mesh. The low side and the high side keep thei
 - `<axis>_pairs`: the vertex pairs (low side, high side).
 - `<axis>_edge_pairs`: the edge pairs (low side, high side). The numbers are rows of `vertex_to_vertex`. An edge lies on a side when both of its vertices lie on it. The vertices of its image are the partners of its vertices.
 - `<axis>_face_pairs` (3-D): the pairs of boundary faces (low side, high side). The numbers are rows of `boundary/face_vertices`. The two outward normals are opposite.
+- `<axis>_cell_pairs`: the cells that touch each other across the periodic side (cell of the low side, cell of the high side). Row r of this list belongs to row r of `<axis>_face_pairs` in 3-D, or of `<axis>_edge_pairs` in 2-D, and holds the cell of each face or edge. A boundary face or edge is in exactly one cell, so the pairing is unambiguous. A cell can appear in several rows, for example a cell at the corner of a mesh that is periodic along two axes (one row for each axis).
 - `all_pairs` and `all_edge_pairs`: every pair inside a group of vertices (or edges) that map onto each other over one or more axes. A corner of a mesh that is periodic along x and y gives a group of 4 vertices and 6 pairs. A 3-D mesh that is periodic along all axes has 8 vertices at a corner.
 
-The writer finds the pairs from the coordinates and logs a `[warn]` line when a vertex, an edge or a face has no image. A mesh that comes from `Writer` has none. In 2-D the edge pairs are the pairs of boundary faces. The dataset of a pair list is absent when it has no rows.
+The writer finds the pairs from the coordinates and logs a `[warn]` line when a vertex, an edge or a face has no image. A mesh that comes from `Writer` has none. In 2-D the edge pairs are the pairs of boundary faces. The dataset of a pair list is absent when it has no rows. Cells that touch over two axes at an edge or a vertex (a diagonal neighbor) are not listed. Neighbors inside the mesh are not stored as a list: in 2-D, two cells that hold the same row of `cell_to_edge` are neighbors.
 `vertex_vol` holds the total of a group at every member of it.
 
 Quality attributes (floats, angles in degrees; `Writer` computes them and logs them):
@@ -184,7 +186,7 @@ meas = zeros(size(m.cells, 1))
 signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 ```
 
-The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
+The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `perCellPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
 The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1. A file of an older writer has no face table and no edge or face pairs, and `load_mesh` gives `nothing` and empty dictionaries for them.
 
 ## Mesh hierarchies (`Writer`)
@@ -422,7 +424,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3489 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3530 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
