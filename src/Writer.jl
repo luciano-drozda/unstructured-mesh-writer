@@ -134,7 +134,8 @@ Keys in hierarchy (a mesh hierarchy for geometric multigrid):
     max_cells           Limit on the cells of the finest level. The
                         writer stops with an error before it refines
                         when the estimate is above the limit.
-                        Default: 2000000.
+                        The estimate of the peak memory must also fit in
+                        the memory of the machine. Default: 100000000.
     first_height_at     Only with boundary_layers. The value finest holds
                         the first_height of the config at the finest
                         level. Level 0 gets 2^(levels - 1) times that
@@ -3301,6 +3302,9 @@ function _build_edge_registry(cells::Matrix{Int}, dim::Int)
     m = nLocal * nC
     mask = 0xffffffff
     nV = m == 0 ? 0 : maximum(cells)
+    # The keys pack a vertex number below 2^31 and a position below 2^32 in one integer.
+    nV < 2^31 || error("the mesh has $nV vertices. The edge keys allow fewer than 2^31 vertices")
+    m < 2^32 || error("the mesh has $nC cells. The edge keys allow fewer than $(2^32 ÷ nLocal) cells")
     # Count the pairs of each bucket, then find the first slot of each bucket.
     # The loops run over the columns of cells, which is the fast order for
     # a column-major matrix. Two passes (count, then fill) need no array
@@ -8026,6 +8030,7 @@ end
 # a face (an edge in 2-D). The ratio is the smaller measure over the larger.
 function _layer_min_volume_ratio(cells::Matrix{Int}, vol::Vector{Float64}, inner::Vector{Int}, dim::Int)
     nf = dim + 1
+    isempty(inner) || maximum(inner) < 2^31 || error("the layer quality needs fewer than 2^31 cells")
     keys = UInt128[]
     owner = Int32[]
     sizehint!(keys, nf * length(inner))
@@ -8637,6 +8642,8 @@ end
 function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
     nC = size(cells, 1)
     nV = nC == 0 ? 0 : maximum(cells)
+    # The face keys pack two vertex numbers in one integer, each below 2^31.
+    nV < 2^31 || error("the mesh has $nV vertices. The face keys allow fewer than 2^31 vertices")
     start = zeros(Int, nV + 1)
     for f in 1:4
         fv = _face3(f)
@@ -8876,8 +8883,9 @@ function _resolve_hierarchy_options(raw)
         error("hierarchy['boundary'] 'projected' is not available yet. Use 'frozen'.")
     end
     boundary == "frozen" || error("hierarchy['boundary'] must be 'frozen', got $(repr(boundary))")
-    maxCells = get(raw, "max_cells", 2000000)
+    maxCells = get(raw, "max_cells", 100000000)
     (whole(maxCells) && maxCells >= 1) || error("hierarchy['max_cells'] must be a whole number, 1 or more, got $(repr(maxCells))")
+    maxCells <= 2^31 - 1 || error("hierarchy['max_cells'] must be below 2^31, got $maxCells. The indices of the cells have 32 bits in some arrays.")
     firstAt = get(raw, "first_height_at", "finest")
     firstAt in ("finest", "coarsest") || error("hierarchy['first_height_at'] must be 'finest' or 'coarsest', got $(repr(firstAt))")
     return (levels = Int(levels), boundary = String(boundary), maxCells = Int(maxCells), firstHeightAt = String(firstAt),
@@ -9242,6 +9250,24 @@ end
 # hdf5_deflate of the config. 0 gives no compression.
 const _H5_DEFLATE = Ref(2)
 
+# The largest chunk of a dataset in bytes. The tests set it to a small value.
+const _H5_CHUNK_BYTES = Ref(2^28)
+
+# Return the chunk dimensions of a dataset. HDF5 allows less than 4 GiB in
+# a chunk. A chunk of 256 MiB or less is also fast to compress. A small
+# dataset is one chunk. A large one is cut along its last Julia axis,
+# which is the first axis of the HDF5 dataset. The argument dims is the
+# size of the Julia array and elBytes is the size of one number. The
+# argument maxBytes is the largest chunk.
+function _chunk_dims(dims::Tuple, elBytes::Int, maxBytes::Int = _H5_CHUNK_BYTES[])
+    rowBytes = elBytes
+    for k in 1:length(dims) - 1
+        rowBytes *= dims[k]
+    end
+    rows = max(1, min(dims[end], div(maxBytes, rowBytes)))
+    return (dims[1:end - 1]..., rows)
+end
+
 # Write one dataset. Skip an empty array.
 function _write_ds(loc, name::AbstractString, data)
     length(data) == 0 && return
@@ -9256,7 +9282,8 @@ function _write_ds(loc, name::AbstractString, data)
     else
         # The shuffle filter, then deflate. Shuffle puts the bytes of equal
         # weight together, so deflate packs the data better and not slower.
-        d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = size(out), shuffle = (), deflate = level)
+        d = create_dataset(loc, name, datatype(out), dataspace(out); chunk = _chunk_dims(size(out), sizeof(eltype(out))),
+                           shuffle = (), deflate = level)
     end
     write(d, out)
 end
@@ -9718,6 +9745,28 @@ function _layers_after_refinement(L, cellParent::Vector{Int})
     return merge(L, (records = recs, cellLayer = cl, nOuterCells = count(==(0), cl)))
 end
 
+# Return the estimate of the peak memory in bytes for a hierarchy with
+# nFinest cells at the finest level. The figures come from
+# tools/measure_large.jl. The peak memory was about 700 bytes for each
+# triangle and about 1000 bytes for each tetrahedron. It was above the
+# 0.5 GiB at the start of Julia. The estimate adds 10 to 15 percent.
+function _memory_estimate(dim::Int, nFinest::Float64)
+    perCell = dim == 2 ? 800.0 : 1150.0
+    return 0.5 * 2.0^30 + nFinest * perCell
+end
+
+# Log the estimate of the peak memory of a hierarchy. Stop with an error
+# when the estimate is above the memory of the machine. Warn when it is
+# above half of it. The argument have is the memory of the machine in bytes.
+function _check_hierarchy_memory(logBuf::IOBuffer, dim::Int, nFinest::Float64, have::Float64)
+    need = _memory_estimate(dim, nFinest)
+    gib(x) = round(x / 2.0^30, digits = 1)
+    _log(logBuf, "hierarchy: the finest level has about $(round(Int, nFinest)) cells. The estimate of the peak memory is $(gib(need)) GiB. The machine has $(gib(have)) GiB.")
+    need > have && error("hierarchy: the estimate of the peak memory is $(gib(need)) GiB. The machine has $(gib(have)) GiB. Use fewer levels or a coarser mesh.")
+    need > 0.5 * have && _log(logBuf, "  [warn] hierarchy: the estimate is more than half of the machine memory.")
+    return nothing
+end
+
 # Write the levels of a hierarchy. Level 0 is the mesh of the builder.
 # Each next level is the red refinement of the one before. The files are
 # stem_L0, stem_L1, and so on. The function stops with an error before
@@ -9735,6 +9784,7 @@ function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::
               "The limit max_cells is $(H.maxCells). The coarsest mesh has $nCoarse cells. " *
               "Use fewer levels, a coarser mesh, or a larger max_cells.")
     end
+    _check_hierarchy_memory(logBuf, dim, estimate, Float64(Sys.total_memory()))
 
     # Level 0 needs the edge array and the edge markers before it refines.
     if res.edges === nothing

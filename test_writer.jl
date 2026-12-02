@@ -3281,6 +3281,65 @@ begin
         end
     end
 
+    println("Large mesh limits")
+    let
+        # Chunks: a small dataset is one chunk. A large one is cut along the last Julia axis.
+        check("chunks: a small dataset is one chunk", W._chunk_dims((3, 10), 8) == (3, 10))
+        c1 = W._chunk_dims((3, 200_000_000), 8)
+        check("chunks: a large matrix is cut into chunks of at most 256 MiB", c1[1] == 3 && c1[2] < 200_000_000 && 3 * 8 * c1[2] <= 2^28 && 3 * 8 * (c1[2] + 1) > 2^28)
+        c2 = W._chunk_dims((1_000_000_000,), 8)
+        check("chunks: a long vector is cut into chunks of at most 256 MiB", length(c2) == 1 && 8 * c2[1] <= 2^28 && 8 * (c2[1] + 1) > 2^28)
+        c3 = W._chunk_dims((3, 4, 100_000_000), 8)
+        check("chunks: the cell vertex normals of 10^8 cells have chunks below 4 GiB", c3[1:2] == (3, 4) && 96 * c3[3] <= 2^28)
+        check("chunks: a row that is larger than the limit gives one row", W._chunk_dims((1000, 5), 8, 100) == (1000, 1))
+        okAll = true
+        for dims in ((7,), (2, 9), (3, 4, 50), (1, 1000), (5, 4, 3, 40)), maxB in (16, 100, 1000, 100000)
+            c = W._chunk_dims(dims, 8, maxB)
+            okAll = okAll && length(c) == length(dims) && all(c .<= dims) && all(>=(1), c) && (prod(c) * 8 <= maxB || c[end] == 1)
+        end
+        check("chunks: the chunk fits in the dataset and in the limit for many shapes", okAll)
+        # A dataset with several chunks reads back as written, with and without compression.
+        fileC = joinpath(dir, "chunks.h5")
+        for lvl in (0, 2, 9)
+            W._H5_DEFLATE[] = lvl
+            W._H5_CHUNK_BYTES[] = 400
+            data = reshape(collect(1.0:3000.0), 1000, 3)
+            ints = collect(1:5000)
+            HDF5.h5open(fileC, "w") do f
+                W._write_ds(f, "a", data)
+                W._write_ds(f, "b", ints)
+            end
+            back = HDF5.h5open(fileC, "r") do f
+                (W._read_ds(f, "a"), W._read_ds(f, "b"))
+            end
+            check("chunks: a dataset of several chunks reads back as written (deflate $lvl)", back[1] == data && back[2] == ints)
+        end
+        W._H5_CHUNK_BYTES[] = 2^28
+        W._H5_DEFLATE[] = 2
+        # 32-bit limits.
+        check("32-bit: the edge keys refuse a vertex number of 2^31 or more",
+              occursin("2^31 vertices", something(errmsg(() -> W._build_edge_registry([1 2 3 3_000_000_000], 3)), "")))
+        check("32-bit: the face keys refuse a vertex number of 2^31 or more",
+              occursin("2^31 vertices", something(errmsg(() -> W._boundary_faces3([1 2 3 3_000_000_000], zeros(0, 3))), "")))
+        ro = W._resolve_hierarchy_options
+        check("32-bit: max_cells of 2^31 is an error", occursin("2^31", something(errmsg(() -> ro(Dict("levels" => 2, "max_cells" => 2^31))), "")))
+        check("32-bit: max_cells of 2^31 - 1 is allowed", ro(Dict("levels" => 2, "max_cells" => 2^31 - 1)).maxCells == 2^31 - 1)
+        # Memory estimate.
+        gib = 2.0^30
+        check("memory: the estimate grows with the cells and is larger in 3-D",
+              W._memory_estimate(3, 1e6) > W._memory_estimate(3, 1e5) && W._memory_estimate(3, 1e6) > W._memory_estimate(2, 1e6))
+        check("memory: 10^8 tetrahedra need 100 to 150 GiB", 100 * gib < W._memory_estimate(3, 1e8) < 150 * gib)
+        check("memory: 10^8 triangles need 70 to 100 GiB", 70 * gib < W._memory_estimate(2, 1e8) < 100 * gib)
+        buf = IOBuffer()
+        W._check_hierarchy_memory(buf, 3, 1e6, 64 * gib)
+        txt = String(take!(buf))
+        check("memory: the log shows the cells, the estimate and the machine memory", occursin("1000000 cells", txt) && occursin("GiB", txt) && !occursin("[warn]", txt))
+        W._check_hierarchy_memory(buf, 3, 1e8, 200 * gib)
+        check("memory: more than half of the machine memory gives a warning", occursin("[warn]", String(take!(buf))))
+        check("memory: more than the machine memory is an error that names both",
+              occursin("Use fewer levels", something(errmsg(() -> W._check_hierarchy_memory(IOBuffer(), 3, 1e9, 100 * gib)), "")))
+    end
+
     println("Boundary faces and periodic pairs")
     let
         bfDir = joinpath(dir, "bface")
@@ -3876,7 +3935,7 @@ begin
     let
         ro = WCore._resolve_hierarchy_options
         check("hierarchy config: a good mapping gives the defaults",
-              ro(Dict("levels" => 4)) == (levels = 4, boundary = "frozen", maxCells = 2000000, firstHeightAt = "finest", firstHeightAtGiven = false))
+              ro(Dict("levels" => 4)) == (levels = 4, boundary = "frozen", maxCells = 100000000, firstHeightAt = "finest", firstHeightAtGiven = false))
         check("hierarchy config: nothing stays nothing", ro(nothing) === nothing)
         check("hierarchy config: levels is required", occursin("levels", errmsg(() -> ro(Dict("max_cells" => 10)))))
         for bad in (0, -1, 2.5, "3", true)

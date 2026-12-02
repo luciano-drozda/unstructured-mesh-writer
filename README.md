@@ -294,14 +294,14 @@ obstacles:
 hierarchy:
   levels: 3          # required: the number of levels, coarsest included
   boundary: frozen   # the only value for now
-  max_cells: 2000000 # limit on the cells of the finest level (default)
+  max_cells: 100000000 # limit on the cells of the finest level (default)
 ```
 
 - **Levels.** Level 0 is the coarsest mesh. It is the mesh that the other keys describe, and it is the same mesh as without `hierarchy`. Level k comes from k refinements.
 - **Refinement.** A triangle gives 4 triangles. A tetrahedron gives 8 tetrahedra (the method of Bey). Every mesh type works, also the stretched and the `alternate` grids.
 - **Files.** The files are `<stem>_L0.h5`, `<stem>_L1.h5` and so on, each with an XDMF file. A config without `hierarchy` writes `<stem>.h5`.
 - **Provenance.** Level 0 holds the writer source in its XDMF file. The other levels hold the YAML text, the log and a pointer to level 0.
-- **Size.** Each level has 4 (2-D) or 8 (3-D) times the cells of the level before. The writer stops with an error, before it refines, when the finest level would have more than `max_cells` cells.
+- **Size.** Each level has 4 (2-D) or 8 (3-D) times the cells of the level before. The writer stops with an error, before it refines, when the finest level would have more than `max_cells` cells (default 10^8, at most 2^31 - 1). It also logs an estimate of the peak memory. It stops when the estimate is above the memory of the machine, and it warns when the estimate is above half of it. See `tools/large_meshes.md` for the measurements.
 
 ### The relation between two levels
 
@@ -411,7 +411,7 @@ A stronger smoother or a better coarse mesh lowers the factor. A hierarchy with 
 ### Cost
 
 One run each, on this machine. A `kuhn` hierarchy of 4 levels with 1,572,864 cells at the finest level took 18 s and 1.2 GB of memory in total. A `tetra` hierarchy of 4 levels with a sphere (7,053 cells at level 0, 3,611,136 at the finest level) took 35 s and 2.6 GB.
-These numbers are the reason for the default `max_cells: 2000000`. They come from two runs only.
+These two runs set the first default `max_cells: 2000000` for a machine of a few GB. The measurements in `tools/large_meshes.md` (about 1 KB of peak memory for each tetrahedron) and the memory estimate of the writer replaced it with 10^8 cells. A machine with 800 GB has room for it. The measurement at 10^8 cells is still to do on that machine.
 
 ### Gallery of hierarchies
 
@@ -511,7 +511,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3992 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4011 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
