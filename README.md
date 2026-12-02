@@ -97,10 +97,42 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 | `cell_vertex_normal` | (nCells, dim+1, 3) | Per cell and local vertex, the area vector of the face opposite that vertex. Not summed onto global vertices. |
 | `boundary/point_markers` | (nVertices) | Box side or obstacle marker, 0 inside. |
 | `boundary/edge_markers` | (nEdges) | The same for edges; 2-D only. |
+| `boundary/face_vertices` | (nBoundaryFaces, 3) | 3-D only. The vertices of each boundary face. They go around the face so that its normal points out of the domain. |
+| `boundary/face_cell` | (nBoundaryFaces) | 3-D only. The cell that holds each boundary face. |
+| `boundary/face_markers` | (nBoundaryFaces) | 3-D only. The marker of each boundary face (see "Markers"). |
 | `periodicity/*_pairs`, `all_pairs` | (nPairs, 2) | Periodic vertex pairs; only for periodic axes. |
+| `periodicity/*_edge_pairs`, `all_edge_pairs` | (nPairs, 2) | Periodic edge pairs: rows of `vertex_to_vertex`. |
+| `periodicity/*_face_pairs` | (nPairs, 2) | 3-D only. Periodic face pairs: rows of `boundary/face_vertices`. |
 
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
-`box_length`, `n_vertices`, `n_cells`, `n_edges`.
+`box_length`, `n_vertices`, `n_cells`, `n_edges` and, in 3-D, `n_boundary_faces`.
+
+### Markers
+
+A marker is a whole number that names the part of the boundary where a vertex, an edge or a face lies. 0 means the inside of the domain. The writer says nothing about the boundary condition of a marker: the solver maps each number to a condition.
+
+| Part | 2-D | 3-D |
+|---|---|---|
+| Box sides | 1 bottom (y = 0), 2 right (x = Lx), 3 top (y = Ly), 4 left (x = 0) | 1 xmin, 2 xmax, 3 ymin, 4 ymax, 5 zmin, 6 zmax |
+| Step floor and step face | 5 and 6 | 7 and 8 |
+| Obstacle number i, counted from 0 | 10 + i | 100 + i |
+
+Vertex markers (`boundary/point_markers`) and, in 2-D, edge markers (`boundary/edge_markers`) are written for every mesh. In 3-D the boundary faces have their own table: `face_vertices`, `face_cell` and `face_markers`. The faces are in the order of their cells, and inside one cell in the order of the local face.
+A face has the marker of the part of the boundary that holds all three of its vertices. A vertex has only one marker, so at a shared vertex (a corner or an edge between two parts) the lowest number wins. A face has no such conflict: it lies on one part. The faces of a box side have the same marker as the vertices inside that side.
+A periodic side keeps the marker of its box side. Read the attributes `periodic_x`, `periodic_y` and `periodic_z` of the group `periodicity` before you treat the markers 1 to 6 as walls.
+A mesh that is not periodic has all its boundary faces covered. `Writer` writes a `[warn]` line if a boundary face finds no marker.
+
+### Periodic sides
+
+A periodic axis does not wrap the mesh. The low side and the high side keep their own vertices, and the two sides have the same pattern of edges and faces. The group `periodicity` holds the images of one side on the other, for each periodic axis `x`, `y` or `z`. Every number is 0-based.
+
+- `<axis>_pairs`: the vertex pairs (low side, high side).
+- `<axis>_edge_pairs`: the edge pairs (low side, high side). The numbers are rows of `vertex_to_vertex`. An edge lies on a side when both of its vertices lie on it. The vertices of its image are the partners of its vertices.
+- `<axis>_face_pairs` (3-D): the pairs of boundary faces (low side, high side). The numbers are rows of `boundary/face_vertices`. The two outward normals are opposite.
+- `all_pairs` and `all_edge_pairs`: every pair inside a group of vertices (or edges) that map onto each other over one or more axes. A corner of a mesh that is periodic along x and y gives a group of 4 vertices and 6 pairs. A 3-D mesh that is periodic along all axes has 8 vertices at a corner.
+
+The writer finds the pairs from the coordinates and logs a `[warn]` line when a vertex, an edge or a face has no image. A mesh that comes from `Writer` has none. In 2-D the edge pairs are the pairs of boundary faces. The dataset of a pair list is absent when it has no rows.
+`vertex_vol` holds the total of a group at every member of it.
 
 Quality attributes (floats, angles in degrees; `Writer` computes them and logs them):
 
@@ -152,8 +184,8 @@ meas = zeros(size(m.cells, 1))
 signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 ```
 
-The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `periodic`, `perPairs`, `allPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
-The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1.
+The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
+The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1. A file of an older writer has no face table and no edge or face pairs, and `load_mesh` gives `nothing` and empty dictionaries for them.
 
 ## Mesh hierarchies (`Writer`)
 
@@ -329,7 +361,9 @@ mesh_options:
 - `triangle` and `tetra` accept any value. `tetra` moves the step corner to a lattice point. The change is smaller than 1e-10 of the box length, and the file keeps the moved value.
 - An obstacle that overlaps or touches the step gives an error. A gap below `mesh_size_obstacle` gives a warning.
 
-### Markers
+### Step markers
+
+The general marker table is in the section "HDF5 schema". This table lists every marker of a mesh with a step:
 
 | Boundary part | 2-D | 3-D |
 |---|---|---|

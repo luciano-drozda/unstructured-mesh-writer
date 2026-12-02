@@ -241,12 +241,12 @@ end
 #
 # The cell k has the width ratio^(k-1), up to a factor. The sum of the
 # first i widths is (ratio^i - 1) / (ratio - 1). Every breakpoint then has
-# a closed form, so each loop below has independent iterations and
+# a closed form. So each loop below has independent iterations, and
 # STADE can run it as one GPU thread for each point. The closed form
-# has three branches, so that its rounding error stays near 1e-16:
+# has three branches. They keep the rounding error near 1e-16:
 # - ratio within 1e-10 of 1: first-order expansion around the uniform
 #   grid. At ratio = 1 it gives i / n exactly.
-# - n * log(ratio) below 1 in size: a sinh form, free of cancellation.
+# - n * log(ratio) below 1 in size: a sinh form. It has no cancellation.
 # - other ratios: the power form (ratio^i - 1) / (ratio^n - 1).
 # A ratio of 3 with n = 1000 overflows, as the older loop did.
 #
@@ -7206,6 +7206,105 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
     return 0
 end
 
+# Find the boundary faces of a mesh of tetrahedra. A boundary face belongs
+# to one cell. Return faceVerts, an (nFaces, 3) array of vertex numbers, and
+# faceCell, the cell of each face. The three vertices of a face go around
+# the face so that the right-hand normal points out of the cell. The faces
+# are in the order of their cells, and then of the local face (_face3).
+#
+# Method: the key of a face is the pair of its two higher vertices, packed
+# in one integer. A face goes into the bucket of its lowest vertex. The
+# function sorts each bucket. A face is a boundary face when its key occurs
+# once in its bucket. The vertex numbers must be less than 2^31.
+function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
+    nC = size(cells, 1)
+    nV = nC == 0 ? 0 : maximum(cells)
+    start = zeros(Int, nV + 1)
+    for f in 1:4
+        fv = _face3(f)
+        for c in 1:nC
+            a = cells[c, fv[1]]; b = cells[c, fv[2]]; d = cells[c, fv[3]]
+            start[min(a, min(b, d)) + 1] += 1
+        end
+    end
+    start[1] = 1
+    for v in 1:nV
+        start[v + 1] += start[v]
+    end
+    slot = start[1:nV]
+    skeys = Vector{Int}(undef, 4 * nC)
+    for f in 1:4
+        fv = _face3(f)
+        for c in 1:nC
+            a = cells[c, fv[1]]; b = cells[c, fv[2]]; d = cells[c, fv[3]]
+            lo = min(a, min(b, d)); hi = max(a, max(b, d)); mid = a + b + d - lo - hi
+            skeys[slot[lo]] = (mid << 32) | hi
+            slot[lo] += 1
+        end
+    end
+    for v in 1:nV
+        first = start[v]; last = start[v + 1] - 1
+        first < last && sort!(view(skeys, first:last))
+    end
+    boundCell = Int[]
+    boundLocal = Int[]
+    for c in 1:nC, f in 1:4
+        fv = _face3(f)
+        a = cells[c, fv[1]]; b = cells[c, fv[2]]; d = cells[c, fv[3]]
+        lo = min(a, min(b, d)); hi = max(a, max(b, d)); mid = a + b + d - lo - hi
+        # Binary search for the first key that is not below the face key, then
+        # count the keys that are equal to it. The face is on the boundary
+        # when the key is there once.
+        key = (mid << 32) | hi
+        i0 = start[lo]; i1 = start[lo + 1]
+        while i0 < i1
+            im = (i0 + i1) >> 1
+            if skeys[im] < key
+                i0 = im + 1
+            else
+                i1 = im
+            end
+        end
+        if i0 + 1 == start[lo + 1] || skeys[i0 + 1] != key
+            push!(boundCell, c)
+            push!(boundLocal, f)
+        end
+    end
+    nB = length(boundCell)
+    faceVerts = Matrix{Int}(undef, nB, 3)
+    for i in 1:nB
+        c = boundCell[i]; f = boundLocal[i]
+        fv = _face3(f)
+        p = cells[c, fv[1]]; q = cells[c, fv[2]]; r = cells[c, fv[3]]
+        s = cells[c, f]
+        # The normal of (p, q, r) must point away from the opposite vertex s.
+        ux = pts[q, 1] - pts[p, 1]; uy = pts[q, 2] - pts[p, 2]; uz = pts[q, 3] - pts[p, 3]
+        vx = pts[r, 1] - pts[p, 1]; vy = pts[r, 2] - pts[p, 2]; vz = pts[r, 3] - pts[p, 3]
+        away = (uy * vz - uz * vy) * (pts[p, 1] - pts[s, 1]) +
+               (uz * vx - ux * vz) * (pts[p, 2] - pts[s, 2]) +
+               (ux * vy - uy * vx) * (pts[p, 3] - pts[s, 3])
+        if away < 0.0
+            q, r = r, q
+        end
+        faceVerts[i, 1] = p; faceVerts[i, 2] = q; faceVerts[i, 3] = r
+    end
+    return faceVerts, boundCell
+end
+
+# Return the marker of each boundary face, and the number of faces that
+# have no marker. The rule is the rule of _boundary_face_marker3.
+function _boundary_face_markers3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, faceVerts::Matrix{Int}, step = nothing)
+    nB = size(faceVerts, 1)
+    faceMk = zeros(Int32, nB)
+    nNone = 0
+    for i in 1:nB
+        mk = _boundary_face_marker3(pts, ptMk, box, faceVerts[i, 1], faceVerts[i, 2], faceVerts[i, 3], step)
+        faceMk[i] = Int32(mk)
+        mk == 0 && (nNone += 1)
+    end
+    return faceMk, nNone
+end
+
 # Refine a 3-D result record one time. The record must hold edges and c2e.
 # Return the fine record and a NamedTuple with the two parent arrays. The
 # argument fixedDiagonal is 0 for the max-min rule. The values 1, 2 and 3
@@ -7579,6 +7678,75 @@ function _all_periodic_pairs(perPairs::Dict{String,Matrix{Int}})
     return out[sortperm(1:size(out, 1), by = i -> (out[i, 1], out[i, 2])), :]
 end
 
+# Find the edges and the faces that map onto each other on the two sides
+# of a periodic axis. Every number is 0-based. The argument perPairs is the
+# result of _periodic_pairs. The argument edges is the edge array of the
+# file, (nEdges, 2). The argument faceVerts holds the boundary faces of a
+# 3-D mesh, (nFaces, 3), and has no rows in 2-D. The function returns two
+# Dicts. Each one maps the axis name to an (nPairs, 2) array. A row is a
+# pair (low side, high side). edgePairs holds row numbers of edges.
+# facePairs holds row numbers of faceVerts. It is empty in 2-D. An edge or a face lies on a side
+# when all of its vertices lie on it. Its image has the partner of each
+# vertex. An edge or a face with no image gives a warning.
+function _periodic_edge_face_pairs(logBuf::IOBuffer, nPts::Int, edges::Matrix{Int}, faceVerts::Matrix{Int}, perPairs::Dict{String,Matrix{Int}})
+    edgePairs = Dict{String,Matrix{Int}}()
+    facePairs = Dict{String,Matrix{Int}}()
+    nE = size(edges, 1)
+    nF = size(faceVerts, 1)
+    for (dname, vp) in perPairs
+        partner = fill(-1, nPts)
+        isHigh = falses(nPts)
+        for r in 1:size(vp, 1)
+            partner[vp[r, 1] + 1] = vp[r, 2]
+            isHigh[vp[r, 2] + 1] = true
+        end
+        # Edges. The key of an edge is its two vertices, the lower one first.
+        highEdge = Dict{Int,Int}()
+        for e in 1:nE
+            a = edges[e, 1]; b = edges[e, 2]
+            if isHigh[a + 1] && isHigh[b + 1]
+                highEdge[(min(a, b) << 32) | max(a, b)] = e - 1
+            end
+        end
+        eLow = Int[]; eHigh = Int[]; nMissE = 0
+        for e in 1:nE
+            pa = partner[edges[e, 1] + 1]; pb = partner[edges[e, 2] + 1]
+            (pa >= 0 && pb >= 0) || continue
+            img = get(highEdge, (min(pa, pb) << 32) | max(pa, pb), -1)
+            if img >= 0
+                push!(eLow, e - 1); push!(eHigh, img)
+            else
+                nMissE += 1
+            end
+        end
+        edgePairs[dname] = isempty(eLow) ? zeros(Int, 0, 2) : hcat(eLow, eHigh)
+        nMissE > 0 && _log(logBuf, "  [warn] periodic_$dname: $nMissE edges on the low side have no image")
+        # Faces. The key of a face is its three vertices in increasing order.
+        highFace = Dict{NTuple{3,Int},Int}()
+        for i in 1:nF
+            a = faceVerts[i, 1]; b = faceVerts[i, 2]; c = faceVerts[i, 3]
+            if isHigh[a + 1] && isHigh[b + 1] && isHigh[c + 1]
+                highFace[Tuple(sort([a, b, c]))] = i - 1
+            end
+        end
+        fLow = Int[]; fHigh = Int[]; nMissF = 0
+        for i in 1:nF
+            pa = partner[faceVerts[i, 1] + 1]; pb = partner[faceVerts[i, 2] + 1]; pc = partner[faceVerts[i, 3] + 1]
+            (pa >= 0 && pb >= 0 && pc >= 0) || continue
+            img = get(highFace, Tuple(sort([pa, pb, pc])), -1)
+            if img >= 0
+                push!(fLow, i - 1); push!(fHigh, img)
+            else
+                nMissF += 1
+            end
+        end
+        facePairs[dname] = isempty(fLow) ? zeros(Int, 0, 2) : hcat(fLow, fHigh)
+        nMissF > 0 && _log(logBuf, "  [warn] periodic_$dname: $nMissF faces on the low side have no image")
+        _log(logBuf, "  periodic_$dname: $(length(eLow)) edge pairs" * (nF > 0 ? ", $(length(fLow)) face pairs" : ""))
+    end
+    return edgePairs, facePairs
+end
+
 function _enforce_periodicity_vertex_field(vertexField::Vector{Float64}, perPairs::Dict{String,Matrix{Int}})
     groups = _periodic_groups(perPairs)
     isempty(groups) && return vertexField
@@ -7648,8 +7816,15 @@ end
 # cellVol, vertexVol: the volumes. cvn: the vertex normals, (nCells, dim+1, 3).
 # v2cOff, v2cIdx: the cells of vertex v are v2cIdx[v2cOff[v]:v2cOff[v+1]-1].
 # ptMk: the vertex markers. edgeMk: the edge markers of a 2-D mesh, else nothing.
+# faceVerts, faceCell, faceMk: the boundary faces of a 3-D mesh. They hold the
+# vertices of each face, (nFaces, 3), with the normal pointing out. They also
+# hold the cell and the marker of each face. They are nothing for a 2-D mesh
+# and for a file of an older writer.
 # periodic: one Bool per axis. perPairs: a Dict from x, y, z to a pair matrix.
-# allPairs: all pairs, (nPairs, 2). obstacles: a list of NamedTuples.
+# allPairs: all pairs, (nPairs, 2).
+# perEdgePairs and allEdgePairs: the same for the edges (rows of edges).
+# perFacePairs: a Dict from x, y, z to pairs of rows of faceVerts (3-D only).
+# obstacles: a list of NamedTuples.
 # hierarchy: nothing, or the fields level, nLevels, refinement, boundary,
 # childrenPerCell, vertexParents and cellParent. The last two are nothing
 # at level 0. Level 0 is the coarsest.
@@ -7682,6 +7857,16 @@ function load_mesh(path::AbstractString)
             haskey(p, "$(d)_pairs") && (perPairs[d] = Int.(rd(p, "$(d)_pairs")) .+ 1)
         end
         allPairs = haskey(p, "all_pairs") ? Int.(rd(p, "all_pairs")) .+ 1 : zeros(Int, 0, 2)
+        perEdgePairs = Dict{String,Matrix{Int}}()
+        perFacePairs = Dict{String,Matrix{Int}}()
+        for d in _dirs()[1:dim]
+            haskey(p, "$(d)_edge_pairs") && (perEdgePairs[d] = Int.(rd(p, "$(d)_edge_pairs")) .+ 1)
+            haskey(p, "$(d)_face_pairs") && (perFacePairs[d] = Int.(rd(p, "$(d)_face_pairs")) .+ 1)
+        end
+        allEdgePairs = haskey(p, "all_edge_pairs") ? Int.(rd(p, "all_edge_pairs")) .+ 1 : zeros(Int, 0, 2)
+        faceVerts = haskey(f, "boundary/face_vertices") ? Int.(rd(f["boundary"], "face_vertices")) .+ 1 : nothing
+        faceCell = haskey(f, "boundary/face_cell") ? Int.(rd(f["boundary"], "face_cell")) .+ 1 : nothing
+        faceMk = haskey(f, "boundary/face_markers") ? rd(f["boundary"], "face_markers") : nothing
 
         obstacles = NamedTuple[]
         if haskey(f, "obstacles")
@@ -7715,7 +7900,10 @@ function load_mesh(path::AbstractString)
                 pts = pts, cells = cells, edges = edges, c2e = c2e,
                 cellVol = rd(f, "cell_vol"), cvn = rd(f, "cell_vertex_normal"), vertexVol = rd(f, "vertex_vol"),
                 v2cOff = v2cOff, v2cIdx = v2cIdx, ptMk = rd(f["boundary"], "point_markers"), edgeMk = edgeMk,
-                periodic = periodic, perPairs = perPairs, allPairs = allPairs, obstacles = obstacles,
+                faceVerts = faceVerts, faceCell = faceCell, faceMk = faceMk,
+                periodic = periodic, perPairs = perPairs, allPairs = allPairs,
+                perEdgePairs = perEdgePairs, allEdgePairs = allEdgePairs, perFacePairs = perFacePairs,
+                obstacles = obstacles,
                 hierarchy = hierarchy, step = step)
     end
 end
@@ -7802,7 +7990,7 @@ end
 function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, cellVol, cvn, vertexVol,
                     v2cOff, v2cIdx, ptMk, edgeMk, quality::Dict{String,Float64},
                     periodic::Tuple, perPairs::Dict, allPairs, box::Tuple, dim::Int,
-                    obstacles::Vector, hier, step = nothing)
+                    obstacles::Vector, hier, step = nothing, topo = nothing)
     h5open(h5Path, "w") do f
         attrs(f)["schema_version"] = 1
         attrs(f)["mesh_type"] = _h5_mesh_type(meshType)
@@ -7811,6 +7999,7 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
         attrs(f)["n_vertices"] = size(pts, 1)
         attrs(f)["n_cells"] = size(cells, 1)
         attrs(f)["n_edges"] = size(edges, 1)
+        dim == 3 && topo !== nothing && (attrs(f)["n_boundary_faces"] = size(topo.faceVerts, 1))
         for key in sort(collect(keys(quality)))
             attrs(f)[key] = quality[key]
         end
@@ -7830,6 +8019,13 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
         b = create_group(f, "boundary")
         _write_ds(b, "point_markers", ptMk)
         edgeMk !== nothing && _write_ds(b, "edge_markers", edgeMk)
+        if topo !== nothing
+            # The boundary faces of a 3-D mesh. The vertices go around each face
+            # so that its normal points out of the domain.
+            _write_ds(b, "face_vertices", topo.faceVerts)
+            _write_ds(b, "face_cell", topo.faceCell)
+            _write_ds(b, "face_markers", topo.faceMk)
+        end
 
         p = create_group(f, "periodicity")
         for (d, dname) in enumerate(_dirs()[1:dim])
@@ -7840,6 +8036,15 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
             _write_ds(p, "$(dname)_pairs", arr)
         end
         _write_ds(p, "all_pairs", allPairs)
+        if topo !== nothing
+            for (dname, arr) in topo.edgePairs
+                _write_ds(p, "$(dname)_edge_pairs", arr)
+            end
+            _write_ds(p, "all_edge_pairs", topo.allEdgePairs)
+            for (dname, arr) in topo.facePairs
+                _write_ds(p, "$(dname)_face_pairs", arr)
+            end
+        end
 
         if step !== nothing
             dg = create_group(f, "domain")
@@ -8093,11 +8298,31 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
     cellsOut = cells .- 1
     edgesOut = edges .- 1
 
+    # The boundary faces of a 3-D mesh, with a marker and the cell of each. A
+    # 2-D mesh has its boundary edges in the edge markers.
+    faceVertsOut = zeros(Int, 0, 3)
+    faceCellOut = Int[]
+    faceMk = Int32[]
+    if dim == 3
+        _log(logBuf, "Finding the boundary faces …")
+        faceVerts, faceCell = _boundary_faces3(cells, pts3d)
+        faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step)
+        nNoMarker > 0 && _log(logBuf, "  [warn] $nNoMarker boundary faces have no marker")
+        _log(logBuf, "  $(length(faceCell)) boundary faces")
+        faceVertsOut = faceVerts .- 1
+        faceCellOut = faceCell .- 1
+    end
+    _log(logBuf, "Pairing the edges and the faces of the periodic sides …")
+    edgePairs, facePairs = _periodic_edge_face_pairs(logBuf, nPts, edgesOut, faceVertsOut, perPairs)
+    allEdgePairs = _all_periodic_pairs(edgePairs)
+
     hdf5Path = stem * ".h5"
     xdmfPath = stem * ".xdmf"
     write_hdf5(logBuf, hdf5Path, mt, pts3d, cellsOut, edgesOut, c2e, cellVol, cvn, vertexVol,
                v2cOff, v2cIdx, ptMk, edgeMk, quality, per, perPairs, allPairs, box, dim,
-               res.obstacles, hier, res.step)
+               res.obstacles, hier, res.step,
+               (faceVerts = faceVertsOut, faceCell = faceCellOut, faceMk = faceMk,
+                edgePairs = edgePairs, allEdgePairs = allEdgePairs, facePairs = facePairs))
     write_xdmf(logBuf, xdmfPath, hdf5Path, nPts, nCells, size(edges, 1), dim, mt)
 
     terminalText = String(take!(logBuf))
