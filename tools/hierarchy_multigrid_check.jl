@@ -579,6 +579,80 @@ mesh_options:
 hierarchy:
   levels: 4
 """),
+    ("triangle_layers", """
+mesh_type: triangle
+box_length: [4.0, 2.0]
+periodic: [true, false]
+mesh_options:
+  mesh_size: 0.5
+  mesh_size_obstacle: 0.2
+obstacles:
+  - shape: circle
+    center: [2.0, 1.0]
+    radius: 0.3
+boundary_layers:
+  - walls: [1, 3, 10]
+    first_height: 0.01
+    growth: 1.3
+    layers: 3
+hierarchy:
+  levels: 4
+"""),
+    ("triangle_step_layers", """
+mesh_type: triangle
+box_length: [4.0, 2.0]
+mesh_options:
+  mesh_size: 0.5
+step:
+  length: 1.0
+  height: 0.8
+boundary_layers:
+  - walls: [1, 3, 5, 6]
+    first_height: 0.06
+    growth: 1.3
+    layers: 3
+hierarchy:
+  levels: 3
+  first_height_at: coarsest
+"""),
+    ("tetra_layers", """
+mesh_type: tetra
+box_length: [2.0, 1.0, 1.0]
+periodic: [true, false, true]
+mesh_options:
+  mesh_size: 0.5
+  mesh_size_obstacle: 0.25
+  max_dihedral: 150
+obstacles:
+  - shape: sphere
+    center: [1.0, 0.5, 0.5]
+    radius: 0.2
+boundary_layers:
+  - walls: [3, 4, 100]
+    first_height: 0.005
+    growth: 1.3
+    layers: 2
+hierarchy:
+  levels: 3
+"""),
+    ("tetra_step_layers", """
+mesh_type: tetra
+box_length: [2.0, 1.0, 0.5]
+periodic: [false, false, true]
+step:
+  length: 0.6
+  height: 0.5
+mesh_options:
+  mesh_size: 0.4
+  max_dihedral: 150
+boundary_layers:
+  - walls: [3, 4, 7, 8]
+    first_height: 0.005
+    growth: 1.3
+    layers: 2
+hierarchy:
+  levels: 3
+"""),
     ]
 end
 

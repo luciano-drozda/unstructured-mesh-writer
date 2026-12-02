@@ -66,6 +66,18 @@ have a stretching_ratio other than 1. The first cell must be smaller
 than the uniform width. The ratio and the first heights go to the group
 layers of the HDF5 file.
 
+The key boundary_layers puts layers of thin cells next to walls. It is a
+list of records. A record has the keys walls (marker numbers), first_height,
+growth and one of layers or thickness. It can also have top_size. The walls
+are the box sides, the step markers and the obstacle markers. A box side
+with periodic true is not a wall. The writer meshes a smaller domain with
+the Delaunay mesher. Then it fills the space between this mesh and the
+walls with layers. At a convex corner of plane walls the layers form a
+mitre. The file gets the group layers with the cell layer numbers, the
+records and the distance to the wall. It also gets the quality attributes
+with the prefixes outer_ and layer_. The key does not work for the
+structured types.
+
 An obstacle record has the keys shape, center, and one more key.
     triangle: shape circle with radius, or shape rectangle with
               half_extents (2 entries).
@@ -123,6 +135,12 @@ Keys in hierarchy (a mesh hierarchy for geometric multigrid):
                         writer stops with an error before it refines
                         when the estimate is above the limit.
                         Default: 2000000.
+    first_height_at     Only with boundary_layers. The value finest holds
+                        the first_height of the config at the finest
+                        level. Level 0 gets 2^(levels - 1) times that
+                        value. The value coarsest holds it at level 0.
+                        Each refinement halves the layer heights.
+                        Default: finest.
 The mesh that the other keys describe is level 0, the coarsest mesh.
 Level k comes from k red refinements. Each triangle gives 4 triangles.
 Each tetrahedron gives 8 tetrahedra.
@@ -7470,8 +7488,11 @@ end
 # Check the key boundary_layers and return one record for each entry.
 # A record has the marker numbers of its walls, the first height, the
 # growth, the number of layers, the thickness and the top size. The
-# top size is nothing when the key is absent.
-function _resolve_boundary_layers(raw)
+# top size is nothing when the key is absent. The argument scale
+# multiplies the first height. A hierarchy that holds the first height at
+# the finest level gives the scale 2^(levels - 1) for level 0. The field
+# firstHeightGiven keeps the value of the config.
+function _resolve_boundary_layers(raw, scale::Float64 = 1.0)
     raw === nothing && return NamedTuple[]
     raw isa AbstractVector || error("'boundary_layers' must be a list of records")
     known = ("walls", "first_height", "growth", "layers", "thickness", "top_size")
@@ -7499,8 +7520,9 @@ function _resolve_boundary_layers(raw)
             (v isa Real && !(v isa Bool) && isfinite(v)) || error("boundary_layers[$i]: '$key' must be a number, got $(repr(v))")
             return Float64(v)
         end
-        h1 = num("first_height")
-        h1 > 0 || error("boundary_layers[$i]: 'first_height' must be greater than 0")
+        h1Given = num("first_height")
+        h1Given > 0 || error("boundary_layers[$i]: 'first_height' must be greater than 0")
+        h1 = h1Given * scale
         g = num("growth")
         g >= 1.0 || error("boundary_layers[$i]: 'growth' must be 1 or more, got $g")
         haskey(r, "layers") != haskey(r, "thickness") ||
@@ -7523,7 +7545,7 @@ function _resolve_boundary_layers(raw)
             e isa ErrorException || rethrow()
             error("boundary_layers[$i]: " * e.msg)
         end
-        push!(recs, (walls = walls, firstHeight = h1, growth = gUsed, growthGiven = g, nLayers = N,
+        push!(recs, (walls = walls, firstHeight = h1, firstHeightGiven = h1Given, growth = gUsed, growthGiven = g, nLayers = N,
                      thickness = T, topSize = topSize))
     end
     return recs
@@ -8837,11 +8859,11 @@ end
 
 # Check the config value of the key hierarchy. Return nothing when the
 # key is absent. Otherwise return a NamedTuple with the fields levels,
-# boundary and maxCells.
+# boundary, maxCells and firstHeightAt.
 function _resolve_hierarchy_options(raw)
     raw === nothing && return nothing
     raw isa AbstractDict || error("'hierarchy' must be a mapping")
-    known = ("levels", "boundary", "max_cells")
+    known = ("levels", "boundary", "max_cells", "first_height_at")
     for k in keys(raw)
         k in known || error("hierarchy: unknown key '$k'. Valid keys: $(join(known, ", "))")
     end
@@ -8856,7 +8878,10 @@ function _resolve_hierarchy_options(raw)
     boundary == "frozen" || error("hierarchy['boundary'] must be 'frozen', got $(repr(boundary))")
     maxCells = get(raw, "max_cells", 2000000)
     (whole(maxCells) && maxCells >= 1) || error("hierarchy['max_cells'] must be a whole number, 1 or more, got $(repr(maxCells))")
-    return (levels = Int(levels), boundary = String(boundary), maxCells = Int(maxCells))
+    firstAt = get(raw, "first_height_at", "finest")
+    firstAt in ("finest", "coarsest") || error("hierarchy['first_height_at'] must be 'finest' or 'coarsest', got $(repr(firstAt))")
+    return (levels = Int(levels), boundary = String(boundary), maxCells = Int(maxCells), firstHeightAt = String(firstAt),
+            firstHeightAtGiven = haskey(raw, "first_height_at"))
 end
 
 # ── Config check ─────────────────────────────────────────────────────────
@@ -8873,6 +8898,7 @@ end
 function _check_config(cfg)
     cfg isa AbstractDict || error("the config must be a YAML mapping")
     cfg isa Dict || (cfg = Dict{Any,Any}(cfg))
+    rawLayers = nothing
 
     # ---- Mesh type.
     mt = get(cfg, "mesh_type", nothing)
@@ -8935,7 +8961,8 @@ function _check_config(cfg)
         end
         haskey(cfg, "mesh_options") ||
             error("'mesh_options' is required for mesh_type='$mt'. It needs at least 'mesh_size'.")
-        cfg["boundary_layers"] = _resolve_boundary_layers(get(cfg, "boundary_layers", nothing))
+        rawLayers = get(cfg, "boundary_layers", nothing)
+        cfg["boundary_layers"] = _resolve_boundary_layers(rawLayers)
     end
 
     # ---- Required keys and defaults.
@@ -8981,8 +9008,14 @@ function _check_config(cfg)
     end
     cfg["step"] = step
     cfg["hierarchy"] = _resolve_hierarchy_options(get(cfg, "hierarchy", nothing))
-    if !isempty(get(cfg, "boundary_layers", NamedTuple[])) && cfg["hierarchy"] !== nothing
-        error("'boundary_layers' and 'hierarchy' do not work together yet")
+    if cfg["hierarchy"] !== nothing
+        H = cfg["hierarchy"]
+        if isempty(get(cfg, "boundary_layers", NamedTuple[]))
+            H.firstHeightAtGiven && error("hierarchy: 'first_height_at' needs the key 'boundary_layers'")
+        elseif H.firstHeightAt == "finest" && H.levels > 1
+            # Red refinement halves the layer heights. Level 0 holds 2^(levels - 1) times the first height.
+            cfg["boundary_layers"] = _resolve_boundary_layers(rawLayers, 2.0^(H.levels - 1))
+        end
     end
     cfg["mesh_type"] = mt
     cfg["dim"] = dim
@@ -9346,6 +9379,7 @@ function load_mesh(path::AbstractString)
                 for i in 1:Int(la["n_records"])
                     ra = attrs(lg["record_$(i - 1)"])
                     push!(records, (walls = Int.(ra["walls"]), firstHeight = Float64(ra["first_height"]),
+                                    firstHeightGiven = haskey(ra, "first_height_given") ? Float64(ra["first_height_given"]) : Float64(ra["first_height"]),
                                     growth = Float64(ra["growth"]), growthGiven = Float64(ra["growth_given"]),
                                     nLayers = Int(ra["n_layers"]), thickness = Float64(ra["thickness"]),
                                     topSize = haskey(ra, "top_size") ? Float64(ra["top_size"]) : nothing))
@@ -9530,6 +9564,7 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                     rg = create_group(lg, "record_$(i - 1)")
                     attrs(rg)["walls"] = rec.walls
                     attrs(rg)["first_height"] = rec.firstHeight
+                    attrs(rg)["first_height_given"] = rec.firstHeightGiven
                     attrs(rg)["growth"] = rec.growth
                     attrs(rg)["growth_given"] = rec.growthGiven
                     attrs(rg)["n_layers"] = rec.nLayers
@@ -9672,6 +9707,17 @@ end
 
 # ── Entry point ───────────────────────────────────────────────────────────
 
+# Return the layers record of the level after one red refinement. The
+# refinement halves the height of each layer. The first height is half
+# as large and the number of layers is twice as large. The growth, the
+# thickness and the walls do not change. A fine cell has the layer number
+# of its parent.
+function _layers_after_refinement(L, cellParent::Vector{Int})
+    recs = [merge(r, (firstHeight = 0.5 * r.firstHeight, nLayers = 2 * r.nLayers)) for r in L.records]
+    cl = Int32[L.cellLayer[c] for c in cellParent]
+    return merge(L, (records = recs, cellLayer = cl, nOuterCells = count(==(0), cl)))
+end
+
 # Write the levels of a hierarchy. Level 0 is the mesh of the builder.
 # Each next level is the red refinement of the one before. The files are
 # stem_L0, stem_L1, and so on. The function stops with an error before
@@ -9698,11 +9744,19 @@ function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::
     res = merge(res, (edgeMk = _grid_edge_markers(res, res.edges::Matrix{Int}),))
 
     parents = nothing
+    hasLayers = hasproperty(res, :layers) && res.layers !== nothing
     for k in 0:H.levels - 1
         buf = k == 0 ? logBuf : IOBuffer()
         if k > 0
             _log(buf, "Refining level $(k - 1) to make level $k …")
+            resPrev = res
             res, parents = dim == 2 ? _refine_mesh2(res) : _refine_mesh3(res)
+            hasLayers && (res = merge(res, (layers = _layers_after_refinement(resPrev.layers, parents.cellParent),)))
+        end
+        if hasLayers
+            for (ri, rec) in enumerate(res.layers.records)
+                _log(buf, "  boundary layers record $ri at level $k: first height $(rec.firstHeight), $(rec.nLayers) layers, growth $(round(rec.growth, sigdigits = 8))")
+            end
         end
         _log(buf, "Level $k of $(H.levels - 1): $(size(res.pts, 1)) vertices, $(size(res.cells, 1)) cells")
         hier = (level = k, nLevels = H.levels, boundary = H.boundary, children = children,

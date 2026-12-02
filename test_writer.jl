@@ -2889,7 +2889,16 @@ begin
         check("boundary layers: a grid type rejects the key and names the key",
               occursin("'boundary_layers'", something(errmsg(() -> W._check_config(cGrid)), "")))
         cHier = baseT(); cHier["hierarchy"] = Dict("levels" => 2)
-        check("boundary layers: a hierarchy is refused for now", occursin("hierarchy", something(errmsg(() -> W._check_config(cHier)), "")))
+        ccH = W._check_config(cHier)
+        check("boundary layers: with a hierarchy of 2 levels, level 0 holds 2 times the first height of the config",
+              abs(ccH["boundary_layers"][1].firstHeight - 0.02) < 1e-15 && ccH["boundary_layers"][1].firstHeightGiven == 0.01)
+        cHier2 = baseT(); cHier2["hierarchy"] = Dict("levels" => 3, "first_height_at" => "coarsest")
+        check("boundary layers: first_height_at coarsest keeps the first height at level 0", W._check_config(cHier2)["boundary_layers"][1].firstHeight == 0.01)
+        cHier3 = baseT(); cHier3["hierarchy"] = Dict("levels" => 3, "first_height_at" => "middle")
+        check("boundary layers: a wrong first_height_at is an error", occursin("first_height_at", something(errmsg(() -> W._check_config(cHier3)), "")))
+        cHier4 = Dict{Any,Any}("mesh_type" => "triangle", "box_length" => [4.0, 2.0], "mesh_options" => Dict("mesh_size" => 0.4),
+                               "hierarchy" => Dict("levels" => 2, "first_height_at" => "finest"))
+        check("boundary layers: first_height_at without layers is an error", occursin("boundary_layers", something(errmsg(() -> W._check_config(cHier4)), "")))
         # Errors of the build: a wall on a periodic side, a missing wall, a box that the layers fill.
         for (label, edit, word) in [
                 ("a wall on a periodic side", c -> c["boundary_layers"][1]["walls"] = [2], "periodic side"),
@@ -3215,6 +3224,61 @@ begin
         # A config without the key makes the mesh as before.
         cNo = W._check_config(Dict{Any,Any}("mesh_type" => "tetra", "box_length" => [1.0, 1.0, 1.0], "mesh_options" => Dict("mesh_size" => 0.4)))
         check("boundary layers 3-D: a config without the key has an empty record list", isempty(cNo["boundary_layers"]))
+    end
+
+    println("Boundary layers and hierarchies")
+    let
+        blhDir = joinpath(dir, "layersh")
+        mkpath(blhDir)
+        cases = [
+            ("blh_circle", "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [true, false]\nmesh_options:\n  mesh_size: 0.5\n  mesh_size_obstacle: 0.2\nobstacles:\n  - shape: circle\n    center: [2.0, 1.0]\n    radius: 0.3\nboundary_layers:\n  - walls: [1, 3, 10]\n    first_height: 0.01\n    growth: 1.3\n    layers: 3\nhierarchy:\n  levels: 3\n",
+                 2, 0.04, 3),
+            ("blh_coarsest", "mesh_type: triangle\nbox_length: [4.0, 2.0]\nmesh_options:\n  mesh_size: 0.5\nstep:\n  length: 1.0\n  height: 0.8\nboundary_layers:\n  - walls: [1, 3, 5, 6]\n    first_height: 0.05\n    growth: 1.3\n    layers: 3\nhierarchy:\n  levels: 3\n  first_height_at: coarsest\n",
+                 2, 0.05, 3),
+            ("blh_tetra", "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [true, false, true]\nmesh_options:\n  mesh_size: 0.5\n  mesh_size_obstacle: 0.25\nobstacles:\n  - shape: sphere\n    center: [1.0, 0.5, 0.5]\n    radius: 0.2\nboundary_layers:\n  - walls: [3, 4, 100]\n    first_height: 0.005\n    growth: 1.3\n    layers: 2\nhierarchy:\n  levels: 2\n",
+                 3, 0.01, 2),
+        ]
+        for (name, yamlText, dim, h0, nL0) in cases
+            yf = joinpath(blhDir, name * ".yaml")
+            write(yf, yamlText)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            levels = W.load_hierarchy(yf)
+            nLev = length(levels)
+            check("$name: the hierarchy has $nLev level files, each with the group layers", all(m -> m.layers !== nothing && m.layers.kind == "boundary_layers", levels))
+            for (k, m) in enumerate(levels)
+                rec = m.layers.records[1]
+                check("$name level $(k - 1): the first height is the level 0 value divided by 2^level", abs(rec.firstHeight - h0 / 2^(k - 1)) < 1e-15)
+                check("$name level $(k - 1): the layer count doubles at each level", rec.nLayers == nL0 * 2^(k - 1))
+                check("$name level $(k - 1): the thickness and the growth do not change",
+                      rec.thickness == levels[1].layers.records[1].thickness && rec.growth == levels[1].layers.records[1].growth)
+                check("$name level $(k - 1): first_height_given is the value of the config", rec.firstHeightGiven == levels[1].layers.records[1].firstHeightGiven)
+                check("$name level $(k - 1): the cell layers have one entry for each cell", length(m.layers.cellLayer) == size(m.cells, 1))
+                wallMk = Set(vcat([r.walls for r in m.layers.records]...))
+                # The distance goes to the true shape. A refined level keeps the polygon of level 0, so the midpoints
+                # on a circle or a sphere lie a little inside it.
+                tolWall = [Int(m.ptMk[i]) >= (dim == 2 ? 10 : 100) ? 0.02 : 1e-9 for i in 1:size(m.pts, 1)]
+                onWall = [Int(m.ptMk[i]) in wallMk for i in 1:size(m.pts, 1)]
+                check("$name level $(k - 1): the wall distance is 0 on the plane walls and small on the bodies",
+                      all(m.layers.wallDistance[onWall] .<= tolWall[onWall]))
+                if dim == 3
+                    check("$name level $(k - 1): every boundary face has a marker", all(>(0), m.faceMk))
+                    check("$name level $(k - 1): the walls have faces with their markers", all(w -> any(==(w), m.faceMk), wallMk))
+                end
+                if k > 1
+                    cp = m.hierarchy.cellParent
+                    check("$name level $(k - 1): a fine cell has the layer number of its parent", m.layers.cellLayer == levels[k - 1].layers.cellLayer[cp])
+                    check("$name level $(k - 1): the number of layer cells grows by the number of children",
+                          count(>(0), m.layers.cellLayer) == (dim == 2 ? 4 : 8) * count(>(0), levels[k - 1].layers.cellLayer))
+                end
+                check("$name level $(k - 1): the quality attributes of the layers are present",
+                      haskey(m.quality, "layer_max_aspect_ratio") && haskey(m.quality, "outer_min_angle_deg") || haskey(m.quality, "outer_min_dihedral_deg"))
+            end
+            # The aspect ratio of the layer cells does not fall with the level, because the heights halve and the tangential sizes halve too.
+            check("$name: the layer aspect ratio stays within a factor of 2 over the levels",
+                  maximum(m -> m.quality["layer_max_aspect_ratio"], levels) <= 2.0 * minimum(m -> m.quality["layer_max_aspect_ratio"], levels))
+        end
     end
 
     println("Boundary faces and periodic pairs")
@@ -3812,7 +3876,7 @@ begin
     let
         ro = WCore._resolve_hierarchy_options
         check("hierarchy config: a good mapping gives the defaults",
-              ro(Dict("levels" => 4)) == (levels = 4, boundary = "frozen", maxCells = 2000000))
+              ro(Dict("levels" => 4)) == (levels = 4, boundary = "frozen", maxCells = 2000000, firstHeightAt = "finest", firstHeightAtGiven = false))
         check("hierarchy config: nothing stays nothing", ro(nothing) === nothing)
         check("hierarchy config: levels is required", occursin("levels", errmsg(() -> ro(Dict("max_cells" => 10)))))
         for bad in (0, -1, 2.5, "3", true)

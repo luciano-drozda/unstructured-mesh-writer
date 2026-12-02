@@ -219,7 +219,7 @@ The derivative of the mesh with respect to the first height is not a separate in
 
 ### Boundary layers on `triangle` and `tetra` meshes
 
-The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` and `tetra` meshes with layers. It does not accept the key for the grid types or for `equilateral`, and it does not work together with `hierarchy` yet. The 3-D marker numbers are the box sides 1 to 6, the step floor 7, the step face 8, and the obstacles 100, 101, …
+The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` and `tetra` meshes with layers. It does not accept the key for the grid types or for `equilateral`. It works together with `hierarchy` (see below). The 3-D marker numbers are the box sides 1 to 6, the step floor 7, the step face 8, and the obstacles 100, 101, …
 
 ```yaml
 mesh_type: triangle
@@ -260,6 +260,21 @@ In 3-D each triangle of the layer top is the base of a prism. The writer cuts ea
 On a sphere, the mesher puts some vertices on the flat facets of its polyhedron. These vertices lie inside the sphere. Their columns end on the true sphere and are shorter than the thickness, so the first layer there is thinner than `first_height`. The columns on plane walls have exactly the thickness, except at corners. `layer_max_column_ratio` is the longest column divided by the thickness. `layer_min_volume_ratio` shows the effect of short columns on the cells.
 
 The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
+
+### Boundary layers with a hierarchy
+
+A config can have both `boundary_layers` and `hierarchy`. The writer builds the layer mesh as level 0 and refines it again and again (see "Mesh hierarchies"). One red refinement halves the height of each layer. The first height of level k is therefore the first height of level 0 divided by 2^k, and the number of layers of level k is 2^k times the number of level 0. The growth and the thickness do not change.
+
+The key `hierarchy: first_height_at` says which level holds the `first_height` of the config.
+
+| Value | Meaning |
+|---|---|
+| `finest` (default) | `first_height` is the value at the finest level. Level 0 uses 2^(levels - 1) times that value. This keeps the wall units of the finest level, which is the level that the solver uses. |
+| `coarsest` | `first_height` is the value at level 0. The finest level has a smaller value. |
+
+The key needs `boundary_layers`. `layers` and `thickness` refer to level 0. The log shows the first height and the number of layers of every level. Each level file has the group `layers`. In the record groups, `first_height` is the value of that level and `first_height_given` is the value of the config. In a refined level, `cell_layer` is the layer number of the level 0 ancestor of each cell, because the children of a prism do not follow the new sublayers. The wall distance goes to the true shape. A refined level keeps the polygon (polyhedron) of level 0 (`boundary: frozen`), so the vertices of a circle or a sphere lie a little inside it.
+
+The aspect ratio of the layer cells does not change over the levels. A multigrid solver with a point smoother converges more slowly when the aspect ratio is high. `tools/hierarchy_multigrid_check.jl` has 4 layer hierarchies. A V(2,2)-cycle with a Gauss-Seidel smoother gave the factors 0.30 to 0.66 at first heights of 0.005 to 0.06. A first height of 0.02 on the coarsest level of a box of 4 x 2 with `mesh_size` 0.5 gave 0.73 with 3 levels. The factor of 0.7 or more counts as a failure in that script. A solver for such meshes needs a line smoother or a semi-coarsening.
 
 ## Mesh hierarchies (`Writer`)
 
@@ -496,7 +511,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3913 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3992 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
