@@ -2724,6 +2724,179 @@ begin
         check("load_mesh: a missing schema_version is an error", raises(() -> W.load_mesh(none)))
     end
 
+    println("Boundary faces and periodic pairs")
+    let
+        bfDir = joinpath(dir, "bface")
+        mkpath(bfDir)
+        # One tetrahedron, with a positive and with a negative vertex order. The
+        # 4 faces are boundary faces, and the normals point out in both cases.
+        ptsT = [0.0 0.0 0.0; 1.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 1.0]
+        for cellT in ([1 2 3 4], [1 3 2 4])
+            fv, fc = W._boundary_faces3(cellT, ptsT)
+            okOut = true
+            for i in 1:size(fv, 1)
+                n = cross(ptsT[fv[i, 2], :] - ptsT[fv[i, 1], :], ptsT[fv[i, 3], :] - ptsT[fv[i, 1], :])
+                okOut &= dot(n, ptsT[fv[i, 1], :] - vec(sum(ptsT, dims = 1)) / 4) > 0
+            end
+            check("boundary faces: one tetrahedron has 4 faces with outward normals (order $(vec(cellT)))", size(fv, 1) == 4 && fc == [1, 1, 1, 1] && okOut)
+        end
+        # Two tetrahedra that share the face (2, 3, 4): 6 boundary faces.
+        ptsTwo = vcat(ptsT, [1.0 1.0 1.0])
+        fv2, fc2 = W._boundary_faces3([1 2 3 4; 2 3 4 5], ptsTwo)
+        check("boundary faces: two tetrahedra that share a face have 6 boundary faces",
+              size(fv2, 1) == 6 && Set(Tuple(sort(fv2[i, :])) for i in 1:6) ==
+              Set([(1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 5), (2, 4, 5), (3, 4, 5)]))
+        check("boundary faces: a mesh with no cells has no boundary faces", size(W._boundary_faces3(zeros(Int, 0, 4), zeros(0, 3))[1], 1) == 0)
+        # A pair of low and high vertices with no edge on the high side gives a warning.
+        logW = IOBuffer()
+        ePairs, fPairs = redirect_stdout(devnull) do
+            W._periodic_edge_face_pairs(logW, 4, [0 1], zeros(Int, 0, 3), Dict("x" => [0 2; 1 3]))
+        end
+        check("periodic pairs: an edge with no image gives a warning and no pair",
+              occursin("[warn] periodic_x: 1 edges", String(take!(logW))) && size(ePairs["x"], 1) == 0)
+        ePairs, fPairs = redirect_stdout(devnull) do
+            W._periodic_edge_face_pairs(IOBuffer(), 4, [0 1; 2 3], zeros(Int, 0, 3), Dict("x" => [0 2; 1 3]))
+        end
+        check("periodic pairs: the image of an edge is found", ePairs["x"] == reshape([0, 1], 1, 2))
+
+        cases = [
+            ("k_per", "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [3, 4, 3]\nperiodic: [true, true, true]\ndiagonal: alternate_layers\n", 3),
+            ("k_stretch", "mesh_type: kuhn\nbox_length: [2.0, 1.0, 1.0]\nn_divisions: [4, 3, 3]\nstretching_ratio: [1.2, 1.0, 1.1]\n", 3),
+            ("t_sphere_per", "mesh_type: tetra\nbox_length: [1.0, 1.0, 1.0]\nperiodic: [false, true, true]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: sphere\n    center: [0.5, 0.5, 0.5]\n    radius: 0.2\n", 3),
+            ("t_box", "mesh_type: tetra\nbox_length: [1.0, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nobstacles:\n  - shape: box\n    center: [0.5, 0.5, 0.5]\n    half_extents: [0.15, 0.2, 0.1]\n", 3),
+            ("t_step_per", "mesh_type: tetra\nbox_length: [3.0, 1.0, 1.0]\nperiodic: [false, false, true]\nmesh_options:\n  mesh_size: 0.4\nstep:\n  length: 1.0\n  height: 0.4\n", 3),
+            ("k_step", "mesh_type: kuhn\nbox_length: [3.0, 1.0, 1.0]\nn_divisions: [6, 4, 2]\nperiodic: [false, false, true]\nstep:\n  length: 1.5\n  height: 0.5\n", 3),
+            ("tri_per", "mesh_type: triangle\nbox_length: [2.0, 1.0]\nperiodic: [true, true]\nmesh_options:\n  mesh_size: 0.2\n  mesh_size_obstacle: 0.08\nobstacles:\n  - shape: circle\n    center: [1.0, 0.5]\n    radius: 0.2\n", 2),
+            ("grid_per", "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [4, 3]\nperiodic: [true, false]\ndiagonal: alternate\n", 2),
+            ("grid_plain", "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [4, 3]\n", 2),
+        ]
+        for (name, yamlText, dimC) in cases
+            yf = joinpath(bfDir, name * ".yaml")
+            write(yf, yamlText)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(bfDir, name * ".h5"))
+            L = m.boxLength
+            if dimC == 3
+                nB = size(m.faceVerts, 1)
+                # The boundary faces are the faces that occur once.
+                faceCount = Dict{Tuple{Int,Int,Int},Int}()
+                for c in 1:size(m.cells, 1), f in 1:4
+                    fv = W._face3(f)
+                    k = Tuple(sort([m.cells[c, fv[1]], m.cells[c, fv[2]], m.cells[c, fv[3]]]))
+                    faceCount[k] = get(faceCount, k, 0) + 1
+                end
+                once = Set(k for (k, v) in faceCount if v == 1)
+                check("$name: the boundary faces are the faces that occur once", Set(Tuple(sort(m.faceVerts[i, :])) for i in 1:nB) == once && length(once) == nB)
+                check("$name: n_boundary_faces equals the number of faces", HDF5.h5open(f -> Int(HDF5.attrs(f)["n_boundary_faces"]), joinpath(bfDir, name * ".h5")) == nB)
+                cellOf = [any(sort(m.faceVerts[i, :]) == sort(m.cells[m.faceCell[i], collect(W._face3(f))]) for f in 1:4) for i in 1:nB]
+                check("$name: face_cell names a cell that holds the face", all(cellOf))
+                total = zeros(3)
+                outward = true
+                area = Dict{Int,Float64}()
+                nrm = Dict{Int,Vector{Float64}}()
+                for i in 1:nB
+                    p, q, r = m.faceVerts[i, :]
+                    n = cross(m.pts[q, :] - m.pts[p, :], m.pts[r, :] - m.pts[p, :]) / 2
+                    cen = vec(sum(m.pts[m.cells[m.faceCell[i], :], :], dims = 1)) / 4
+                    outward &= dot(n, m.pts[p, :] - cen) > 0
+                    total += n
+                    area[m.faceMk[i]] = get(area, m.faceMk[i], 0.0) + norm(n)
+                    nrm[m.faceMk[i]] = get(nrm, m.faceMk[i], zeros(3)) + n
+                end
+                check("$name: every boundary face has its normal out of its cell", outward)
+                check("$name: the outward area vectors of the boundary sum to 0", norm(total) < 1e-12 * sum(values(area)))
+                check("$name: every boundary face has a marker", !any(==(0), m.faceMk))
+                # Every edge of the boundary surface belongs to 2 boundary faces.
+                ecount = Dict{Tuple{Int,Int},Int}()
+                for i in 1:nB, (a, b) in ((1, 2), (1, 3), (2, 3))
+                    k = (min(m.faceVerts[i, a], m.faceVerts[i, b]), max(m.faceVerts[i, a], m.faceVerts[i, b]))
+                    ecount[k] = get(ecount, k, 0) + 1
+                end
+                check("$name: the boundary surface is closed (every edge has 2 faces)", all(==(2), values(ecount)))
+                # A face on a box side has the marker of the side (lowest number first).
+                okSide = true
+                for i in 1:nB, d in 1:3
+                    onLo = all(abs(m.pts[v, d]) < 1e-9 for v in m.faceVerts[i, :])
+                    onHi = all(abs(m.pts[v, d] - L[d]) < 1e-9 for v in m.faceVerts[i, :])
+                    (onLo || onHi) && (okSide &= m.faceMk[i] <= 2d)
+                end
+                check("$name: a face on a box side has a marker of a box side", okSide)
+                if name == "k_per" || name == "k_stretch"
+                    check("$name: the area of the faces with marker 1 is Ly*Lz", isapprox(area[1], L[2] * L[3]; rtol = 1e-12))
+                    check("$name: the area of the faces with marker 6 is Lx*Ly", isapprox(area[6], L[1] * L[2]; rtol = 1e-12))
+                    check("$name: the normal sum of the faces with marker 2 is +Lx", isapprox(nrm[2], [L[2] * L[3], 0.0, 0.0]; atol = 1e-12))
+                end
+                if name == "t_box"
+                    check("$name: the faces of the box obstacle have the marker 100", haskey(area, 100) && !any(k -> k > 100, keys(area)))
+                    check("$name: the box obstacle surface has the area of the box", isapprox(area[100], 2 * (0.3 * 0.4 + 0.3 * 0.2 + 0.4 * 0.2); rtol = 1e-9))
+                    check("$name: the normals of the obstacle faces sum to 0 (they point into the obstacle)", norm(nrm[100]) < 1e-12)
+                end
+                if name == "t_sphere_per"
+                    check("$name: the faces of the sphere have the marker 100", haskey(area, 100))
+                    check("$name: the surface of the sphere polyhedron is close to 4 pi r^2", 0.8 * 4pi * 0.04 < area[100] < 4pi * 0.04)
+                end
+                if name == "t_step_per" || name == "k_step"
+                    check("$name: the step floor has the marker 7 and the step face the marker 8", haskey(area, 7) && haskey(area, 8))
+                    xs = name == "k_step" ? 1.5 : 1.0
+                    hs = name == "k_step" ? 0.5 : 0.4
+                    check("$name: the step floor and the step face have the exact areas", isapprox(area[7], xs * L[3]; rtol = 1e-9) && isapprox(area[8], hs * L[3]; rtol = 1e-9))
+                    check("$name: the outward normal of the step floor is -y and of the step face is -x",
+                          isapprox(nrm[7], [0.0, -xs * L[3], 0.0]; atol = 1e-9) && isapprox(nrm[8], [-hs * L[3], 0.0, 0.0]; atol = 1e-9))
+                end
+            else
+                check("$name: a 2-D mesh has no boundary face table", m.faceVerts === nothing && m.faceMk === nothing)
+            end
+            # Periodic pairs, axis by axis.
+            for (d, dn) in enumerate(("x", "y", "z")[1:dimC])
+                if !m.periodic[d]
+                    check("$name: axis $dn is not periodic, so it has no edge or face pairs", !haskey(m.perEdgePairs, dn) && !haskey(m.perFacePairs, dn))
+                    continue
+                end
+                vp = m.perPairs[dn]
+                partner = Dict(vp[r, 1] => vp[r, 2] for r in 1:size(vp, 1))
+                onLow(v) = abs(m.pts[v, d]) < 1e-9
+                onHigh(v) = abs(m.pts[v, d] - L[d]) < 1e-9
+                lowE = [e for e in 1:size(m.edges, 1) if onLow(m.edges[e, 1]) && onLow(m.edges[e, 2])]
+                highE = [e for e in 1:size(m.edges, 1) if onHigh(m.edges[e, 1]) && onHigh(m.edges[e, 2])]
+                ep = m.perEdgePairs[dn]
+                check("$name: axis $dn has one edge pair for each edge of the low side",
+                      size(ep, 1) == length(lowE) == length(highE) && Set(ep[:, 1]) == Set(lowE) && Set(ep[:, 2]) == Set(highE))
+                check("$name: axis $dn: an edge and its image have partner vertices",
+                      all(Set(partner[v] for v in m.edges[ep[r, 1], :]) == Set(m.edges[ep[r, 2], :]) for r in 1:size(ep, 1)))
+                if dimC == 3
+                    nB = size(m.faceVerts, 1)
+                    lowF = [i for i in 1:nB if all(onLow, m.faceVerts[i, :])]
+                    highF = [i for i in 1:nB if all(onHigh, m.faceVerts[i, :])]
+                    fp = m.perFacePairs[dn]
+                    check("$name: axis $dn has one face pair for each boundary face of the low side",
+                          size(fp, 1) == length(lowF) == length(highF) && Set(fp[:, 1]) == Set(lowF) && Set(fp[:, 2]) == Set(highF))
+                    nrmF(i) = cross(m.pts[m.faceVerts[i, 2], :] - m.pts[m.faceVerts[i, 1], :], m.pts[m.faceVerts[i, 3], :] - m.pts[m.faceVerts[i, 1], :]) / 2
+                    okF = true
+                    for r in 1:size(fp, 1)
+                        a, b = fp[r, 1], fp[r, 2]
+                        okF &= Set(partner[v] for v in m.faceVerts[a, :]) == Set(m.faceVerts[b, :])
+                        okF &= norm(nrmF(a) + nrmF(b)) < 1e-12 * max(1.0, norm(nrmF(a)))
+                    end
+                    check("$name: axis $dn: a face and its image have partner vertices and opposite normals", okF)
+                else
+                    check("$name: a 2-D mesh has no face pairs", isempty(m.perFacePairs))
+                end
+            end
+            # all_edge_pairs joins the edges that map onto each other over several axes.
+            nAxes = count(m.periodic)
+            if nAxes == 0
+                check("$name: a mesh with no periodic axis has no edge pairs", isempty(m.perEdgePairs) && size(m.allEdgePairs, 1) == 0)
+            else
+                perSum = sum(size(m.perEdgePairs[dn], 1) for (d, dn) in enumerate(("x", "y", "z")[1:dimC]) if m.periodic[d])
+                check("$name: all_edge_pairs has at least as many rows as the largest axis list",
+                      size(m.allEdgePairs, 1) >= maximum(size(m.perEdgePairs[dn], 1) for (d, dn) in enumerate(("x", "y", "z")[1:dimC]) if m.periodic[d]) &&
+                      (nAxes == 1 ? size(m.allEdgePairs, 1) == perSum : true))
+            end
+        end
+    end
+
     println("Gallery")
     galleryCases = [
         ("equilateral_plain", "mesh_type: equilateral\nbox_length: [1.0, 0.866]\nn_divisions: [4, 4]\nperiodic: [false, false]", 2, 27, 36, true, 0.866),
@@ -3243,7 +3416,9 @@ begin
                         (tolF == 0.0 ? reinterpret(UInt64, x) == reinterpret(UInt64, y) :
                          size(x) == size(y) && all(abs.(x .- y) .<= tolF .* max.(1.0, abs.(x)))) :
                         x isa AbstractFloat && tolF > 0.0 ? abs(x - y) <= tolF * max(1.0, abs(x)) : x == y
-                    same = haveNew && keys(a) == keys(b) && all(sameField(a[k], b[k]) for k in keys(a))
+                    # The new file may hold more datasets than the reference (boundary faces,
+                    # edge and face pairs). Every dataset of the reference must be in it, equal.
+                    same = haveNew && issubset(keys(a), keys(b)) && all(sameField(a[k], b[k]) for k in keys(a))
                     check("regression: $group/$r equals the reference output", same)
                     nCmp[] += 1
                 end

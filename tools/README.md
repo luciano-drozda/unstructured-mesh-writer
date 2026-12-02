@@ -5,8 +5,9 @@
   The group `step` has 6 configs with a backward-facing step: `gridsplit`, `kuhn`, `kuhn` with periodic z, `triangle` with a circle, `tetra` and `tetra` with periodic z. Two of them have a hierarchy.
 - `run_writer_on_configs.sh OUTDIR`: generates the configs and runs the package `Writer` on them.
   The folder is a valid `WRITER_REF_DIR` for `test_writer.jl`.
-- `compare_h5.jl REF NEW [--ref-column-major]`: bit-by-bit comparison of the `.h5` files of two folders.
-  Use the flag only for a reference written before schema version 1 (column-major matrices).
+- `compare_h5.jl REF NEW [--ref-column-major] [--strict]`: bit-by-bit comparison of the `.h5` files of two folders.
+  Use the first flag only for a reference written before schema version 1 (column-major matrices).
+  A dataset that only the new file has (for example the boundary faces) is not a difference, unless you pass `--strict`.
 - `kernel_audit.py [--profile CSV] [--out REPORT.md]`: static audit of the functions that are not kernels
   (step 0b of the GPU plan). The report is `kernel_audit.md`. The file `kernel_audit_profile.csv` is its
   profile input. `step0_times.md` holds the measured times of step 0.

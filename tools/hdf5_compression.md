@@ -90,3 +90,25 @@ Possible changes, none made:
 
 The kernels use the same code path on the CPU and the GPU, so a change here must keep the output bit for bit. The
 estimated gains are too small for that risk, so v0.0.43 leaves these steps as they are.
+
+## Boundary faces and periodic pairs (v0.0.44)
+
+A 3-D mesh now has a table of boundary faces (`boundary/face_vertices`, `face_cell`, `face_markers`), and a mesh with
+periodic axes has the edge pairs and the face pairs of the periodic sides. See the README, sections "Markers" and
+"Periodic sides".
+
+The cost on kuhn n = 50 (750 000 tetrahedra, 30 000 boundary faces), second run in a process, default compression:
+
+| Step | Time (ms) |
+|---|---|
+| Find the boundary faces (`_boundary_faces3`) and their markers | 70 to 100 |
+| Pair the edges and the faces of 3 periodic axes (7 600 edge pairs and 5 000 face pairs on one axis) | 11 |
+| Whole run | about 1.6 s. The two steps add about 0.1 s |
+
+The face search counts the faces of each cell in buckets of the lowest vertex, sorts each bucket, and keeps the faces whose
+key occurs once. It does not use the vertex markers, so it finds every boundary face of any mesh. A search that skips the
+cells with no marked vertex would be faster, but a vertex with a wrong marker would then hide a face. I did not build it.
+
+Tests: 134 new checks (face set against an independent count, outward normals, closed surface, areas of the sides, the step
+and a box obstacle, edge and face pairs for 5 periodic meshes, the warning for an edge with no image). The regression
+against the reference outputs now accepts datasets that only the new file has. The old datasets stay bit-identical.

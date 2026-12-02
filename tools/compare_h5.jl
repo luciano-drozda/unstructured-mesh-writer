@@ -1,5 +1,6 @@
 # Compare every dataset and attribute of two HDF5 trees, bit by bit.
-# Usage: julia compare_h5.jl REFDIR NEWDIR [--ref-column-major]
+# Usage: julia compare_h5.jl REFDIR NEWDIR [--ref-column-major] [--strict]
+# Without --strict, a dataset or attribute that only the new file has is not a difference.
 # It compares all *.h5 files of REFDIR with the files of the same name in
 # NEWDIR. The flag is for a reference written before schema version 1, whose
 # matrices are column-major: the script then permutes the axes of the
@@ -30,6 +31,7 @@ function same(a, b)
 end
 ref, new = ARGS[1], ARGS[2]
 flipRef = "--ref-column-major" in ARGS
+strict = "--strict" in ARGS
 nbad = 0; n = 0
 for f in sort(filter(x -> endswith(x, ".h5"), readdir(ref)))
     global n += 1
@@ -37,6 +39,9 @@ for f in sort(filter(x -> endswith(x, ".h5"), readdir(ref)))
     a, b = load(joinpath(ref, f), flipRef), load(joinpath(new, f), false)
     bad = String[]
     for k in union(keys(a), keys(b))
+        # A dataset that only the new file has is not a difference. A newer writer
+        # adds datasets (boundary faces, edge and face pairs). Pass --strict to count it.
+        (haskey(a, k) || strict) || continue
         (haskey(a, k) && haskey(b, k)) || (push!(bad, "$k only in " * (haskey(a, k) ? "ref" : "new")); continue)
         same(a[k], b[k]) || push!(bad, k)
     end
