@@ -13,7 +13,7 @@ writer_file("configs_dir/")    # every .yaml file that lies directly in the fold
 The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
 The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
 The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
-Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only.
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers").
 
 ## Generated programs, derivative files and GPU code (`Writer`)
 
@@ -100,6 +100,7 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 | `boundary/face_vertices` | (nBoundaryFaces, 3) | 3-D only. The vertices of each boundary face. They go around the face so that its normal points out of the domain. |
 | `boundary/face_cell` | (nBoundaryFaces) | 3-D only. The cell that holds each boundary face. |
 | `boundary/face_markers` | (nBoundaryFaces) | 3-D only. The marker of each boundary face (see "Markers"). |
+| `layers/wall_distance`, `layers/wall_distance_cell` | (nVertices), (nCells) | Only with `stretching_first_height`. The distance of each vertex and of each cell centroid to the nearest wall. |
 | `periodicity/*_pairs`, `all_pairs` | (nPairs, 2) | Periodic vertex pairs; only for periodic axes. |
 | `periodicity/*_edge_pairs`, `all_edge_pairs` | (nPairs, 2) | Periodic edge pairs: rows of `vertex_to_vertex`. |
 | `periodicity/*_face_pairs` | (nPairs, 2) | 3-D only. Periodic face pairs: rows of `boundary/face_vertices`. |
@@ -186,8 +187,31 @@ meas = zeros(size(m.cells, 1))
 signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 ```
 
-The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `perCellPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
+The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `layers` (`nothing`, or the record of the group `layers`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `perCellPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
 The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1. A file of an older writer has no face table and no edge or face pairs, and `load_mesh` gives `nothing` and empty dictionaries for them.
+
+## Wall grading and boundary layers (`Writer`)
+
+This section describes the grading of the grid types toward walls. The graded ends of the axes are the walls.
+
+### First-height grading on grids
+
+The key `stretching_first_height` (`gridsplit` and `kuhn`) gives the width of the first cell at the end of an axis. It has one number for each axis. The value 0 turns it off on that axis.
+
+```yaml
+mesh_type: gridsplit
+box_length: [4.0, 2.0]
+n_divisions: [8, 40]
+periodic: [true, false]
+stretching_first_height: [0.0, 0.02]   # the first cell next to each wall is 0.02 high
+stretching_symmetric: [false, true]    # both ends of y are walls
+```
+
+A positive value grades toward the low end of the axis. A negative value grades toward the high end. With `stretching_symmetric` the value holds at both ends and `n_divisions` must be even. The writer solves for the ratio of consecutive cell widths by bisection. It uses the ratio as `stretching_ratio`, so the kernel `stretch_positions_kernel` and the derivative files do not change. An axis must not have both `stretching_first_height` and a `stretching_ratio` other than 1. The first cell must be smaller than the uniform width, because the cells grow away from the wall. A step is not possible with this key yet.
+
+The writer logs the ratio and the range of the widths. The HDF5 file gets the group `layers`. Its attributes are `kind` (`grid_first_height`), `first_height`, `stretching_ratio`, `stretching_symmetric` (one entry for each axis) and `wall_markers` (the box side markers of the graded ends). Its datasets are `wall_distance` (each vertex) and `wall_distance_cell` (each cell centroid). The distance is the distance to the nearest graded end. The group exists only when the key is present, so the other files do not change.
+
+The derivative of the mesh with respect to the first height is not a separate input. The independent variable of the derivative file stays the ratio. The ratio is a function of the first height, the length and the number of cells. Use the chain rule outside the derivative file.
 
 ## Mesh hierarchies (`Writer`)
 
@@ -424,7 +448,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3530 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3571 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery

@@ -1220,6 +1220,7 @@ keyTable = [
     ("diagonal", "backslash", "main", ("gridsplit", "kuhn")),
     ("stretching_ratio", [1.1, 1.1], [1.1, 1.1, 1.1], ("gridsplit", "kuhn")),
     ("stretching_symmetric", [false, false], [false, false, false], ("gridsplit", "kuhn")),
+    ("stretching_first_height", [0.0, 0.0], [0.0, 0.0, 0.0], ("gridsplit", "kuhn")),
     ("obstacles", [Dict("shape" => "circle", "center" => [1.0, 0.5], "radius" => 0.1)],
                   [Dict("shape" => "sphere", "center" => [0.5, 0.5, 0.5], "radius" => 0.1)], ("triangle", "tetra")),
     ("mesh_options", Dict("mesh_size" => 0.2), Dict("mesh_size" => 0.2), ("triangle", "tetra")),
@@ -2722,6 +2723,124 @@ begin
             HDF5.attrs(f)["dimension"] = 2
         end
         check("load_mesh: a missing schema_version is an error", raises(() -> W.load_mesh(none)))
+    end
+
+    println("First-height grading")
+    let
+        fhDir = joinpath(dir, "firstheight")
+        mkpath(fhDir)
+        # The solver: the first cell has the requested width, the widths sum to
+        # the length, and the grading goes to the requested end.
+        worstFirst = 0.0
+        okSum = true
+        for (n, L, h, sym) in [(40, 2.0, 0.01, false), (40, 2.0, -0.01, false), (40, 2.0, 0.01, true),
+                               (64, 1.0, 1e-4, true), (10, 1.0, 1e-6, false), (7, 3.0, 0.2, false), (40, 2.0, 0.05, false)]
+            r = W._first_height_ratio(n, L, h, sym, "y")
+            pos = zeros(n + 1)
+            W.stretch_positions_kernel(n, div(n, 2), n - div(n, 2), r, sym ? 1 : 0, pos)
+            pos .*= L
+            w = diff(pos)
+            worstFirst = max(worstFirst, abs((h > 0 ? w[1] : w[end]) - abs(h)) / L)
+            okSum &= abs(pos[end] - L) < 1e-14 * L
+            sym && (worstFirst = max(worstFirst, abs(w[end] - abs(h)) / L))
+        end
+        check("first height: the first cell has the requested width (worst $(worstFirst) of the length)", worstFirst < 1e-12)
+        check("first height: the widths sum to the length", okSum)
+        check("first height: a value equal to the uniform width gives the ratio 1", W._first_height_ratio(40, 2.0, 0.05, false, "y") == 1.0)
+        check("first height: a positive value gives a ratio above 1, a negative value below 1",
+              W._first_height_ratio(40, 2.0, 0.01, false, "y") > 1 && W._first_height_ratio(40, 2.0, -0.01, false, "y") < 1)
+        msgBig = errmsg(() -> W._first_height_ratio(40, 2.0, 0.06, false, "y"))
+        check("first height: a value above the uniform width is an error that names the axis",
+              msgBig !== nothing && occursin("axis y", msgBig) && occursin("larger than the uniform width", msgBig))
+        check("first height: a value that overflows the grid is an error",
+              occursin("ratio", something(errmsg(() -> W._first_height_ratio(1000, 1.0, 1e-310, false, "z")), "")))
+        # The config check.
+        base() = Dict{Any,Any}("mesh_type" => "gridsplit", "box_length" => [2.0, 1.0], "n_divisions" => [10, 20])
+        cfgOk = base(); cfgOk["stretching_first_height"] = [0.0, 0.01]
+        cc = W._check_config(cfgOk)
+        check("first height: the config check stores the ratio of the graded axis and keeps 1 on the other",
+              cc["stretching_ratio"][1] == 1.0 && cc["stretching_ratio"][2] > 1.0 && cc["stretching_first_height"] == [0.0, 0.01])
+        cfgZero = base(); cfgZero["stretching_first_height"] = [0.0, 0.0]
+        check("first height: only zeros keep the ratios at 1", W._check_config(cfgZero)["stretching_ratio"] == [1.0, 1.0])
+        for (label, edit, word) in [
+                ("the wrong number of entries", c -> c["stretching_first_height"] = [0.01], "needs 2 numbers"),
+                ("a string", c -> c["stretching_first_height"] = [0.0, "a"], "finite numbers"),
+                ("a ratio on the same axis", c -> (c["stretching_first_height"] = [0.0, 0.01]; c["stretching_ratio"] = [1.0, 1.1]), "Give only one"),
+                ("a negative value with symmetric", c -> (c["stretching_first_height"] = [0.0, -0.01]; c["stretching_symmetric"] = [false, true]), "positive"),
+                ("an odd n with symmetric", c -> (c["stretching_first_height"] = [0.0, 0.01]; c["stretching_symmetric"] = [false, true]; c["n_divisions"] = [10, 21]), "even n_divisions"),
+                ("a step", c -> (c["stretching_first_height"] = [0.0, 0.01]; c["step"] = Dict("length" => 1.0, "height" => 0.5); c["box_length"] = [2.0, 1.0]), "step"),
+            ]
+            c = base(); edit(c)
+            if word == "step"
+                # The error comes when the layers record is made, after the config check.
+                msg = errmsg(() -> W._grid_layers_record(W._check_config(c), zeros(1, 3), zeros(Int, 1, 3), 2))
+                check("first height: $label is an error", msg !== nothing && occursin("step", msg))
+            else
+                msg = errmsg(() -> W._check_config(c))
+                check("first height: $label is an error", msg !== nothing && occursin(word, msg))
+            end
+        end
+        # The files: a channel with symmetric grading in y, a flat plate with grading at one end,
+        # and a 3-D duct. The wall distance is the distance to the graded ends.
+        fhCases = [
+            ("fh_channel", "mesh_type: gridsplit\nbox_length: [4.0, 2.0]\nn_divisions: [8, 40]\nperiodic: [true, false]\nstretching_first_height: [0.0, 0.02]\nstretching_symmetric: [false, true]\n",
+                 2, [1, 3], 2, [0.0, 0.02]),
+            ("fh_plate", "mesh_type: gridsplit\nbox_length: [2.0, 1.0]\nn_divisions: [6, 30]\nstretching_first_height: [0.0, 0.01]\n",
+                 2, [1], 2, [0.0, 0.01]),
+            ("fh_high", "mesh_type: gridsplit\nbox_length: [2.0, 1.0]\nn_divisions: [20, 6]\nstretching_first_height: [-0.01, 0.0]\n",
+                 2, [2], 1, [-0.01, 0.0]),
+            ("fh_duct", "mesh_type: kuhn\nbox_length: [2.0, 1.0, 1.0]\nn_divisions: [4, 12, 12]\nperiodic: [true, false, false]\nstretching_first_height: [0.0, 0.03, 0.03]\nstretching_symmetric: [false, true, true]\n",
+                 3, [3, 4, 5, 6], 2, [0.0, 0.03, 0.03]),
+        ]
+        for (name, yamlText, dimC, wantMk, gAxis, fhWant) in fhCases
+            yf = joinpath(fhDir, name * ".yaml")
+            write(yf, yamlText)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(fhDir, name * ".h5"))
+            check("first height $name: the file has the layers group with the right attributes",
+                  m.layers !== nothing && m.layers.kind == "grid_first_height" && m.layers.firstHeight == fhWant &&
+                  m.layers.wallMarkers == wantMk)
+            L = m.boxLength
+            lo = [m.layers.symmetric[d] == 1 || fhWant[d] > 0 for d in 1:dimC]
+            hi = [m.layers.symmetric[d] == 1 || fhWant[d] < 0 for d in 1:dimC]
+            function wdRef(x)
+                d = Inf
+                for a in 1:dimC
+                    lo[a] && (d = min(d, x[a]))
+                    hi[a] && (d = min(d, L[a] - x[a]))
+                end
+                return d
+            end
+            worstV = maximum(abs(m.layers.wallDistance[i] - wdRef(m.pts[i, :])) for i in 1:size(m.pts, 1))
+            cen = [sum(m.pts[m.cells[c, k], :] for k in 1:size(m.cells, 2)) / size(m.cells, 2) for c in 1:size(m.cells, 1)]
+            worstC = maximum(abs(m.layers.wallDistanceCell[c] - wdRef(cen[c])) for c in 1:size(m.cells, 1))
+            check("first height $name: the vertex wall distance is the distance to the graded ends (worst $(worstV))", worstV < 1e-13)
+            check("first height $name: the cell wall distance uses the centroid (worst $(worstC))", worstC < 1e-13)
+            # The smallest nonzero wall distance of a vertex is the first cell width.
+            hFirst = minimum(filter(>(1e-12), m.layers.wallDistance))
+            check("first height $name: the first vertex above a wall is at the requested height ($(hFirst))", abs(hFirst - abs(fhWant[gAxis])) < 1e-12)
+            check("first height $name: the box markers of the walls exist among the vertex markers", all(mk -> any(==(mk), m.ptMk), wantMk))
+        end
+        # A config without the key has no layers group.
+        yf = joinpath(fhDir, "fh_none.yaml")
+        write(yf, "mesh_type: gridsplit\nbox_length: [2.0, 1.0]\nn_divisions: [6, 3]\nstretching_ratio: [1.0, 1.2]\n")
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        check("first height: a config without the key has no layers group", W.load_mesh(joinpath(fhDir, "fh_none.h5")).layers === nothing)
+        # The mesh of a first-height config equals the mesh of the ratio that the solver found.
+        r2 = W._first_height_ratio(20, 1.0, 0.01, false, "y")
+        for (nameA, yA, nameB, yB) in [("fh_a", "mesh_type: gridsplit\nbox_length: [2.0, 1.0]\nn_divisions: [6, 20]\nstretching_first_height: [0.0, 0.01]\n",
+                                        "fh_b", "mesh_type: gridsplit\nbox_length: [2.0, 1.0]\nn_divisions: [6, 20]\nstretching_ratio: [1.0, $(repr(r2))]\n")]
+            write(joinpath(fhDir, nameA * ".yaml"), yA); write(joinpath(fhDir, nameB * ".yaml"), yB)
+            redirect_stdout(devnull) do
+                genmain(joinpath(fhDir, nameA * ".yaml")); genmain(joinpath(fhDir, nameB * ".yaml"))
+            end
+            mA = W.load_mesh(joinpath(fhDir, nameA * ".h5")); mB = W.load_mesh(joinpath(fhDir, nameB * ".h5"))
+            check("first height: the mesh equals the mesh of the solved ratio", mA.pts == mB.pts && mA.cells == mB.cells)
+        end
     end
 
     println("Boundary faces and periodic pairs")

@@ -30,6 +30,7 @@ Keys in the YAML file:
                         Default: backslash (gridsplit), main (kuhn).
     stretching_ratio    gridsplit and kuhn.     Error.
     stretching_symmetric  gridsplit and kuhn.   Error.
+    stretching_first_height  gridsplit and kuhn. Error.
     obstacles           Error if not empty.     Optional.
     mesh_options        Error.                  Required.
     step                Optional. Not for       Optional.
@@ -52,6 +53,17 @@ for a key that does not fit the mesh type names the key and the type.
 
     diagonal for gridsplit: backslash, slash, alternate.
     diagonal for kuhn: main, flip_x, flip_y, flip_z, alternate_layers.
+
+The key stretching_first_height gives the width of the first cell at
+the end of an axis. It has one number for each axis. The value 0 turns
+it off on that axis. A positive value grades toward the low end of the
+axis. A negative value grades toward the high end. With
+stretching_symmetric the value holds at both ends, and n_divisions
+must be even. The writer finds the ratio of consecutive cell widths and
+uses it as stretching_ratio. An axis that has a first height must not
+have a stretching_ratio other than 1. The first cell must be smaller
+than the uniform width. The ratio and the first heights go to the group
+layers of the HDF5 file.
 
 An obstacle record has the keys shape, center, and one more key.
     triangle: shape circle with radius, or shape rectangle with
@@ -2532,6 +2544,71 @@ function root_tetra_volumes(pts0, cells, nPts, nCells, scale, pts, meas)
     end
     scale_positions_kernel(pts, nPts, 3, scale)
     signed_measure_3d_kernel(cells, pts, nCells, meas)
+    return nothing
+end
+
+# ── Wall distance kernels ─────────────────────────────────────────────
+
+# wall_distance_box_kernel(nPts, dim, pts, boxLength, wallLow, wallHigh, wd)
+#
+# Compute the distance of each vertex to the nearest wall side of a box.
+# The box is [0, boxLength[a]] along each axis a. A side is a wall when
+# its flag is 1. A side that is not a wall adds 1e300 to the distance, so
+# the minimum skips it. The caller gives at least one wall side.
+#
+# nPts: number of vertices
+# dim: number of axes, 2 or 3
+# pts: nPts-by-3 vertex coordinates
+# boxLength: box length along each axis
+# wallLow: length-dim flags. 1 when the side at coordinate 0 is a wall
+# wallHigh: length-dim flags. 1 when the side at the box length is a wall
+# wd: length-nPts output array of distances
+function wall_distance_box_kernel(nPts, dim, pts, boxLength, wallLow, wallHigh, wd)
+    for i = 1:nPts
+        d = 1.0e300
+        # The loop over the axes carries a running minimum.
+        for a = 1:dim
+            dLow = pts[i, a] + (1 - wallLow[a]) * 1.0e300
+            dHigh = boxLength[a] - pts[i, a] + (1 - wallHigh[a]) * 1.0e300
+            d = min(d, min(dLow, dHigh))
+        end
+        # Rounding can give a tiny negative value on a wall.
+        wd[i] = max(d, 0.0)
+    end
+    return nothing
+end
+
+# wall_distance_box_cell_kernel(nCells, dim, cells, pts, boxLength, wallLow, wallHigh, wd)
+#
+# Compute the distance of each cell centroid to the nearest wall side of
+# a box. The centroid is the mean of the dim + 1 vertices of the cell.
+# The sides and the flags are the same as in wall_distance_box_kernel.
+#
+# nCells: number of cells
+# dim: number of axes, 2 or 3
+# cells: nCells-by-(dim+1) array of 1-based vertex numbers
+# pts: nPts-by-3 vertex coordinates
+# boxLength: box length along each axis
+# wallLow: length-dim flags. 1 when the side at coordinate 0 is a wall
+# wallHigh: length-dim flags. 1 when the side at the box length is a wall
+# wd: length-nCells output array of distances
+function wall_distance_box_cell_kernel(nCells, dim, cells, pts, boxLength, wallLow, wallHigh, wd)
+    for c = 1:nCells
+        d = 1.0e300
+        # The loop over the axes carries a running minimum.
+        for a = 1:dim
+            s = 0.0
+            for k = 1:dim + 1
+                v = cells[c, k]
+                s = s + pts[v, a]
+            end
+            x = s / (dim + 1)
+            dLow = x + (1 - wallLow[a]) * 1.0e300
+            dHigh = boxLength[a] - x + (1 - wallHigh[a]) * 1.0e300
+            d = min(d, min(dLow, dHigh))
+        end
+        wd[c] = max(d, 0.0)
+    end
     return nothing
 end
 
@@ -6614,6 +6691,85 @@ function _edge_markers_grid_2d(edges::Matrix{Int}, nx::Int, ny::Int)
     return edgeMk
 end
 
+# Return the sum of the first m powers of r = exp(s). The sum is 1 + r +
+# ... + r^(m-1). The form expm1(m s) / expm1(s) keeps full precision for
+# small s. At s = 0 the sum is m.
+function _geometric_sum(m::Int, s::Float64)
+    s == 0.0 && return Float64(m)
+    return expm1(m * s) / expm1(s)
+end
+
+# Find the ratio of consecutive cell widths that gives a first cell of
+# width h on an axis. The axis has n cells and the length L. With
+# symmetric true, each half has n / 2 cells and the length L / 2. A
+# positive h puts the small cells at the low end, a negative h at the
+# high end. The cell widths grow by the ratio from the first cell, so a
+# first cell larger than the uniform width has no solution. The function
+# uses bisection on the logarithm of the ratio. It stops with an error
+# for no solution and for a ratio that makes the grid overflow.
+function _first_height_ratio(n::Int, L::Float64, h::Float64, symmetric::Bool, axisName::AbstractString)
+    h != 0.0 || error("stretching_first_height on axis $axisName must not be 0 here")
+    m = symmetric ? div(n, 2) : n
+    Lh = symmetric ? 0.5 * L : L
+    target = Lh / abs(h)
+    # The uniform grid has a sum of m. A smaller target has no ratio above 1.
+    if target < m * (1.0 - 1.0e-12)
+        error("stretching_first_height on axis $axisName: the first cell $(abs(h)) is larger than the " *
+              "uniform width $(Lh / m). Use a smaller value, more cells, or a ratio.")
+    end
+    if abs(target - m) <= 1.0e-12 * m
+        return 1.0
+    end
+    # The largest log-ratio keeps ratio^m below exp(700), as the kernel needs.
+    sHigh = 700.0 / m
+    if target > _geometric_sum(m, sHigh)
+        error("stretching_first_height on axis $axisName: the first cell $(abs(h)) needs a ratio " *
+              "above exp($(round(sHigh, digits = 3))) for $m cells. Use a larger value or more cells.")
+    end
+    sLow = 0.0
+    for _ in 1:200
+        sMid = 0.5 * (sLow + sHigh)
+        if _geometric_sum(m, sMid) < target
+            sLow = sMid
+        else
+            sHigh = sMid
+        end
+    end
+    s = 0.5 * (sLow + sHigh)
+    return h > 0.0 ? exp(s) : exp(-s)
+end
+
+# Check stretching_first_height and turn it into a ratio for each axis.
+# The key has dim numbers. An axis with 0 keeps its stretching_ratio.
+# The function stores the ratios in cfg["stretching_ratio"] and the first
+# heights in cfg["stretching_first_height"] as Float64 values.
+function _resolve_first_height!(cfg::Dict, dim::Int)
+    fh = cfg["stretching_first_height"]
+    (fh isa AbstractVector && length(fh) == dim) ||
+        error("'stretching_first_height' needs $dim numbers, one for each axis")
+    all(v -> v isa Real && !(v isa Bool) && isfinite(v), fh) ||
+        error("'stretching_first_height' needs finite numbers, 0 turns the key off on an axis")
+    heights = Float64.(fh)
+    ratios = Float64.(cfg["stretching_ratio"])
+    for d in 1:dim
+        heights[d] == 0.0 && continue
+        axisName = _dirs()[d]
+        ratios[d] == 1.0 ||
+            error("axis $axisName has stretching_first_height and stretching_ratio. Give only one of them.")
+        sym = Bool(cfg["stretching_symmetric"][d])
+        n = Int(cfg["n_divisions"][d])
+        if sym
+            heights[d] > 0.0 || error("stretching_first_height on axis $axisName must be positive with stretching_symmetric")
+            (n >= 2 && iseven(n)) ||
+                error("stretching_first_height with stretching_symmetric needs an even n_divisions on axis $axisName, got $n")
+        end
+        ratios[d] = _first_height_ratio(n, Float64(cfg["box_length"][d]), heights[d], sym, axisName)
+    end
+    cfg["stretching_ratio"] = ratios
+    cfg["stretching_first_height"] = heights
+    return cfg
+end
+
 # Fill nx+1 breakpoints, scaled to [0, L], from cfg's stretching keys
 # for axis d (1-based). Falls back to uniform spacing when cfg carries
 # no stretching keys at all (the equilateral case).
@@ -6629,6 +6785,11 @@ function _axis_positions(logBuf::IOBuffer, cfg::Dict, d::Int, n::Int, L::Float64
     end
     stretch_positions_kernel(n, div(n, 2), n - div(n, 2), ratio, symmetric, pos)
     scale_positions_kernel(pos, n + 1, 1, [L])
+    if haskey(cfg, "stretching_first_height") && cfg["stretching_first_height"][d] != 0.0
+        w = diff(pos)
+        _log(logBuf, "  first-height grading on axis $(_dirs()[d]): first cell $(cfg["stretching_first_height"][d]), " *
+             "ratio $(round(ratio, sigdigits = 8)), widths from $(round(minimum(w), sigdigits = 6)) to $(round(maximum(w), sigdigits = 6))")
+    end
     return pos
 end
 
@@ -7043,6 +7204,55 @@ function _build_mesh(logBuf::IOBuffer, cfg::Dict)
     mt == "triangle" && return Base.invokelatest(_build_triangle, logBuf, cfg)
     mt == "tetra" && return Base.invokelatest(_build_tetra, logBuf, cfg)
     error("mesh_type must be one of $(join(_mesh_types(), ", ")), got '$mt'")
+end
+
+# Return the box side markers that bound a wall on each axis. A 2-D box
+# has 1 bottom, 2 right, 3 top and 4 left. A 3-D box has 1 and 2 for x,
+# 3 and 4 for y, 5 and 6 for z. Each side lists low then high.
+function _box_side_marker(dim::Int, axis::Int, high::Bool)
+    if dim == 3
+        return 2 * axis - 1 + (high ? 1 : 0)
+    end
+    axis == 1 && return high ? 2 : 4
+    return high ? 3 : 1
+end
+
+# Make the layers record of a structured grid that has a first height.
+# Return nothing for a config without stretching_first_height or with
+# only zeros. The record holds the wall flags, the wall markers and the
+# fields of the wall distance. The graded ends are the walls. A positive
+# first height gives the low end. A negative one gives the high end.
+# With stretching_symmetric both ends are walls.
+function _grid_layers_record(cfg::Dict, pts3d::Matrix{Float64}, cells::Matrix{Int}, dim::Int)
+    haskey(cfg, "stretching_first_height") || return nothing
+    fh = cfg["stretching_first_height"]
+    any(!=(0.0), fh) || return nothing
+    cfg["step"] === nothing ||
+        error("stretching_first_height does not work with 'step' yet. The step walls need boundary layers on a Delaunay mesh.")
+    wallLow = zeros(Int, dim)
+    wallHigh = zeros(Int, dim)
+    markers = Int[]
+    for d in 1:dim
+        fh[d] == 0.0 && continue
+        sym = Bool(cfg["stretching_symmetric"][d])
+        if sym || fh[d] > 0.0
+            wallLow[d] = 1
+            push!(markers, _box_side_marker(dim, d, false))
+        end
+        if sym || fh[d] < 0.0
+            wallHigh[d] = 1
+            push!(markers, _box_side_marker(dim, d, true))
+        end
+    end
+    boxLength = collect(Float64.(cfg["box_length"]))
+    wdVertex = zeros(Float64, size(pts3d, 1))
+    wdCell = zeros(Float64, size(cells, 1))
+    wall_distance_box_kernel(size(pts3d, 1), dim, pts3d, boxLength, wallLow, wallHigh, wdVertex)
+    wall_distance_box_cell_kernel(size(cells, 1), dim, cells, pts3d, boxLength, wallLow, wallHigh, wdCell)
+    return (kind = "grid_first_height", firstHeight = collect(Float64.(fh)),
+            ratio = collect(Float64.(cfg["stretching_ratio"])),
+            symmetric = Int.(Bool.(cfg["stretching_symmetric"])), wallMarkers = sort(markers),
+            wallDistance = wdVertex, wallDistanceCell = wdCell)
 end
 
 # Compute the edge markers of a 2-D grid mesh from the edge array.
@@ -7526,12 +7736,12 @@ function _check_config(cfg)
             error("'obstacles' is not valid for mesh_type='$mt'. A structured grid has no obstacles.")
         end
         if mt == "equilateral"
-            for key in ("diagonal", "stretching_ratio", "stretching_symmetric")
+            for key in ("diagonal", "stretching_ratio", "stretching_symmetric", "stretching_first_height")
                 haskey(cfg, key) && error("'$key' is not valid for mesh_type='$mt'")
             end
         end
     else
-        for key in ("n_divisions", "diagonal", "stretching_ratio", "stretching_symmetric")
+        for key in ("n_divisions", "diagonal", "stretching_ratio", "stretching_symmetric", "stretching_first_height")
             haskey(cfg, key) && error("'$key' is not valid for mesh_type='$mt'")
         end
         haskey(cfg, "mesh_options") ||
@@ -7560,6 +7770,7 @@ function _check_config(cfg)
         end
         all(r -> r isa Real && r > 0, cfg["stretching_ratio"]) ||
             error("'stretching_ratio' needs positive numbers, the ratio between consecutive cell widths")
+        haskey(cfg, "stretching_first_height") && _resolve_first_height!(cfg, dim)
     end
 
     # ---- Convert the values.
@@ -7927,6 +8138,15 @@ function load_mesh(path::AbstractString)
                          vertexParents = level > 0 ? Int.(rd(h, "fine_vertex_parents")) .+ 1 : nothing,
                          cellParent = level > 0 ? Int.(rd(h, "cell_parent")) .+ 1 : nothing)
         end
+        layers = nothing
+        if haskey(f, "layers")
+            lg = f["layers"]
+            la = attrs(lg)
+            layers = (kind = String(la["kind"]), firstHeight = Float64.(la["first_height"]),
+                      ratio = Float64.(la["stretching_ratio"]), symmetric = Int.(la["stretching_symmetric"]),
+                      wallMarkers = Int.(la["wall_markers"]),
+                      wallDistance = rd(lg, "wall_distance"), wallDistanceCell = rd(lg, "wall_distance_cell"))
+        end
         return (dim = dim, meshType = String(a["mesh_type"]), boxLength = Float64.(a["box_length"]),
                 schemaVersion = version, quality = quality,
                 pts = pts, cells = cells, edges = edges, c2e = c2e,
@@ -7936,7 +8156,7 @@ function load_mesh(path::AbstractString)
                 periodic = periodic, perPairs = perPairs, allPairs = allPairs,
                 perEdgePairs = perEdgePairs, allEdgePairs = allEdgePairs, perFacePairs = perFacePairs,
                 perCellPairs = perCellPairs,
-                obstacles = obstacles,
+                obstacles = obstacles, layers = layers,
                 hierarchy = hierarchy, step = step)
     end
 end
@@ -8023,7 +8243,7 @@ end
 function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, cellVol, cvn, vertexVol,
                     v2cOff, v2cIdx, ptMk, edgeMk, quality::Dict{String,Float64},
                     periodic::Tuple, perPairs::Dict, allPairs, box::Tuple, dim::Int,
-                    obstacles::Vector, hier, step = nothing, topo = nothing)
+                    obstacles::Vector, hier, step = nothing, topo = nothing, layers = nothing)
     h5open(h5Path, "w") do f
         attrs(f)["schema_version"] = 1
         attrs(f)["mesh_type"] = _h5_mesh_type(meshType)
@@ -8080,6 +8300,17 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
             for (dname, arr) in topo.cellPairs
                 _write_ds(p, "$(dname)_cell_pairs", arr)
             end
+        end
+
+        if layers !== nothing
+            lg = create_group(f, "layers")
+            attrs(lg)["kind"] = layers.kind
+            attrs(lg)["first_height"] = layers.firstHeight
+            attrs(lg)["stretching_ratio"] = layers.ratio
+            attrs(lg)["stretching_symmetric"] = layers.symmetric
+            attrs(lg)["wall_markers"] = layers.wallMarkers
+            _write_ds(lg, "wall_distance", layers.wallDistance)
+            _write_ds(lg, "wall_distance_cell", layers.wallDistanceCell)
         end
 
         if step !== nothing
@@ -8360,7 +8591,8 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
                res.obstacles, hier, res.step,
                (faceVerts = faceVertsOut, faceCell = faceCellOut, faceMk = faceMk,
                 edgePairs = edgePairs, allEdgePairs = allEdgePairs, facePairs = facePairs,
-                cellPairs = cellPairs))
+                cellPairs = cellPairs),
+               _grid_layers_record(cfg, pts3d, cells, dim))
     write_xdmf(logBuf, xdmfPath, hdf5Path, nPts, nCells, size(edges, 1), dim, mt)
 
     terminalText = String(take!(logBuf))
