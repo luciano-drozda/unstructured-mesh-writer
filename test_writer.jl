@@ -3281,6 +3281,67 @@ begin
         end
     end
 
+    println("Layer cells with no volume at a convex edge")
+    let
+        # Unit test of the repair: the vertex 2 lies inside the edge from 1 to 3. The cell 1 has no volume.
+        ptsU = [0.0 0.0 0.0; 0.0 0.0 0.5; 0.0 0.0 1.0; 1.0 0.0 0.0; 0.0 1.0 0.0]
+        tU, lU = W._split_collinear_layer_cells([1 3 2 4; 1 3 4 5], [1, 2], ptsU)
+        sets = Set(Tuple(sort(tU[r, :])) for r in 1:size(tU, 1))
+        check("flat layer cells: the cell with no volume goes and the cell on the long edge is cut in two",
+              size(tU, 1) == 2 && sets == Set([(1, 2, 4, 5), (2, 3, 4, 5)]) && lU == [2, 2])
+        tN, lN = W._split_collinear_layer_cells([1 2 4 5; 2 3 4 5], [1, 2], ptsU)
+        check("flat layer cells: a mesh without a collinear triple does not change", tN == [1 2 4 5; 2 3 4 5] && lN == [1, 2])
+        # The guard: a cell with no volume is an error with a message.
+        ptsG = [0.0 0.0 0.0; 1.0 0.0 0.0; 2.0 0.0 0.0; 0.0 1.0 0.0]
+        measG = zeros(1)
+        W.signed_measure_3d_kernel([1 2 3 4], ptsG, 1, measG)
+        msgG = errmsg(() -> W._check_layer_cells(measG, [1 2 3 4], ptsG, 3))
+        check("flat layer cells: a layer cell with no volume gives an error that names the cell", msgG !== nothing && occursin("1 layer cells have no volume", msgG) && occursin("Change the first height", msgG))
+        # Numbers of the columns: the columns with one foot get consecutive numbers.
+        cutNum = W._layer_cut_numbers([5, 1, 9, 2], [10, 20, 10, 30])
+        check("column numbers: the columns with one foot are consecutive", abs(cutNum[1] - cutNum[3]) == 1 && sort(cutNum) == [1, 2, 3, 4])
+        zDir = joinpath(dir, "layersz")
+        mkpath(zDir)
+        stepYaml(ms, fh, nl, g) = "mesh_type: tetra\nbox_length: [4.0, 1.0, 0.5]\nperiodic: [false, false, true]\nstep:\n  length: 0.5\n  height: 0.5\nmesh_options:\n  mesh_size: $ms\n  mesh_size_obstacle: 0.12\nboundary_layers:\n  - walls: [3, 4, 7, 8]\n    first_height: $fh\n    growth: $g\n    layers: $nl\nhierarchy:\n  levels: 3\n"
+        # The first case had 6 cells with no volume. The second has 3 feet on one line of the step edge, and one of them is a middle foot.
+        for (name, ms, fh, nl, g) in (("blz_original", 0.2, 0.01, 2, 1.3), ("blz_three_layers", 0.2, 0.005, 3, 1.3))
+            yf = joinpath(zDir, name * ".yaml")
+            write(yf, stepYaml(ms, fh, nl, g))
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            levels = W.load_hierarchy(yf)
+            for (k, m) in enumerate(levels)
+                nC = size(m.cells, 1)
+                meas = zeros(nC)
+                W.signed_measure_3d_kernel(m.cells, m.pts, nC, meas)
+                check("$name level $(k - 1): every cell has a positive volume", all(>(0), meas))
+                check("$name level $(k - 1): the volume equals the exact volume", abs(sum(meas) - (4.0 * 1.0 * 0.5 - 0.5 * 0.5 * 0.5)) < 1e-8)
+                # The face table of the finest level is large. The levels 0 and 1 show a hanging vertex as well.
+                k <= 2 || continue
+                table = face_table(m.cells)
+                check("$name level $(k - 1): each face belongs to 1 or 2 cells", all(v -> length(v) in (1, 2), values(table)))
+                area = 0.0
+                for (key, owners) in table
+                    length(owners) == 1 || continue
+                    p = m.pts[collect(key), :]
+                    area += 0.5 * norm(cross(p[2, :] - p[1, :], p[3, :] - p[1, :]))
+                end
+                check("$name level $(k - 1): the boundary surface has the area of the box with the step ($(round(area, digits = 6)))", abs(area - 12.5) < 1e-8)
+            end
+        end
+        # Two cases that the mesher cannot cut into good prisms. The writer stops with a message and does not write cells that overlap.
+        for (name, ms, fh, nl, g, want) in (("blz_overlap", 0.3, 0.01, 2, 1.3, "layer prisms overlap"), ("blz_overlap_b", 0.15, 0.01, 3, 1.2, "layer prisms overlap"),
+                                            ("blz_flat", 0.15, 0.004, 4, 1.2, "layer cells have no volume"))
+            yf = joinpath(zDir, name * ".yaml")
+            write(yf, stepYaml(ms, fh, nl, g))
+            msg = redirect_stdout(devnull) do
+                errmsg(() -> genmain(yf))
+            end
+            check("$name: the writer stops with a message that names the problem", msg !== nothing && occursin(want, msg) && (occursin("Reduce the first height", msg) || occursin("Change the first height", msg)))
+        end
+    end
+
     println("Large mesh limits")
     let
         # Chunks: a small dataset is one chunk. A large one is cut along the last Julia axis.

@@ -2863,6 +2863,46 @@ function layer_split_prisms_3d_kernel(nFaces, nLayers, faceCols, colIds, colNum,
     return nothing
 end
 
+# layer_prism_check_kernel(nPrisms, meas, bad)
+#
+# Find the prisms of a 3-D layer whose 3 tetrahedra overlap. The 3 tetrahedra
+# of a good prism have the signed volumes with alternating signs. The first
+# and the third have one sign, and the second has the other sign. A tetrahedron
+# with no volume has no sign and does not count. Two tetrahedra with the same
+# sign, in the wrong places, lie on the same side of their common face. They
+# overlap. This happens at a convex edge when the 3 wall-side points of a
+# prism lie on one line.
+#
+# nPrisms: number of prisms. Prism g owns the entries 3 g - 2 to 3 g of meas
+# meas: signed volume of each tetrahedron before the orientation is fixed
+# bad: length-nPrisms output array. It holds 1 for a prism that overlaps, and 0 for the others
+function layer_prism_check_kernel(nPrisms, meas, bad)
+    for g = 1:nPrisms
+        v1 = meas[3 * g - 2]
+        v2 = meas[3 * g - 1]
+        v3 = meas[3 * g]
+        # a volume below the rounding level of the largest one counts as zero
+        tol = 1.0e-9 * max(abs(v1), max(abs(v2), abs(v3)))
+        s1 = 0.0
+        s2 = 0.0
+        s3 = 0.0
+        if abs(v1) > tol
+            s1 = sign(v1)
+        end
+        if abs(v2) > tol
+            s2 = sign(v2)
+        end
+        if abs(v3) > tol
+            s3 = sign(v3)
+        end
+        bad[g] = 0
+        if s1 * s2 > 0.0 || s2 * s3 > 0.0 || s1 * s3 < 0.0
+            bad[g] = 1
+        end
+    end
+    return nothing
+end
+
 # point_markers_3d_domain_kernel(pts, n, Lx, Ly, Lz, tol, obsKind, obsCx, obsCy,
 #                                obsCz, obsHx, obsHy, obsHz, nObs, stepL, stepH, ptMk)
 #
@@ -7959,6 +7999,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     nLayerCells = size(trisAll, 1)
     meas = zeros(Float64, nLayerCells)
     signed_measure_2d_kernel(trisAll, ptsAll, nLayerCells, meas)
+    _check_layer_cells(meas, trisAll, ptsAll, 2)
     fix_orientation_kernel(meas, nLayerCells, 3, trisAll)
     cells = vcat(cellsR, trisAll)
     cellLayer = vcat(zeros(Int32, size(cellsR, 1)), Int32.(layerAll))
@@ -8186,6 +8227,140 @@ function _layer_periodic_classes(ptsTop::Matrix{Float64}, per, low::Vector{Float
     return cls
 end
 
+# Split the layer cells at a vertex that lies inside an edge. At a convex
+# edge of a wall, the feet of the 3 columns of one top face can lie on one
+# line. The cut of that prism then has a cell with no volume. The middle foot
+# is a vertex of the mesh, and it lies inside the edge that joins the two
+# other feet. Several vertices can lie inside one long edge. Every cell
+# around that edge must have all of them, or the mesh has a hanging vertex.
+# The function removes the cells with no volume that have 3 collinear
+# vertices. It cuts each cell that holds a long edge into one cell for each
+# part of the edge. A cell with no volume that has no collinear triple stays
+# in the mesh. The check after this function reports it.
+function _split_collinear_layer_cells(tets::Matrix{Int}, layer::Vector{Int}, pts::Matrix{Float64})
+    nT = size(tets, 1)
+    flat = falses(nT)
+    mids = Dict{Tuple{Int,Int},Vector{Int}}()
+    for t in 1:nT
+        for (i, j, k) in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+            a, b, c = tets[t, i], tets[t, j], tets[t, k]
+            ab = pts[b, :] - pts[a, :]
+            ac = pts[c, :] - pts[a, :]
+            ab2 = sum(abs2, ab)
+            ac2 = sum(abs2, ac)
+            ab2 > 0 && ac2 > 0 || continue
+            cr = [ab[2] * ac[3] - ab[3] * ac[2], ab[3] * ac[1] - ab[1] * ac[3], ab[1] * ac[2] - ab[2] * ac[1]]
+            sum(abs2, cr) <= 1.0e-18 * ab2 * ac2 || continue
+            # The middle vertex is the one with a negative dot product between its two edges.
+            if sum((pts[c, :] - pts[a, :]) .* (pts[c, :] - pts[b, :])) < 0
+                e1, e2, m = a, b, c
+            elseif sum((pts[a, :] - pts[b, :]) .* (pts[a, :] - pts[c, :])) < 0
+                e1, e2, m = b, c, a
+            elseif sum((pts[b, :] - pts[a, :]) .* (pts[b, :] - pts[c, :])) < 0
+                e1, e2, m = a, c, b
+            else
+                continue
+            end
+            inside = get!(mids, (min(e1, e2), max(e1, e2)), Int[])
+            m in inside || push!(inside, m)
+            flat[t] = true
+            break
+        end
+    end
+    isempty(mids) && return tets, layer
+    # A part of a long edge can also be an edge of the mesh. It needs the vertices inside it.
+    for key in collect(keys(mids))
+        inside = mids[key]
+        chain = vcat(key[1], inside[sortperm([sum(abs2, pts[m, :] - pts[key[1], :]) for m in inside])], key[2])
+        for a in 1:length(chain) - 2, b in a + 2:length(chain)
+            part = get!(mids, (min(chain[a], chain[b]), max(chain[a], chain[b])), Int[])
+            for m in chain[a + 1:b - 1]
+                m in part || push!(part, m)
+            end
+        end
+    end
+    outTets = Vector{NTuple{4,Int}}()
+    outLayer = Int[]
+    pairs = ((1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4))
+    for t in 1:nT
+        flat[t] && continue
+        stack = [(tets[t, 1], tets[t, 2], tets[t, 3], tets[t, 4])]
+        while !isempty(stack)
+            c = pop!(stack)
+            cut = false
+            for (i, j) in pairs
+                inside = get(mids, (min(c[i], c[j]), max(c[i], c[j])), nothing)
+                inside === nothing && continue
+                # The vertices go along the edge from c[i] to c[j]. Each part of the edge gives one cell.
+                dist = [sum(abs2, pts[m, :] - pts[c[i], :]) for m in inside]
+                chain = vcat(c[i], inside[sortperm(dist)], c[j])
+                for r in 1:length(chain) - 1
+                    push!(stack, ntuple(q -> q == i ? chain[r] : (q == j ? chain[r + 1] : c[q]), 4))
+                end
+                cut = true
+                break
+            end
+            if !cut
+                push!(outTets, c)
+                push!(outLayer, layer[t])
+            end
+        end
+    end
+    newTets = Matrix{Int}(undef, length(outTets), 4)
+    for (r, c) in enumerate(outTets)
+        for q in 1:4
+            newTets[r, q] = c[q]
+        end
+    end
+    return newTets, outLayer
+end
+
+# Stop when a layer cell has no volume. The cell is flat: its vertices lie in one plane (3-D) or on one line (2-D).
+# A solver divides by the volume of a cell. Such a cell also hides a cut of the layers that does not match
+# across a face. The test is the measure against the longest edge of the cell to the power dim.
+function _check_layer_cells(meas::Vector{Float64}, cells::Matrix{Int}, pts::Matrix{Float64}, dim::Int)
+    nFlat = 0
+    first = 0
+    for t in 1:size(cells, 1)
+        hMax = 0.0
+        for a in 1:dim + 1, b in a + 1:dim + 1
+            d = 0.0
+            for k in 1:dim
+                d += (pts[cells[t, a], k] - pts[cells[t, b], k])^2
+            end
+            hMax = max(hMax, sqrt(d))
+        end
+        if abs(meas[t]) <= 1.0e-12 * hMax^dim
+            nFlat += 1
+            first == 0 && (first = t)
+        end
+    end
+    nFlat == 0 && return nothing
+    p = pts[cells[first, :], :]
+    error("boundary_layers: $(nFlat) layer cells have no volume. The first one has its vertices at " *
+          join([string(round.(p[i, 1:dim], sigdigits = 6)) for i in 1:dim + 1], ", ") *
+          ". Change the first height, the growth or the number of layers, or the mesh size near the wall.")
+end
+
+# Return the column numbers that set the diagonals of the layers. Columns that end in the
+# same foot (the fan at a convex corner) get consecutive numbers. The number of a group is
+# the lowest class number in the group. Without this, a column of another group can lie between
+# two columns of one group. The cut of that prism then has a flat tetrahedron. A column that
+# has its own foot keeps the order of its class. The class numbers of periodic images are
+# equal, so their groups get equal numbers too.
+function _layer_cut_numbers(cls::Vector{Int}, footIds::Vector{Int})
+    low = Dict{Int,Int}()
+    for j in eachindex(cls)
+        low[footIds[j]] = min(get(low, footIds[j], cls[j]), cls[j])
+    end
+    keys = [(low[footIds[j]], cls[j]) for j in eachindex(cls)]
+    rank = Dict{Tuple{Int,Int},Int}()
+    for (i, k) in enumerate(sort(unique(keys)))
+        rank[k] = i
+    end
+    return [rank[k] for k in keys]
+end
+
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
 # makes the reduced domain. The layers fill the space between its
 # boundary and the walls. See the comment at the top of the section on
@@ -8293,6 +8468,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
 
     # The column numbers for the diagonals. They do not change across a periodic side.
     cls = _layer_periodic_classes(ptsR[topV, :], per, lowT, collect(infoR.boxSize) .+ lowT, scale)
+    cls = _layer_cut_numbers(cls, colIds[:, 1])
 
     # The top faces of the reduced mesh that lie on a wall, grouped by record.
     rows = Vector{NTuple{3,Int}}()
@@ -8320,14 +8496,28 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         tets = zeros(Int, 3 * length(sel) * N, 4)
         tetLayer = zeros(Int, 3 * length(sel) * N)
         layer_split_prisms_3d_kernel(length(sel), N, fc, colIds, cls, tets, tetLayer)
+        # A prism at a convex edge can have its 3 wall-side points on one line. Its tetrahedra can then overlap.
+        nPr = div(size(tets, 1), 3)
+        prMeas = zeros(Float64, size(tets, 1))
+        signed_measure_3d_kernel(tets, ptsAll, size(tets, 1), prMeas)
+        prBad = zeros(Int, nPr)
+        layer_prism_check_kernel(nPr, prMeas, prBad)
+        nBadPr = count(==(1), prBad)
+        if nBadPr > 0
+            g = findfirst(==(1), prBad)
+            feet = [ptsAll[tets[3 * g - 2, q], :] for q in 1:3]
+            error("boundary_layers: $(nBadPr) layer prisms overlap. They lie at a convex edge, where a top face has all its columns in the fan strip of the edge. The first one has its wall-side points at $(feet[1]), $(feet[2]), $(feet[3]). Reduce the first height, the growth or the number of layers, or the mesh size near the wall.")
+        end
         # A tetrahedron with a repeated vertex has no volume. It comes from a prism with equal wall-side points.
         keep = [length(unique(@view tets[t, :])) == 4 for t in 1:size(tets, 1)]
         tetsAll = vcat(tetsAll, tets[keep, :])
         append!(layerAll, tetLayer[keep])
     end
+    tetsAll, layerAll = _split_collinear_layer_cells(tetsAll, layerAll, ptsAll)
     nLayerCells = size(tetsAll, 1)
     meas = zeros(Float64, nLayerCells)
     signed_measure_3d_kernel(tetsAll, ptsAll, nLayerCells, meas)
+    _check_layer_cells(meas, tetsAll, ptsAll, 3)
     fix_orientation_kernel(meas, nLayerCells, 4, tetsAll)
     cells = vcat(cellsR, tetsAll)
     cellLayer = vcat(zeros(Int32, size(cellsR, 1)), Int32.(layerAll))
@@ -8802,12 +8992,14 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0)
     ptMkF = zeros(Int32, nF)
     ptMkF[1:nV] = ptMk
     nNoMarker = 0
+    firstBad = zeros(Float64, 3, 3)
     for c in 1:nC, f in 1:4
         nbr[c, f] == 0 || continue
         fv = _face3(f)
         mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step)
         if mk == 0
             nNoMarker += 1
+            nNoMarker == 1 && (firstBad = [pts[cells[c, fv[r]], d] for r in 1:3, d in 1:3])
             continue
         end
         for (p, q) in ((fv[1], fv[2]), (fv[1], fv[3]), (fv[2], fv[3]))
@@ -8816,7 +9008,7 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0)
             ptMkF[m] = cur == 0 ? Int32(mk) : Int32(min(Int(cur), mk))
         end
     end
-    nNoMarker == 0 || error("hierarchy: $nNoMarker boundary faces have no marker. The marker rule found neither an obstacle nor a box side.")
+    nNoMarker == 0 || error("hierarchy: $nNoMarker boundary faces have no marker. The marker rule found neither an obstacle nor a box side. The first one has its vertices at $(firstBad[1, :]), $(firstBad[2, :]), $(firstBad[3, :]).")
 
     edgesF, c2eF = _build_edge_registry(cellsF, 3)
     resF = merge(res, (pts = ptsF, cells = cellsF, ptMk = ptMkF, edges = edgesF, c2e = c2eF, info = nothing))
