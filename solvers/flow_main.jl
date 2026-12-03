@@ -1,0 +1,119 @@
+# Main script of the GPU flow job (tests T13 and T20 for the flow kernels). It runs in a batch job on an A30 node,
+# started by batch_launch.jl. The argument is the name of the run. The script rewrites result_NAME.json after every step.
+# Part 1: the flow solver on the CPU and on the GPU for the Poiseuille meshes, and the flux identity (T15) on the GPU.
+# Part 2: the DFG cylinder benchmark on the GPU, level by level (T13).
+using Printf, Random, LinearAlgebra
+const SOLVER_DIR = ENV["SOLVER_DIR"]
+include(joinpath(SOLVER_DIR, "minijson.jl"))
+name = ARGS[1]
+res = Dict{String,Any}("name" => name, "stage" => "start", "julia" => string(VERSION))
+const RESFILE = joinpath(SOLVER_DIR, "result_$(name).json")
+save() = write(RESFILE, jsonval(res) * "\n")
+save()
+include(joinpath(SOLVER_DIR, "loader.jl"))
+include(joinpath(SOLVER_DIR, "core.jl"))
+include(joinpath(SOLVER_DIR, "diffusion.jl"))
+include(joinpath(SOLVER_DIR, "flow.jl"))
+include(joinpath(SOLVER_DIR, "common.jl"))
+include(joinpath(SOLVER_DIR, "flow_cases.jl"))
+include(joinpath(SOLVER_DIR, "core_kernels_cuda.jl"))
+gpu = Backend("cuda", a -> CUDA.CuArray(a), a -> Array(a), (T, dims...) -> CUDA.zeros(T, dims...), true, Dict{Symbol,Function}())
+cpu = cpu_backend()
+res["gpu_name"] = CUDA.name(CUDA.device())
+res["host"] = strip(read(`hostname`, String))
+
+# A run named only_KEY runs the part KEY alone. Any other name runs all parts.
+const ONLY = startswith(name, "only_") ? name[6:end] : nothing
+
+# Run f and store its dictionary under res[key], or the error.
+function part!(f, key)
+    ONLY === nothing || ONLY == key || return nothing
+    res["stage"] = key
+    save()
+    try
+        res[key] = f()
+    catch e
+        res[key] = Dict{String,Any}("error" => first(sprint(showerror, e, catch_backtrace()), 2500))
+    end
+    save()
+end
+
+# Run nsteps steps on both backends for a Poiseuille mesh and return the differences.
+function parity(meshName, dim, nsteps; levels = 0:1)
+    out = Dict{String,Any}()
+    allMeshes = getmeshes(meshName)
+    walls = dim == 2 ? [1, 3] : [3, 4]
+    for k in levels
+        meshes = allMeshes[1:k + 1]
+        Fs = [Flow(be, meshes; nu = 0.1, dt = 2.0, velMarkers = walls, outMarkers = Int[], force = [1.0, 0.0, 0.0]) for be in (cpu, gpu)]
+        sts = [[step!(F) for _ = 1:nsteps][end] for F in Fs]
+        d(F, k2) = F.be.host(k2 == 1 ? F.ux : k2 == 2 ? F.uy : F.p)
+        c = Dict{String,Any}()
+        for (lab, k2) in (("ux", 1), ("uy", 2), ("p", 3))
+            a = d(Fs[1], k2); b = d(Fs[2], k2)
+            c["rel_diff_" * lab] = maximum(abs.(a .- b)) / max(maximum(abs.(a)), 1e-300)
+        end
+        c["momentum_its_cpu"] = sts[1].momentum; c["momentum_its_gpu"] = sts[2].momentum
+        c["pressure_its_cpu"] = sts[1].pressure; c["pressure_its_gpu"] = sts[2].pressure
+        c["steps"] = nsteps
+        out["level_$k"] = c
+    end
+    return out
+end
+
+part!(() -> parity("flow_poiseuille2d_layers", 2, 20; levels = 0:2), "parity_2d")
+part!(() -> parity("flow_poiseuille3d_layers", 3, 10; levels = 0:1), "parity_3d")
+
+part!(() -> begin
+    out = Dict{String,Any}()
+    for nm in ["flow_poiseuille3d_layers", "flow_dfg5"]
+        meshes = getmeshes(nm)[1:2]
+        m = meshes[end]
+        mk = boundary_markers(m)
+        fl = Dict{String,Any}()
+        for (lab, be) in (("cpu", cpu), ("gpu", gpu))
+            F = Flow(be, meshes; nu = 1.0, dt = 1.0, velMarkers = mk, outMarkers = Int[])
+            rng = MersenneTwister(5)
+            n = F.Lv.nd
+            F.ux = be.dev(rand(rng, n)); F.uy = be.dev(rand(rng, n)); F.uz = be.dev(m.dim == 3 ? rand(rng, n) : zeros(n))
+            fl[lab * "_flux"] = boundary_flux(F, mk)
+            fl[lab * "_divergence"] = divergence_integral(F)
+        end
+        fl["gpu_identity_error"] = abs(fl["gpu_flux"] - fl["gpu_divergence"])
+        fl["flux_cpu_gpu_diff"] = abs(fl["gpu_flux"] - fl["cpu_flux"])
+        out[nm] = fl
+    end
+    return out
+end, "flux_identity")
+
+part!(() -> begin
+    out = Dict{String,Any}()
+    meshes = getmeshes("flow_dfg5")
+    for k in 1:length(meshes)
+        r = dfg_run(gpu, meshes[1:k]; maxSteps = 2500, tol = 1e-6)
+        out["level_$(k - 1)"] = Dict{String,Any}("nv" => size(meshes[k].pts, 1), "steps" => length(r.hist), "seconds" => r.seconds,
+                                                 "c_D" => r.cD, "c_L" => r.cL, "dp" => r.dp, "last_change" => r.hist[end])
+        res["dfg"] = out
+        save()
+        if k <= 2
+            rc = dfg_run(cpu, meshes[1:k]; maxSteps = 2500, tol = 1e-6)
+            out["level_$(k - 1)"]["cpu_c_D"] = rc.cD; out["level_$(k - 1)"]["cpu_dp"] = rc.dp; out["level_$(k - 1)"]["cpu_steps"] = length(rc.hist)
+        end
+    end
+    return out
+end, "dfg")
+# T14 on the GPU: the three cases, all levels that fit the plan.
+for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
+    part!(() -> begin
+        r = t14_levels(gpu, nm, maxLevel; verbose = false)
+        out = Dict{String,Any}("levels" => [Dict{String,Any}(string(k) => getfield(x, k) for k in keys(x)) for x in r])
+        for key in (:energy, :pin, :drag)
+            j = [getfield(x, key) for x in r]
+            length(j) >= 3 && (out["richardson_order_" * string(key)] = richardson(j)[1]; out["richardson_ratio_" * string(key)] = richardson(j)[2])
+        end
+        return out
+    end, "t14_" * nm)
+end
+res["stage"] = "done"
+save()
+println(jsonval(res))

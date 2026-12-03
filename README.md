@@ -526,6 +526,17 @@ With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference
 Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4021 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
+### Test solvers (branch `claude`)
+
+The folder `solvers/` holds two small solvers that read the files of the writer like a user would. It exists only on the branch `claude`.
+The kernels follow the house style of STADE, so a CUDA port comes from `solvers/make_ports.jl`.
+
+- A diffusion solver (vertex-centered P1, Chebyshev multigrid on the writer hierarchy as a conjugate gradient preconditioner).
+- A laminar flow solver (pressure correction, SUPG). `solvers/flow_design.md` describes it.
+
+`julia --project=. solvers/test_solvers.jl` runs 167 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 34 checks (T11 to T15).
+The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
+
 ## Gallery
 
 The folder `gallery/` holds one YAML config and one image for each mesh example. The images come from `render.py`, which reads the files that `Writer` writes.

@@ -64,8 +64,8 @@ linear_grad(a) = (x -> [a[1], a[2], a[3]])
 # Make the multigrid of a mesh list with the Dirichlet markers.
 mgof(meshes, markers; be = cpu_backend()) = Multigrid(be, meshes, markers)
 
-# Return the manufactured solution u = 1 + sin(pi x) sin(pi y) [sin(pi z)], the source -Laplace(u), and
-# the gradient of u, for the dimension dim.
+# Return three functions for the dimension dim. They are the manufactured solution u = 1 + sin(pi x) sin(pi y) [sin(pi z)],
+# the source -Laplace(u) and the gradient of u.
 function mms_functions(dim::Int)
     pz = x -> dim == 3 ? sin(pi * x[3]) : 1.0
     uex = x -> 1.0 + sin(pi * x[1]) * sin(pi * x[2]) * pz(x)
@@ -93,3 +93,14 @@ function galerkin_error(mg::Multigrid, k::Int)
     return maximum(abs.(be.host(rc) .- a)) / maximum(abs.(a))
 end
 
+
+# Return a small summary of a mesh that identifies it: the sizes, the total volume and two checksums.
+# The sandbox and the cluster node make the same summary for the same mesh program (test T19).
+function mesh_digest(m)
+    cellSum = 0
+    for (i, v) in enumerate(m.cells)
+        cellSum += i * Int(v)
+    end
+    return Dict{String,Any}("nv" => size(m.pts, 1), "nc" => size(m.cells, 1), "cell_volume" => sum(m.cellVol),
+                            "point_sum" => sum(m.pts), "cell_checksum" => cellSum, "n_edges" => size(m.edges, 1))
+end

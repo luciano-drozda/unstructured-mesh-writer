@@ -1,0 +1,69 @@
+{
+ "apply_seconds": 0.000940799,
+ "conv_factor": 0.1830379996193776,
+ "cpu_threads": 32,
+ "error_norm_gpu_used_gb": 1.38,
+ "error_norm_peak_rss_gb": 3.32,
+ "error_norm_seconds": 2.598067134,
+ "file_gb": 0.23,
+ "generate_gpu_used_gb": 0.23,
+ "generate_peak_rss_gb": 3.29,
+ "generate_seconds": 51.870113566,
+ "gpu_name": "NVIDIA A30",
+ "gpu_total_gb": 23.6,
+ "host": "krakenngpu01.cluster",
+ "host_memory_gb": 251.0,
+ "iters": 14,
+ "julia": "1.11.9",
+ "l2_error": 0.00011624053935228827,
+ "levels": [
+  {
+   "nc": 7716,
+   "nv": 1518
+  },
+  {
+   "nc": 61728,
+   "nv": 11271
+  },
+  {
+   "nc": 493824,
+   "nv": 86352
+  },
+  {
+   "nc": 3950592,
+   "nv": 674862
+  }
+ ],
+ "load_gpu_used_gb": 0.23,
+ "load_peak_rss_gb": 3.29,
+ "load_seconds": 11.316293952,
+ "name": "t18_s",
+ "residual_history": [
+  1.0,
+  0.053701882330342544,
+  0.006469816308846993,
+  0.0008471283025675764,
+  0.00011985658104036838,
+  2.198285876789867e-05,
+  5.468142196788883e-06,
+  1.2062170526481922e-06,
+  2.8045418233249323e-07,
+  6.530298989834734e-08,
+  1.497350941728608e-08,
+  3.6839099291767223e-09,
+  8.353676142439782e-10,
+  1.7998229184285808e-10,
+  4.7378101244356634e-11
+ ],
+ "setup_gpu_used_gb": 1.38,
+ "setup_peak_rss_gb": 3.32,
+ "setup_seconds": 24.244048526,
+ "solve_gpu_used_gb": 1.38,
+ "solve_peak_rss_gb": 3.32,
+ "solve_seconds": 1.094918866,
+ "stage": "done",
+ "time_vcycle_gpu_used_gb": 1.38,
+ "time_vcycle_peak_rss_gb": 3.32,
+ "time_vcycle_seconds": 2.749344849,
+ "vcycle_seconds": 0.014781754
+}

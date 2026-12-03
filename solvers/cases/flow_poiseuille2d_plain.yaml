@@ -1,0 +1,7 @@
+mesh_type: triangle
+box_length: [2.0, 1.0]
+periodic: [true, false]
+mesh_options:
+  mesh_size: 0.3
+hierarchy:
+  levels: 3

@@ -1,0 +1,253 @@
+{
+ "cases": {
+  "hier_kuhn": {
+   "digest": {
+    "cell_checksum": 32620176959,
+    "cell_volume": 1.000000000000001,
+    "n_edges": 4184,
+    "nc": 3072,
+    "nv": 729,
+    "point_sum": 1093.5
+   },
+   "galerkin_gpu": 5.153915222796381e-16,
+   "iters_cpu": 7,
+   "iters_gpu": 7,
+   "l2_error_cpu": 0.020959762346874,
+   "l2_error_gpu": 0.020959762346873172,
+   "levels": 3,
+   "mesh_seconds": 6.629563278,
+   "nv_finest": 729,
+   "rel_diff": 1.9470218055656917e-15,
+   "setup_seconds_cpu": 0.001799633,
+   "setup_seconds_gpu": 0.006449584,
+   "solve_seconds_cpu": 0.00162574,
+   "solve_seconds_gpu": 0.005974003
+  },
+  "hier_tetra_sphere": {
+   "digest": {
+    "cell_checksum": 18561276194086761,
+    "cell_volume": 0.967623630202505,
+    "n_edges": 341434,
+    "nc": 282944,
+    "nv": 50844,
+    "point_sum": 76375.20977147557
+   },
+   "galerkin_gpu": 2.038484117631057e-15,
+   "iters_cpu": 13,
+   "iters_gpu": 13,
+   "l2_error_cpu": 0.00047770642201294146,
+   "l2_error_gpu": 0.0004777064220128881,
+   "levels": 3,
+   "mesh_seconds": 16.536338853,
+   "nv_finest": 50844,
+   "rel_diff": 2.5581798502924167e-15,
+   "setup_seconds_cpu": 0.170399942,
+   "setup_seconds_gpu": 0.052817753,
+   "solve_seconds_cpu": 0.256837927,
+   "solve_seconds_gpu": 0.100009712
+  },
+  "hier_triangle_circle": {
+   "digest": {
+    "cell_checksum": 114006153414,
+    "cell_volume": 0.9311169821742838,
+    "n_edges": 6842,
+    "nc": 4496,
+    "nv": 2346,
+    "point_sum": 2341.068943210182
+   },
+   "galerkin_gpu": 2.4159276170104193e-15,
+   "iters_cpu": 8,
+   "iters_gpu": 8,
+   "l2_error_cpu": 0.0001745897046888324,
+   "l2_error_gpu": 0.0001745897046898334,
+   "levels": 3,
+   "mesh_seconds": 21.118196064,
+   "nv_finest": 2346,
+   "rel_diff": 3.395053590376967e-15,
+   "setup_seconds_cpu": 0.003580033,
+   "setup_seconds_gpu": 0.007268868,
+   "solve_seconds_cpu": 0.006108256,
+   "solve_seconds_gpu": 0.036267196
+  },
+  "lh_channel": {
+   "digest": {
+    "cell_checksum": 16311628252,
+    "cell_volume": 8.000000000000004,
+    "n_edges": 3572,
+    "nc": 2336,
+    "nv": 1237,
+    "point_sum": 3790.767143024751
+   },
+   "galerkin_gpu": 1.315993930896176e-15,
+   "iters_cpu": 22,
+   "iters_gpu": 22,
+   "l2_error_cpu": 0.042869947920800885,
+   "l2_error_gpu": 0.04286994792080027,
+   "levels": 3,
+   "mesh_seconds": 11.679098198,
+   "nv_finest": 1237,
+   "rel_diff": 2.3600477551587048e-15,
+   "setup_seconds_cpu": 0.001721688,
+   "setup_seconds_gpu": 0.006290619,
+   "solve_seconds_cpu": 0.009991073,
+   "solve_seconds_gpu": 0.106057767
+  },
+  "lh_cylinder": {
+   "digest": {
+    "cell_checksum": 19840010595,
+    "cell_volume": 17.508365875772565,
+    "n_edges": 3828,
+    "nc": 2504,
+    "nv": 1324,
+    "point_sum": 5206.800405200212
+   },
+   "galerkin_gpu": 3.955247397106418e-15,
+   "iters_cpu": 19,
+   "iters_gpu": 19,
+   "l2_error_cpu": 0.19122479068243048,
+   "l2_error_gpu": 0.19122479068243012,
+   "levels": 2,
+   "mesh_seconds": 10.469877328,
+   "nv_finest": 1324,
+   "rel_diff": 3.4569285226493556e-15,
+   "setup_seconds_cpu": 0.001632038,
+   "setup_seconds_gpu": 0.004392504,
+   "solve_seconds_cpu": 0.024807142,
+   "solve_seconds_gpu": 0.194323655
+  },
+  "lh_tetra": {
+   "digest": {
+    "cell_checksum": 325980099025,
+    "cell_volume": 1.999999999987194,
+    "n_edges": 9173,
+    "nc": 6768,
+    "nv": 1578,
+    "point_sum": 3142.479929473733
+   },
+   "galerkin_gpu": 5.191206458049107e-16,
+   "iters_cpu": 11,
+   "iters_gpu": 11,
+   "l2_error_cpu": 0.2234955430898282,
+   "l2_error_gpu": 0.22349554308982855,
+   "levels": 2,
+   "mesh_seconds": 14.18604305,
+   "nv_finest": 1578,
+   "rel_diff": 1.249447337205616e-15,
+   "setup_seconds_cpu": 0.003299705,
+   "setup_seconds_gpu": 0.005140474,
+   "solve_seconds_cpu": 0.007996139,
+   "solve_seconds_gpu": 0.051892971
+  }
+ },
+ "gpu_memory_gb": 23.6,
+ "gpu_name": "NVIDIA A30",
+ "julia": "1.11.9",
+ "patches": {
+  "kuhn_main": {
+   "digest": {
+    "cell_checksum": 8070435,
+    "cell_volume": 1.0,
+    "n_edges": 279,
+    "nc": 162,
+    "nv": 64,
+    "point_sum": 96.0
+   },
+   "iters_gpu": 2,
+   "nodal_error_cpu": 4.440892098500626e-16,
+   "nodal_error_gpu": 3.3306690738754696e-16,
+   "nv": 64,
+   "rel_diff": 6.167905692361981e-17
+  },
+  "layers_channel": {
+   "digest": {
+    "cell_checksum": 201827749,
+    "cell_volume": 7.999999999999999,
+    "n_edges": 808,
+    "nc": 517,
+    "nv": 292,
+    "point_sum": 900.141164858448
+   },
+   "iters_gpu": 87,
+   "nodal_error_cpu": 9.117151478221786e-12,
+   "nodal_error_gpu": 9.119371924271036e-12,
+   "nv": 292,
+   "rel_diff": 1.3515758560654079e-15
+  },
+  "layers_cylinder": {
+   "digest": {
+    "cell_checksum": 2932412185,
+    "cell_volume": 17.502352764815132,
+    "n_edges": 2002,
+    "nc": 1302,
+    "nv": 700,
+    "point_sum": 2713.453226014529
+   },
+   "iters_gpu": 104,
+   "nodal_error_cpu": 2.2156054768629474e-11,
+   "nodal_error_gpu": 2.215760908086395e-11,
+   "nv": 700,
+   "rel_diff": 1.5673736818237502e-15
+  },
+  "layers_tetra_sphere": {
+   "digest": {
+    "cell_checksum": 1647692379673,
+    "cell_volume": 1.9676236302334313,
+    "n_edges": 15849,
+    "nc": 12465,
+    "nv": 2508,
+    "point_sum": 5002.812270594613
+   },
+   "iters_gpu": 74,
+   "nodal_error_cpu": 1.1769363261748822e-11,
+   "nodal_error_gpu": 1.1769918373261135e-11,
+   "nv": 2508,
+   "rel_diff": 2.590520390781228e-15
+  },
+  "step_tetra": {
+   "digest": {
+    "cell_checksum": 2843299435,
+    "cell_volume": 1.5599999999837018,
+    "n_edges": 2033,
+    "nc": 1335,
+    "nv": 395,
+    "point_sum": 977.2284425716392
+   },
+   "iters_gpu": 30,
+   "nodal_error_cpu": 1.5289991495137656e-12,
+   "nodal_error_gpu": 1.5289991495137656e-12,
+   "nv": 395,
+   "rel_diff": 5.921189464736433e-16
+  },
+  "tetra_plain": {
+   "digest": {
+    "cell_checksum": 83455860850,
+    "cell_volume": 1.0000000000218279,
+    "n_edges": 6069,
+    "nc": 4589,
+    "nv": 987,
+    "point_sum": 1476.5860352819245
+   },
+   "iters_gpu": 56,
+   "nodal_error_cpu": 1.0860201626883281e-12,
+   "nodal_error_gpu": 1.086408740746947e-12,
+   "nv": 987,
+   "rel_diff": 8.635067969247435e-16
+  },
+  "triangle_circle": {
+   "digest": {
+    "cell_checksum": 4611916,
+    "cell_volume": 0.9363603896932107,
+    "n_edges": 238,
+    "nc": 144,
+    "nv": 94,
+    "point_sum": 93.76313828947742
+   },
+   "iters_gpu": 29,
+   "nodal_error_cpu": 2.7000623958883807e-13,
+   "nodal_error_gpu": 2.701172618913006e-13,
+   "nv": 94,
+   "rel_diff": 4.934324553889585e-16
+  }
+ },
+ "rehearsal": false
+}

@@ -970,12 +970,16 @@ end
 
 # Build the multigrid from the meshes of a hierarchy (coarsest first) and the Dirichlet
 # markers. Each level gets its own mask.
-function Multigrid(be::Backend, meshes::Vector, markers::Vector{Int}; deg::Int = 3, alpha::Float64 = 4.0)
+function Multigrid(be::Backend, meshes::Vector, markers::Vector{Int}; deg::Int = 3, alpha::Float64 = 4.0,
+                   pin::Bool = false)
     levels = Level[]
     for m in meshes
         L = Level(be, m)
         L.facets = boundary_facets(m)
-        set_mask!(L, dirichlet_mask(L, L.facets, markers))
+        mask = dirichlet_mask(L, L.facets, markers)
+        # a problem without a Dirichlet dof is singular: pin the dof of vertex 1 (the same point on every level)
+        pin && all(mask .== 1.0) && (mask[L.vdof[1]] = 0.0)
+        set_mask!(L, mask)
         push!(levels, L)
     end
     p1 = Any[nothing]

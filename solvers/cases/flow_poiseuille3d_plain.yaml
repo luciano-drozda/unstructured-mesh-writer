@@ -1,0 +1,7 @@
+mesh_type: tetra
+box_length: [2.0, 1.0, 1.0]
+periodic: [true, false, true]
+mesh_options:
+  mesh_size: 0.45
+hierarchy:
+  levels: 2

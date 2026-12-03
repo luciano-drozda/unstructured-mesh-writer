@@ -1,0 +1,252 @@
+{
+ "dfg": {
+  "level_0": {
+   "c_D": 6.361555145111272,
+   "c_L": -0.02386744485416317,
+   "cpu_c_D": 6.361555145111272,
+   "cpu_dp": 0.11279639254365308,
+   "cpu_steps": 78,
+   "dp": 0.11279639254365308,
+   "last_change": 8.875615251091595e-07,
+   "nv": 440,
+   "seconds": 2.343699976,
+   "steps": 78
+  },
+  "level_1": {
+   "c_D": 5.950908630334802,
+   "c_L": -0.004611432917727228,
+   "cpu_c_D": 5.950908630334806,
+   "cpu_dp": 0.11590444051822514,
+   "cpu_steps": 175,
+   "dp": 0.11590444051822507,
+   "last_change": 9.860409210665777e-07,
+   "nv": 1650,
+   "seconds": 34.906595452,
+   "steps": 175
+  },
+  "level_2": {
+   "c_D": 5.680123169262611,
+   "c_L": 0.008317284945059383,
+   "dp": 0.116278368957259,
+   "last_change": 9.956600400670354e-07,
+   "nv": 6380,
+   "seconds": 65.604482256,
+   "steps": 255
+  },
+  "level_3": {
+   "c_D": 5.580369261923653,
+   "c_L": 0.01363619531171724,
+   "dp": 0.11646561701278872,
+   "last_change": 9.971234720233813e-07,
+   "nv": 25080,
+   "seconds": 136.885602012,
+   "steps": 363
+  },
+  "level_4": {
+   "c_D": 5.548666981645413,
+   "c_L": 0.014866351415314305,
+   "dp": 0.11652193141891737,
+   "last_change": 9.982912675676747e-07,
+   "nv": 99440,
+   "seconds": 288.568622595,
+   "steps": 425
+  }
+ },
+ "flux_identity": {
+  "flow_dfg5": {
+   "cpu_divergence": -0.1780549600721988,
+   "cpu_flux": -0.17805496007219887,
+   "flux_cpu_gpu_diff": 0.0,
+   "gpu_divergence": -0.17805496007219884,
+   "gpu_flux": -0.17805496007219887,
+   "gpu_identity_error": 2.7755575615628914e-17
+  },
+  "flow_poiseuille3d_layers": {
+   "cpu_divergence": 0.11251499907508142,
+   "cpu_flux": 0.11251499907508156,
+   "flux_cpu_gpu_diff": 0.0,
+   "gpu_divergence": 0.1125149990750815,
+   "gpu_flux": 0.11251499907508156,
+   "gpu_identity_error": 5.551115123125783e-17
+  }
+ },
+ "gpu_name": "NVIDIA A30",
+ "host": "krakenngpu01.cluster",
+ "julia": "1.11.9",
+ "name": "flow_gpu",
+ "parity_2d": {
+  "level_0": {
+   "momentum_its_cpu": [
+    23,
+    23
+   ],
+   "momentum_its_gpu": [
+    23,
+    23
+   ],
+   "pressure_its_cpu": 65,
+   "pressure_its_gpu": 65,
+   "rel_diff_p": 7.528757081280291e-15,
+   "rel_diff_ux": 3.5425590335703487e-16,
+   "rel_diff_uy": 1.8264417216474668e-14,
+   "steps": 20
+  },
+  "level_1": {
+   "momentum_its_cpu": [
+    51,
+    49
+   ],
+   "momentum_its_gpu": [
+    51,
+    49
+   ],
+   "pressure_its_cpu": 23,
+   "pressure_its_gpu": 23,
+   "rel_diff_p": 3.907974690870164e-11,
+   "rel_diff_ux": 4.180845105125757e-14,
+   "rel_diff_uy": 1.2453660141756736e-11,
+   "steps": 20
+  },
+  "level_2": {
+   "momentum_its_cpu": [
+    113,
+    106
+   ],
+   "momentum_its_gpu": [
+    113,
+    106
+   ],
+   "pressure_its_cpu": 32,
+   "pressure_its_gpu": 32,
+   "rel_diff_p": 2.611387884515052e-10,
+   "rel_diff_ux": 6.076793452169588e-14,
+   "rel_diff_uy": 3.626448403785973e-11,
+   "steps": 20
+  }
+ },
+ "parity_3d": {
+  "level_0": {
+   "momentum_its_cpu": [
+    16,
+    17,
+    17
+   ],
+   "momentum_its_gpu": [
+    16,
+    17,
+    17
+   ],
+   "pressure_its_cpu": 59,
+   "pressure_its_gpu": 59,
+   "rel_diff_p": 7.704907956025818e-15,
+   "rel_diff_ux": 7.850343870291097e-16,
+   "rel_diff_uy": 8.625102972718471e-15,
+   "steps": 10
+  },
+  "level_1": {
+   "momentum_its_cpu": [
+    38,
+    38,
+    37
+   ],
+   "momentum_its_gpu": [
+    38,
+    38,
+    37
+   ],
+   "pressure_its_cpu": 20,
+   "pressure_its_gpu": 20,
+   "rel_diff_p": 2.766880054574308e-14,
+   "rel_diff_ux": 1.237265169675224e-15,
+   "rel_diff_uy": 1.939565978074644e-14,
+   "steps": 10
+  }
+ },
+ "stage": "done",
+ "t14_flow_sphere_duct": {
+  "levels": [
+   {
+    "change": 9.836123814332964e-07,
+    "drag": 0.10169199261558429,
+    "energy": 0.03949836957079941,
+    "nv": 1085,
+    "pin": 2.336559394228115,
+    "seconds": 3.542962181,
+    "steps": 127
+   },
+   {
+    "change": 9.998012776013532e-07,
+    "drag": 0.09848329173133355,
+    "energy": 0.04659821148562453,
+    "nv": 7695,
+    "pin": 2.2210446454690107,
+    "seconds": 55.570437466,
+    "steps": 355
+   },
+   {
+    "change": 9.992060138741543e-07,
+    "drag": 0.0973147624310524,
+    "energy": 0.04932176148885101,
+    "nv": 57464,
+    "pin": 2.2217559464869856,
+    "seconds": 211.110231676,
+    "steps": 712
+   }
+  ],
+  "richardson_order_drag": 1.45729539813991,
+  "richardson_order_energy": 1.3822985472154412,
+  "richardson_order_pin": 7.34340112106971,
+  "richardson_ratio_drag": 2.7459310463834514,
+  "richardson_ratio_energy": 2.6068336936770824,
+  "richardson_ratio_pin": -162.39924566392355
+ },
+ "t14_flow_step2d": {
+  "levels": [
+   {
+    "change": 9.956129548016612e-07,
+    "drag": 0.0,
+    "energy": 1.387566936619418,
+    "nv": 286,
+    "pin": -0.030167082646875534,
+    "seconds": 16.790155496,
+    "steps": 712
+   },
+   {
+    "change": 9.974289750802612e-07,
+    "drag": 0.0,
+    "energy": 1.4631440676852019,
+    "nv": 1073,
+    "pin": -0.03275868710695537,
+    "seconds": 246.921507984,
+    "steps": 814
+   },
+   {
+    "change": 9.955174894438201e-07,
+    "drag": 0.0,
+    "energy": 1.4829823990047017,
+    "nv": 4153,
+    "pin": -0.03387513015170333,
+    "seconds": 337.233405392,
+    "steps": 848
+   },
+   {
+    "change": 9.947724841641303e-07,
+    "drag": 0.0,
+    "energy": 1.488017571547548,
+    "nv": 16337,
+    "pin": -0.03408138487737283,
+    "seconds": 403.059774897,
+    "steps": 857
+   }
+  ],
+  "richardson_order_drag": null,
+  "richardson_order_energy": 1.978177558278469,
+  "richardson_order_pin": 2.436410574458911,
+  "richardson_ratio_drag": null,
+  "richardson_ratio_energy": 3.9399506473089714,
+  "richardson_ratio_pin": 5.412933163707947
+ },
+ "t14_flow_step3d": {
+  "error": "build_adjacency: edge 354 joins a dof to itself (a periodic direction with one cell)\nStacktrace:\n  [1] error(s::String)\n    @ Base ./error.jl:35\n  [2] build_adjacency(nd::Int64, edges::Matrix{Int64}, vdof::Vector{Int64})\n    @ Main /scratch/coop/drozda/batch_run/core.jl:658\n  [3] Level(be::Backend, m::@NamedTuple{dim::Int64, meshType::String, boxLength::Vector{Float64}, schemaVersion::Int64, quality::Dict{String, Float64}, pts::Matrix{Float64}, cells::Matrix{Int64}, edges::Matrix{Int64}, c2e::Matrix{Int64}, cellVol::Vector{Float64}, cvn::Array{Float64, 3}, vertexVol::Vector{Float64}, v2cOff::Vector{Int64}, v2cIdx::Vector{Int64}, ptMk::Vector{Int32}, edgeMk::Nothing, faceVerts::Matrix{Int64}, faceCell::Vector{Int64}, faceMk::Vector{Int32}, periodic::Tuple{Bool, Bool, Bool}, perPairs::Dict{String, Matrix{Int64}}, allPairs::Matrix{Int64}, perEdgePairs::Dict{String, Matrix{Int64}}, allEdgePairs::Matrix{Int64}, perFacePairs::Dict{String, Matrix{Int64}}, perCellPairs::Dict{String, Matrix{Int64}}, obstacles::Vector{NamedTuple}, layers::@NamedTuple{kind::String, firstHeight::Nothing, ratio::Nothing, symmetric::Nothing, wallMarkers::Nothing, records::Vector{NamedTuple}, maxColumnRatio::Float64, cellLayer::Vector{Int32}, wallDistance::Vector{Float64}, wallDistanceCell::Vector{Float64}}, hierarchy::@NamedTuple{level::Int64, nLevels::Int64, refinement::String, boundary::String, childrenPerCell::Int64, vertexParents::Nothing, cellParent::Nothing}, step::@NamedTuple{length::Float64, height::Float64}})\n    @ Main /scratch/coop/drozda/batch_run/core.jl:733\n  [4] Multigrid(be::Backend, meshes::Vector{NamedTuple}, markers::Vector{Int64}; deg::Int64, alpha::Float64, pin::Bool)\n    @ Main /scratch/coop/drozda/batch_run/core.jl:977\n  [5] Multigrid\n    @ /scratch/coop/drozda/batch_run/core.jl:973 [inlined]\n  [6] Flow(be::Backend, meshes::Vector{NamedTuple}; nu::Float64, dt::Float64, velMarkers::Vector{Int64}, outMarkers::Vector{Int64}, force::Vector{Float64}, pstab::Float64)\n    @ Main /scratch/coop/drozda/batch_run/flow.jl:384\n  [7] Flow\n    @ /scratch/coop/drozda/batch_run/flow.jl:381 [inlined]\n  [8] steady_case(be::Backend, meshes::Vector{NamedTuple}; nu::Float64, dt::Float64, inlet::Vector{Int64}, inflow::Function, walls::Vector{Int64}, outlet::Vector{Int64}, obstacles::Vector{Int64}, maxSteps::Int64, tol::Float64)\n    @ Main /scratch/coop/drozda/batch_run/flow_cases.jl:72\n  [9] t14_levels(be::Backend, name::String, maxLevel::Int64; verbose::Bool)\n    @ Main /scratch/coop/d"
+ }
+}
