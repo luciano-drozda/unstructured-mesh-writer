@@ -3618,7 +3618,7 @@ begin
     storedDir = joinpath(repoRoot, "gallery")
     if isdir(storedDir)
         storedNames = sort([splitext(f)[1] for f in readdir(storedDir)
-                            if endswith(f, ".yaml") && !startswith(f, "step_") && !startswith(f, "hier_")])
+                            if endswith(f, ".yaml") && !startswith(f, "step_") && !startswith(f, "hier_") && !startswith(f, "layers_")])
         check("gallery: the YAML names are the gallery case names", storedNames == sort([c[1] for c in galleryCases]))
         check("gallery: every YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedNames))
         loads(n) = try
@@ -3629,6 +3629,26 @@ begin
         end
         okLoad = all(loads, storedNames)
         check("gallery: every YAML loads as a config", okLoad)
+        # The names that start with layers_ are the examples of boundary layers. Each one is built and checked here.
+        layerCases = [("layers_channel", 2, 292, 517), ("layers_cylinder", 2, 700, 1302),
+                      ("layers_step", 2, 949, 1765), ("layers_tetra_sphere", 3, 2460, 12304)]
+        storedLayers = sort([splitext(f)[1] for f in readdir(storedDir) if endswith(f, ".yaml") && startswith(f, "layers_")])
+        check("gallery: the layers_ YAML names are the layer case names", storedLayers == sort([c[1] for c in layerCases]))
+        check("gallery: every layers_ YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedLayers))
+        layGal = joinpath(dir, "gallery_layers")
+        mkpath(layGal)
+        for (name, dimL, nV, nC) in layerCases
+            yf = joinpath(layGal, name * ".yaml")
+            cp(joinpath(storedDir, name * ".yaml"), yf; force = true)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(layGal, name * ".h5"))
+            check("gallery $name: the counts are within 10 percent of $nV and $nC",
+                  abs(size(m.pts, 1) - nV) <= 0.1nV && abs(size(m.cells, 1) - nC) <= 0.1nC)
+            check("gallery $name: the file has the layers group and the cell volumes are positive",
+                  m.layers !== nothing && m.layers.kind == "boundary_layers" && all(>(0), m.cellVol) && any(>(0), m.layers.cellLayer))
+        end
     end
 
     # ── Hierarchy ─────────────────────────────────────────────────────

@@ -261,6 +261,13 @@ On a sphere, the mesher puts some vertices on the flat facets of its polyhedron.
 
 The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
 
+The folder `gallery/` holds 4 layer configs (`layers_*`). Each has a YAML file and an image. The first 3 are 2-D. The `layers_tetra_sphere` image is the cut of the 3-D mesh with the plane z = 0.5. The cells of the layers have a light blue color. These images come from a Python script with matplotlib, not from `render.py`, because ParaView was not available when they were made. Run `render.py` on the files that the writer makes if you want the style of the other images. The 3-D mesh needs a clip filter in ParaView.
+
+| | |
+|---|---|
+| ![layers_channel](gallery/layers_channel.png)<br><b>layers_channel</b>: periodic channel, walls 1 and 3 | ![layers_cylinder](gallery/layers_cylinder.png)<br><b>layers_cylinder</b>: the walls and a circle, 2 records |
+| ![layers_step](gallery/layers_step.png)<br><b>layers_step</b>: step with a circle, mitre at the step corner | ![layers_tetra_sphere](gallery/layers_tetra_sphere.png)<br><b>layers_tetra_sphere</b>: cut at z = 0.5 |
+
 ### Boundary layers with a hierarchy
 
 A config can have both `boundary_layers` and `hierarchy`. The writer builds the layer mesh as level 0 and refines it again and again (see "Mesh hierarchies"). One red refinement halves the height of each layer. The first height of level k is therefore the first height of level 0 divided by 2^k, and the number of layers of level k is 2^k times the number of level 0. The growth and the thickness do not change.
@@ -511,7 +518,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4011 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4021 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ## Gallery
