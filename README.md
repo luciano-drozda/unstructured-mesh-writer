@@ -33,7 +33,7 @@ The program is always made again. `writer_file` writes it only when its text cha
 
 ### The mesh program
 
-The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension. The meshes do not depend on the Julia version or on the machine. The program gave the same sums of points, cells and volumes on Julia 1.10.11 (the sandbox) and on Julia 1.11.9 (an A30 node) for 13 configs. Before v0.0.55 a 3-D sphere used the random stream of `MersenneTwister`, which differs between these two versions, and the node made another mesh (50 072 vertices instead of 49 200). The sphere now uses a fixed generator (SplitMix64) that the program holds.
 
 ### Derivative files
 

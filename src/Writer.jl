@@ -5733,6 +5733,23 @@ function _sphere_level3(r::Float64, h::Float64)
     return level
 end
 
+# Return n numbers in [0, 1) from the generator SplitMix64 that starts at the given seed. Its stream is
+# fixed by the code below. The stream of MersenneTwister changed between Julia 1.10 and Julia 1.11, so
+# the same sphere gave two different meshes.
+function _uniform_stream(seed::Int, n::Int)
+    out = zeros(Float64, n)
+    state = UInt64(seed)
+    for i in 1:n
+        state += 0x9e3779b97f4a7c15
+        z = state
+        z = (z ⊻ (z >> 30)) * 0xbf58476d1ce4e5b9
+        z = (z ⊻ (z >> 27)) * 0x94d049bb133111eb
+        z = z ⊻ (z >> 31)
+        out[i] = Float64(z >> 11) * 2.0^-53
+    end
+    return out
+end
+
 # Build the vertices, the facets, and the segments of a sphere as an
 # icosphere. Each triangle is one facet with the given label.
 function _build_sphere_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, r::Float64, level::Int, label::Int)
@@ -5742,12 +5759,13 @@ function _build_sphere_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float6
     # one circle in one plane. A rounding error on a tilted facet then
     # makes a flat cell between the two ways to triangulate the circle.
     # A small jitter of the directions removes such circles. The
-    # jitter is 0.2 percent of an edge. It is the same for every run.
-    rng = MersenneTwister(1000 + label)
+    # jitter is 0.2 percent of an edge. It is the same for every run, on
+    # every machine and on every version of Julia.
     jitter = 0.002 * 1.0515 / 2^level
-    rx = dirs[:, 1] .+ jitter .* (2.0 .* rand(rng, n) .- 1.0)
-    ry = dirs[:, 2] .+ jitter .* (2.0 .* rand(rng, n) .- 1.0)
-    rz = dirs[:, 3] .+ jitter .* (2.0 .* rand(rng, n) .- 1.0)
+    u = _uniform_stream(1000 + label, 3 * n)
+    rx = dirs[:, 1] .+ jitter .* (2.0 .* u[1:n] .- 1.0)
+    ry = dirs[:, 2] .+ jitter .* (2.0 .* u[n+1:2n] .- 1.0)
+    rz = dirs[:, 3] .+ jitter .* (2.0 .* u[2n+1:3n] .- 1.0)
     xs = zeros(Float64, n); ys = zeros(Float64, n); zs = zeros(Float64, n)
     sphere_project_kernel(cx, cy, cz, r, n, rx, ry, rz, 0, xs, ys, zs)
     ids = zeros(Int, n)
