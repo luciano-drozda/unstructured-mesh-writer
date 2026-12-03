@@ -9,6 +9,10 @@ Usage:
     pvbatch --force-offscreen-rendering render.py mesh.xdmf [width] [height]
     pvbatch --force-offscreen-rendering render.py some_folder/ [width] [height]
 
+Options (anywhere after the script name):
+    --clip-z          3-D meshes only: cut at the mid-plane z and keep z <= mid
+    --line-width=W    edge line width in pixels (default 3.0)
+
 If a folder is given, every '*.xdmf' file directly inside it is rendered,
 each to a .png sharing its own base name (e.g. meshes/kuhn.xdmf ->
 meshes/kuhn.png).
@@ -17,6 +21,9 @@ import sys
 from pathlib import Path
 
 from paraview.simple import *
+
+# Filled by main() from the command line.
+OPTIONS = {"clip_z": False, "line_width": 3.0}
 
 
 def configure_light_kit(view) -> None:
@@ -61,6 +68,16 @@ def render_one(xdmf_path: Path, view, width: int, height: int) -> None:
     reader = OpenDataFile(str(xdmf_path))
     reader.UpdatePipeline()
 
+    # Optional cut of a 3-D mesh at the mid-plane z, to show the inside.
+    b = reader.GetDataInformation().GetBounds()
+    if OPTIONS["clip_z"] and b[5] - b[4] > 1e-9:
+        reader = Clip(Input=reader)
+        reader.ClipType = 'Plane'
+        reader.ClipType.Origin = [0.5 * (b[0] + b[1]), 0.5 * (b[2] + b[3]), 0.5 * (b[4] + b[5])]
+        reader.ClipType.Normal = [0.0, 0.0, 1.0]
+        reader.Invert = 1
+        reader.UpdatePipeline()
+
     disp = Show(reader, view)
     disp.Representation = 'Surface With Edges'
     ColorBy(disp, None)   # solid color, not colored by an array
@@ -76,7 +93,7 @@ def render_one(xdmf_path: Path, view, width: int, height: int) -> None:
     disp.Specular = 0.0
 
     disp.EdgeColor = [0.0, 0.0, 0.0]
-    disp.LineWidth = 3.0   # thicker line reads as crisp black, not thin gray
+    disp.LineWidth = OPTIONS["line_width"]   # 3.0: thicker line reads as crisp black
     disp.SetScalarBarVisibility(view, False)
 
     # Decide 2-D vs 3-D from the data's actual bounding box (robust even if
@@ -113,12 +130,22 @@ def render_one(xdmf_path: Path, view, width: int, height: int) -> None:
 
 
 def main():
-    if len(sys.argv) < 2:
-        sys.exit("Usage: pvbatch render.py mesh.xdmf|folder/ [width] [height]")
+    # Split the options from the positional arguments.
+    args = []
+    for a in sys.argv[1:]:
+        if a == "--clip-z":
+            OPTIONS["clip_z"] = True
+        elif a.startswith("--line-width="):
+            OPTIONS["line_width"] = float(a.split("=", 1)[1])
+        else:
+            args.append(a)
 
-    input_path = Path(sys.argv[1])
-    width  = int(sys.argv[2]) if len(sys.argv) > 2 else 1600
-    height = int(sys.argv[3]) if len(sys.argv) > 3 else 1200
+    if len(args) < 1:
+        sys.exit("Usage: pvbatch render.py mesh.xdmf|folder/ [width] [height] [--clip-z] [--line-width=W]")
+
+    input_path = Path(args[0])
+    width  = int(args[1]) if len(args) > 1 else 1600
+    height = int(args[2]) if len(args) > 2 else 1200
 
     if input_path.is_dir():
         xdmf_files = sorted(input_path.glob("*.xdmf"))
@@ -131,6 +158,10 @@ def main():
 
     view = CreateView('RenderView')
     view.ViewSize = [width, height]
+    # Recent ParaView versions take the background from a color palette.
+    # Switch it off so that the white background below applies.
+    if hasattr(view, "UseColorPaletteForBackground"):
+        view.UseColorPaletteForBackground = 0
     view.Background = [1, 1, 1]
     view.OrientationAxesVisibility = 1
     configure_light_kit(view)

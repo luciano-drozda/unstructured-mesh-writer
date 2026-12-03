@@ -261,7 +261,12 @@ On a sphere, the mesher puts some vertices on the flat facets of its polyhedron.
 
 The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
 
-The folder `gallery/` holds 4 layer configs (`layers_*`). Each has a YAML file and an image. The first 3 are 2-D. The `layers_tetra_sphere` image is the cut of the 3-D mesh with the plane z = 0.5. The cells of the layers have a light blue color. These images come from a Python script with matplotlib, not from `render.py`, because ParaView was not available when they were made. Run `render.py` on the files that the writer makes if you want the style of the other images. The 3-D mesh needs a clip filter in ParaView.
+The folder `gallery/` holds 4 layer configs (`layers_*`). Each has a YAML file and an image. The first 3 are 2-D. The `layers_tetra_sphere` image is the cut of the 3-D mesh with the plane z = 0.5. The images come from `render.py` with ParaView. The thin lines show the layers, so the line width is 2 pixels for `layers_channel` and `layers_cylinder`. It is 1 pixel for `layers_step` and `layers_tetra_sphere`. The 3-D image uses the option `--clip-z`.
+
+```bash
+pvbatch --force-offscreen-rendering render.py gallery/layers_channel.xdmf 1600 1000 --line-width=2
+pvbatch --force-offscreen-rendering render.py gallery/layers_tetra_sphere.xdmf 1600 1000 --clip-z --line-width=1
+```
 
 | | |
 |---|---|
@@ -531,6 +536,10 @@ Git tracks the YAML files and the images. Git ignores the `.h5` and `.xdmf` file
 julia --project=. -e 'using Writer; for p in writer_file("gallery/"); run(`$(Base.julia_cmd()) --project=. $p`); end'
 pvbatch --force-offscreen-rendering render.py gallery/
 ```
+
+The command above draws every mesh with the default options. The `layers_*` images need the options in the section on boundary layers.
+
+`render.py` has two options. `--clip-z` cuts a 3-D mesh at the middle plane z and keeps the lower half. `--line-width=W` sets the edge line width in pixels. The default is 3.
 
 The images need ParaView (`pvbatch`). The last check ran every gallery config with the current `Writer`. The cells are the same as in the stored files. The points are the same, except for 6e-17 at most in the stretched grids, so the images are still correct.
 
