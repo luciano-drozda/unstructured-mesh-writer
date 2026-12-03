@@ -2,13 +2,17 @@
 """Scan the computing-kernel block of a Julia file for skill-stade violations.
 Usage: check_style.py FILE...   Exit code 1 if any violation is found.
 The block lies between the 'computing kernels' banner and the
-'end of computing kernels' banner. Heuristic checks on text, not a parser."""
+'end of computing kernels' banner. A file without the banners is scanned whole.
+Heuristic checks on text, not a parser."""
 import re, sys
 ALLOWED = {"abs","sqrt","exp","log","log10","sin","cos","tan","asin","acos","atan","sinh","cosh","tanh",
            "mod","div","max","min","sign","floor","ceil","trunc"}
 KEYWORDS = {"if","elseif","while","for","function","return","end","else"}
 
 def kernel_block(text):
+    # A file without the banners (a file of kernels only) is scanned whole.
+    if "# computing kernels" not in text:
+        return text
     a = text.index("# computing kernels")
     b = text.index("# end of computing kernels")
     return text[a:b]
