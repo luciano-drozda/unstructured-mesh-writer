@@ -1,0 +1,44 @@
+{
+ "gpu_name": "NVIDIA A30",
+ "host": "krakenngpu01.cluster",
+ "julia": "1.11.9",
+ "name": "only_t14_flow_step3d",
+ "stage": "done",
+ "t14_flow_step3d": {
+  "levels": [
+   {
+    "change": null,
+    "drag": 0.0,
+    "energy": null,
+    "nv": 2095,
+    "pin": null,
+    "seconds": 1171.358327292,
+    "steps": 1500
+   },
+   {
+    "change": null,
+    "drag": 0.0,
+    "energy": null,
+    "nv": 14125,
+    "pin": null,
+    "seconds": 3005.449246412,
+    "steps": 1500
+   },
+   {
+    "change": null,
+    "drag": 0.0,
+    "energy": null,
+    "nv": 102797,
+    "pin": null,
+    "seconds": 4550.962440551,
+    "steps": 1500
+   }
+  ],
+  "richardson_order_drag": null,
+  "richardson_order_energy": null,
+  "richardson_order_pin": null,
+  "richardson_ratio_drag": null,
+  "richardson_ratio_energy": null,
+  "richardson_ratio_pin": null
+ }
+}

@@ -12,16 +12,16 @@
    "galerkin_gpu": 5.153915222796381e-16,
    "iters_cpu": 7,
    "iters_gpu": 7,
-   "l2_error_cpu": 0.020959762346874,
-   "l2_error_gpu": 0.020959762346873172,
+   "l2_error_cpu": 0.020959762346873943,
+   "l2_error_gpu": 0.020959762346873155,
    "levels": 3,
-   "mesh_seconds": 6.629563278,
+   "mesh_seconds": 6.553516147,
    "nv_finest": 729,
-   "rel_diff": 1.9470218055656917e-15,
-   "setup_seconds_cpu": 0.001799633,
-   "setup_seconds_gpu": 0.006449584,
-   "solve_seconds_cpu": 0.00162574,
-   "solve_seconds_gpu": 0.005974003
+   "rel_diff": 1.8324911111206508e-15,
+   "setup_seconds_cpu": 0.002024784,
+   "setup_seconds_gpu": 0.007485319,
+   "solve_seconds_cpu": 0.001591657,
+   "solve_seconds_gpu": 0.005237325
   },
   "hier_tetra_sphere": {
    "digest": {
@@ -35,16 +35,16 @@
    "galerkin_gpu": 2.038484117631057e-15,
    "iters_cpu": 13,
    "iters_gpu": 13,
-   "l2_error_cpu": 0.00047770642201294146,
-   "l2_error_gpu": 0.0004777064220128881,
+   "l2_error_cpu": 0.0004777064220131033,
+   "l2_error_gpu": 0.000477706422013019,
    "levels": 3,
-   "mesh_seconds": 16.536338853,
+   "mesh_seconds": 16.49651808,
    "nv_finest": 50844,
-   "rel_diff": 2.5581798502924167e-15,
-   "setup_seconds_cpu": 0.170399942,
-   "setup_seconds_gpu": 0.052817753,
-   "solve_seconds_cpu": 0.256837927,
-   "solve_seconds_gpu": 0.100009712
+   "rel_diff": 2.314543674074091e-15,
+   "setup_seconds_cpu": 0.19995285,
+   "setup_seconds_gpu": 0.110798967,
+   "solve_seconds_cpu": 0.244552388,
+   "solve_seconds_gpu": 0.031948839
   },
   "hier_triangle_circle": {
    "digest": {
@@ -58,16 +58,16 @@
    "galerkin_gpu": 2.4159276170104193e-15,
    "iters_cpu": 8,
    "iters_gpu": 8,
-   "l2_error_cpu": 0.0001745897046888324,
-   "l2_error_gpu": 0.0001745897046898334,
+   "l2_error_cpu": 0.0001745897046886263,
+   "l2_error_gpu": 0.00017458970468926842,
    "levels": 3,
-   "mesh_seconds": 21.118196064,
+   "mesh_seconds": 21.006339534,
    "nv_finest": 2346,
-   "rel_diff": 3.395053590376967e-15,
-   "setup_seconds_cpu": 0.003580033,
-   "setup_seconds_gpu": 0.007268868,
-   "solve_seconds_cpu": 0.006108256,
-   "solve_seconds_gpu": 0.036267196
+   "rel_diff": 3.5121244038382417e-15,
+   "setup_seconds_cpu": 0.004432153,
+   "setup_seconds_gpu": 0.013440559,
+   "solve_seconds_cpu": 0.004252791,
+   "solve_seconds_gpu": 0.006250512
   },
   "lh_channel": {
    "digest": {
@@ -81,16 +81,16 @@
    "galerkin_gpu": 1.315993930896176e-15,
    "iters_cpu": 22,
    "iters_gpu": 22,
-   "l2_error_cpu": 0.042869947920800885,
-   "l2_error_gpu": 0.04286994792080027,
+   "l2_error_cpu": 0.042869947920800976,
+   "l2_error_gpu": 0.04286994792079969,
    "levels": 3,
-   "mesh_seconds": 11.679098198,
+   "mesh_seconds": 11.795748396,
    "nv_finest": 1237,
-   "rel_diff": 2.3600477551587048e-15,
-   "setup_seconds_cpu": 0.001721688,
-   "setup_seconds_gpu": 0.006290619,
-   "solve_seconds_cpu": 0.009991073,
-   "solve_seconds_gpu": 0.106057767
+   "rel_diff": 2.5848142080309617e-15,
+   "setup_seconds_cpu": 0.002025063,
+   "setup_seconds_gpu": 0.009281075,
+   "solve_seconds_cpu": 0.005324915,
+   "solve_seconds_gpu": 0.015452445
   },
   "lh_cylinder": {
    "digest": {
@@ -104,16 +104,16 @@
    "galerkin_gpu": 3.955247397106418e-15,
    "iters_cpu": 19,
    "iters_gpu": 19,
-   "l2_error_cpu": 0.19122479068243048,
-   "l2_error_gpu": 0.19122479068243012,
+   "l2_error_cpu": 0.19122479068243078,
+   "l2_error_gpu": 0.19122479068243156,
    "levels": 2,
-   "mesh_seconds": 10.469877328,
+   "mesh_seconds": 10.57566735,
    "nv_finest": 1324,
-   "rel_diff": 3.4569285226493556e-15,
-   "setup_seconds_cpu": 0.001632038,
-   "setup_seconds_gpu": 0.004392504,
-   "solve_seconds_cpu": 0.024807142,
-   "solve_seconds_gpu": 0.194323655
+   "rel_diff": 1.4496797030465049e-15,
+   "setup_seconds_cpu": 0.005223365,
+   "setup_seconds_gpu": 0.017893232,
+   "solve_seconds_cpu": 0.005350798,
+   "solve_seconds_gpu": 0.010535343
   },
   "lh_tetra": {
    "digest": {
@@ -124,19 +124,19 @@
     "nv": 1578,
     "point_sum": 3142.479929473733
    },
-   "galerkin_gpu": 5.191206458049107e-16,
+   "galerkin_gpu": 5.840107265305246e-16,
    "iters_cpu": 11,
    "iters_gpu": 11,
    "l2_error_cpu": 0.2234955430898282,
-   "l2_error_gpu": 0.22349554308982855,
+   "l2_error_gpu": 0.22349554308982872,
    "levels": 2,
-   "mesh_seconds": 14.18604305,
+   "mesh_seconds": 14.581701808,
    "nv_finest": 1578,
-   "rel_diff": 1.249447337205616e-15,
-   "setup_seconds_cpu": 0.003299705,
-   "setup_seconds_gpu": 0.005140474,
-   "solve_seconds_cpu": 0.007996139,
-   "solve_seconds_gpu": 0.051892971
+   "rel_diff": 1.8470091071735194e-15,
+   "setup_seconds_cpu": 0.004438386,
+   "setup_seconds_gpu": 0.01191342,
+   "solve_seconds_cpu": 0.003904041,
+   "solve_seconds_gpu": 0.005724166
   }
  },
  "gpu_memory_gb": 23.6,
@@ -169,9 +169,9 @@
    },
    "iters_gpu": 87,
    "nodal_error_cpu": 9.117151478221786e-12,
-   "nodal_error_gpu": 9.119371924271036e-12,
+   "nodal_error_gpu": 9.117151478221786e-12,
    "nv": 292,
-   "rel_diff": 1.3515758560654079e-15
+   "rel_diff": 1.73774038636981e-15
   },
   "layers_cylinder": {
    "digest": {
@@ -184,9 +184,9 @@
    },
    "iters_gpu": 104,
    "nodal_error_cpu": 2.2156054768629474e-11,
-   "nodal_error_gpu": 2.215760908086395e-11,
+   "nodal_error_gpu": 2.2157387036259024e-11,
    "nv": 700,
-   "rel_diff": 1.5673736818237502e-15
+   "rel_diff": 1.6979881553090628e-15
   },
   "layers_tetra_sphere": {
    "digest": {
@@ -199,9 +199,9 @@
    },
    "iters_gpu": 74,
    "nodal_error_cpu": 1.1769363261748822e-11,
-   "nodal_error_gpu": 1.1769918373261135e-11,
+   "nodal_error_gpu": 1.176969632865621e-11,
    "nv": 2508,
-   "rel_diff": 2.590520390781228e-15
+   "rel_diff": 2.4054832200111403e-15
   },
   "step_tetra": {
    "digest": {
@@ -214,7 +214,7 @@
    },
    "iters_gpu": 30,
    "nodal_error_cpu": 1.5289991495137656e-12,
-   "nodal_error_gpu": 1.5289991495137656e-12,
+   "nodal_error_gpu": 1.5276668818842154e-12,
    "nv": 395,
    "rel_diff": 5.921189464736433e-16
   },
@@ -229,7 +229,7 @@
    },
    "iters_gpu": 56,
    "nodal_error_cpu": 1.0860201626883281e-12,
-   "nodal_error_gpu": 1.086408740746947e-12,
+   "nodal_error_gpu": 1.0864642518981782e-12,
    "nv": 987,
    "rel_diff": 8.635067969247435e-16
   },

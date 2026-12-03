@@ -3,10 +3,10 @@
 This file holds the measured numbers of the tests in `solver_test_plan.md`. The raw data of the cluster runs are in `solvers/results/`.
 
 - Date of the runs: 2026-12-03.
-- Writer versions: v0.0.55 (the sphere fix) for all numbers below.
+- Writer versions: v0.0.55 (the sphere fix). Solver code: v0.0.57 (dense coarse solve in the multigrid, see finding 4).
 - Sandbox: Julia 1.10.11, CPU. The tests T01 to T15 run there.
 - Cluster node: `krakenngpu01`, one NVIDIA A30 (23.6 GB), 32 CPU threads, 251 GB memory, Julia 1.11.9.
-- Test count: `test_solvers.jl` has 167 checks and `test_flow.jl` has 34 checks. All pass.
+- Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 34 checks. All pass.
 
 ## How the runs were made
 
@@ -23,6 +23,7 @@ The mesh program runs on the node. No mesh file travels from the sandbox to the 
 | T03 | Divergence theorem, lumped mass, vertex markers, 10 meshes | Largest error 3.1e-15. Limit 1e-12. |
 | T04 | Periodic patch test, 3 meshes with layers | Nodal error 2.2e-11 at most. The periodic pair values differ by 0 (the 3-D sphere has a spread of 7.3e-12 between images). |
 | T09 | Galerkin product `P' A_fine P = A_coarse`, 13 level pairs | Largest difference 5.7e-15. Limit 1e-12. |
+| T09 | V-cycle with the dense coarse factor against conjugate gradients, 7 hierarchies | Largest relative difference 1.3e-15. Limit 1e-9. |
 | T10 | Stretched grids | Covered by T01 (patch test on `gridsplit` and `kuhn` with grading) and by T05 (order on `hier_gridsplit_stretched`). |
 | T15 | Flux through the boundary against the integral of the divergence, 7 meshes | Difference 1.4e-17 to 1.7e-16 on the CPU. On the GPU 2.8e-17 and 5.6e-17 for two meshes. |
 | T17 | First vertex row at the first height. See T07 below. | Passes. |
@@ -86,10 +87,10 @@ Hierarchy of a sphere in a box, with layers. Smooth-solution error against the i
 
 | Run | Levels | Finest vertices | Finest cells | Mesh time | Setup | Solve (iterations) | One V-cycle | Peak host memory | GPU memory |
 |---|---|---|---|---|---|---|---|---|---|
-| `t18_s` | 4 | 674 862 | 3.95 M | 52 s | 24 s | 1.1 s (14) | 15 ms | 3.3 GB | 1.4 GB |
-| `t18_m` | 5 | 11 334 146 | 67.3 M | 480 s | 38 s | 5.0 s (16) | 120 ms | 32.7 GB | 18.9 GB |
+| `t18_s` | 4 | 674 862 | 3.95 M | 52 s | 25 s | 1.4 s (14) | 8.8 ms | 3.3 GB | 1.4 GB |
+| `t18_m` | 5 | 11 334 146 | 67.3 M | 479 s | 39 s | 5.3 s (16) | 116 ms | 32.7 GB | 18.7 GB |
 
-The mesh file of `t18_m` is 3.64 GB. Loading it takes 135 s. The convergence factor is 0.22 per cycle. The run fits in the memory of the A30.
+Both runs were repeated after the dense coarse solve (finding 4). The first runs gave V-cycles of 15 ms and 120 ms. Only the small run gains, because the finest levels dominate the large run. The solve time of the small run did not fall (1.1 s before, 1.4 s after). The cause was not analyzed. The mesh file of `t18_m` is 3.64 GB. Loading it takes 135 s. The convergence factor is 0.22 per cycle. The run fits in the memory of the A30.
 
 ## T19: mesh program on the node
 
@@ -101,8 +102,8 @@ Diffusion solver, CPU against GPU, relative difference of the solution:
 
 | Case | Difference |
 |---|---|
-| 6 hierarchies (`hier_*`, `lh_*`) | 1.2e-15 to 3.5e-15 |
-| 7 patch cases | 6e-17 to 2.6e-15 |
+| 6 hierarchies (`hier_*`, `lh_*`) | 1.4e-15 to 3.5e-15 |
+| 7 patch cases | 6e-17 to 2.4e-15 |
 | Galerkin product on the GPU | 5e-16 to 4e-15 |
 
 The iteration counts are equal on both backends in every case. The limit in the plan is 1e-10.
@@ -111,11 +112,11 @@ Flow solver, CPU against GPU, relative difference after a fixed number of steps:
 
 | Case | Steps | Pressure | ux | uy |
 |---|---|---|---|---|
-| `flow_poiseuille2d_layers` level 0 | 20 | 7.5e-15 | 3.5e-16 | 1.8e-14 |
-| level 1 | 20 | 3.9e-11 | 4.2e-14 | 1.2e-11 |
-| level 2 | 20 | 2.6e-10 | 6.1e-14 | 3.6e-11 |
-| `flow_poiseuille3d_layers` level 0 | 10 | 7.7e-15 | 7.9e-16 | 8.6e-15 |
-| level 1 | 10 | 2.8e-14 | 1.2e-15 | 1.9e-14 |
+| `flow_poiseuille2d_layers` level 0 | 20 | 7.1e-15 | 2.7e-16 | 3.1e-14 |
+| level 1 | 20 | 2.0e-11 | 2.3e-14 | 6.5e-12 |
+| level 2 | 20 | 3.9e-10 | 1.6e-13 | 1.2e-10 |
+| `flow_poiseuille3d_layers` level 0 | 10 | 6.2e-15 | 5.9e-16 | 7.6e-15 |
+| level 1 | 10 | 3.5e-14 | 1.3e-15 | 1.9e-14 |
 
 The iteration counts of the momentum and pressure solves are equal on both backends. The differences grow with the iteration count because the dot products sum in a different order.
 
@@ -153,9 +154,26 @@ The reference values (Schaefer and Turek, 1996, Table 3) are c_D 5.57 to 5.59, c
 - c_D is inside the published range at level 3 (5.5804). Level 4 is 0.4 % below the lower value of the range.
 - The pressure difference rises toward the published range. At level 4 it is 0.6 % to 0.9 % below it.
 - c_L converges from below to a value that is above the published range (0.0149 against 0.0104 to 0.0110). The lift is a small difference of two large forces.
+- The offset of c_L does not come from the stabilization or from the stopping rule (see the next table).
 - The scheme uses P1 for velocity and pressure with SUPG and a pressure stabilization. The result is a plan-rule pass ("in the range, or converging toward it") for c_D and for the pressure difference. For c_L the error is 0.004 at level 4. This is not a pass of the plan rule. It is a finding.
 - On the CPU, levels 0 and 1 give the same numbers as the GPU (differences 1e-15 relative).
 - The sandbox test uses `flow_dfg` (3 levels, other first heights). The error of c_D falls on every level (11.1 %, 5.3 %, 1.2 %).
+
+### Experiment on c_L
+
+Same case on the A30. One factor changes in each row. The three last columns are c_D, c_L and the pressure difference of the level.
+
+| Variant | Level | c_D | c_L | Pressure difference |
+|---|---|---|---|---|
+| standard | 2 | 5.6801 | 0.00832 | 0.11628 |
+| standard | 3 | 5.5804 | 0.01364 | 0.11647 |
+| SUPG off | 2 | 5.6118 | 0.01157 | 0.11596 |
+| SUPG off | 3 | 5.5609 | 0.01465 | 0.11637 |
+| pressure stabilization off | 2 | 5.6221 | 0.01635 | 0.12174 |
+| pressure stabilization off | 3 | 5.5647 | 0.01592 | 0.11823 |
+| stopping change 1e-9 instead of 1e-6 | 2 | 5.6804 | 0.00834 | 0.11633 |
+
+The tight stopping rule changes nothing (levels 0 to 2 agree to 3 digits). So the slow tail of the iteration is not the cause. The SUPG term and the pressure stabilization change c_L by 0.001 to 0.003 on level 3, and c_L stays at 0.015 to 0.016. Both off gives no usable run: level 0 needs 5 365 steps and c_L is 0.15. The remaining candidates are the polygon that replaces the cylinder and the P1 pair. They were not tested.
 
 ## T14: self-convergence
 
@@ -168,7 +186,8 @@ Richardson order from the last three levels. The drag of the 2-D step is not def
 | `flow_sphere_duct` | 1 085 / 7 695 / 57 464 | kinetic energy | 0.03950, 0.04660, 0.04932 | 1.38 |
 | | | drag | 0.10169, 0.09848, 0.09731 | 1.46 |
 | | | inlet pressure | 2.3366, 2.2210, 2.2218 | not defined |
-| `flow_step3d` | 2 095 / 14 125 / 102 797 | not yet measured (the job was still running) | | |
+| `flow_step3d` | 2 218 / 14 994 / 109 195 | kinetic energy | 0.14857, 0.16132, 0.16491 | 1.83 |
+| | | inlet pressure | 0.50484, 0.51359, 0.51596 | 1.88 |
 
 On the sphere, the inlet pressure changes sign between the last two differences (-0.116, then +0.0007). The Richardson ratio is meaningless there. The difference between the two finest levels is small (0.03 %), so the functional has converged.
 
@@ -179,19 +198,29 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
 1. **Multigrid and layers.** The point smoother needs more iterations as the aspect ratio rises. The count goes from 8 at ratio 2 to 32 at ratio 80 (T08). A line smoother or semi-coarsening is the next step if a solver needs it. This is a solver finding. It does not point to an error of the writer.
 2. **Momentum solve on layers.** BiCGStab with Jacobi preconditioner needs 113 and 106 iterations for the two momentum solves of one step on level 2 of `flow_poiseuille2d_layers`. It needs 23 on level 0.
 3. **Slow tail of the flow scheme.** The pressure drifts slowly in the pressure-correction scheme. The change per step is about 1e-6 for hundreds of steps. The tests stop at a change of 1e-6 (2e-5 for the Poiseuille cases with dt = 2).
-4. **GPU speed of the flow solver.** The 2-D step takes 247 s and 337 s on levels 1 and 2 (1 073 and 4 153 vertices) on the A30. The sandbox takes 38 s and 181 s with one CPU thread. The cause was not analyzed. The diffusion solver is fast on the A30: one V-cycle takes 15 ms for 675 000 vertices. The DFG run with 99 440 vertices takes 289 s.
+4. **GPU speed of the flow solver (fixed in v0.0.57).** The first runs of the 2-D step were slower on the A30 than on one CPU thread (337 s against 181 s at 4 153 vertices). `profile_main.jl` showed the cause: the pressure solve took 300 to 415 ms of each step of 340 to 440 ms. Each V-cycle ran 200 conjugate gradient steps on the coarsest level, and each step waits for the host (about 16 ms for each V-cycle, for every mesh size). The coarsest matrix is now factored once (dense Cholesky, up to 4 000 dofs) and each V-cycle solves with the factor. The results on the CPU are the same to 6 digits. The time of one step changes as follows:
+
+   | Case | Vertices | Step before | Step after | CPU step |
+   |---|---|---|---|---|
+   | `flow_step2d` level 1 | 1 073 | 0.338 s | 0.022 s | 0.029 s |
+   | `flow_step2d` level 2 | 4 153 | 0.439 s | 0.042 s | 0.121 s |
+   | `flow_dfg5` level 2 | 6 380 | 0.360 s | 0.074 s | 0.474 s |
+   | `flow_dfg5` level 3 | 25 080 | 0.474 s | 0.168 s | 4.18 s |
+
+   The first version of the factor took 23.7 s for 943 dofs on the node. The node limits the job to the CPUs that it grants, and BLAS started 16 threads. One BLAS thread takes 0.04 s, so the factor now uses one thread. Section T20 holds the parity numbers after the change.
 5. **Sphere random numbers (fixed in v0.0.55).** The jitter of the sphere surface used `MersenneTwister`. Its stream differs between Julia 1.10 and 1.11, so the same config gave different meshes on the sandbox and on the node. T19 found this. The writer now uses SplitMix64.
 6. **Size guard.** The writer limit `max_cells` and the memory estimate work as designed. The estimate for 1 million cells is 1.6 GiB. For 100 million cells it is 107.6 GiB.
-7. **Gallery images of the sphere.** The PNG files `hier_tetra_sphere_L*.png` and `layers_tetra_sphere.png` come from the sphere mesh before the fix. The sphere surface is different now. A new rendering needs ParaView on the cluster. This is not done.
+7. **Gallery images of the sphere (done).** The PNG files `hier_tetra_sphere_L*.png` and `layers_tetra_sphere.png` came from the sphere mesh before the fix. ParaView 6.1 on the node drew them again with `render.py` (`solvers/render_main.jl`). Start `pvbatch` with a clean environment (`env -i`). With the environment of Julia and SLURM it stops with an MPI error.
 8. **First height in hierarchies.** `first_height` is the value of the finest level. Level 0 has 2^(levels-1) times this value. A hierarchy with many levels can give layers that are too thick for the box or the body. The first heights of `flow_dfg5` are 0.0015 and 0.001 for this reason.
-9. **Periodic directions need cells.** A periodic direction with one cell on level 0 gives an edge that joins a dof to itself. `build_adjacency` stops with an error. The 3-D step case first failed for this reason, and the config now uses `mesh_size` 0.2.
+9. **Writer defect: zero-volume cells at the corner of a 3-D step (open, found by the flow solver).** The config `flow_step3d` (layers on the walls 3, 4, 7 and 8, a hierarchy with 3 levels, z periodic) gave 6 tetrahedra of volume 0 on level 0, 12 on level 1 and 72 on level 2. The cells are flat slivers at x = 0.50 to 0.54, y = 0.500 to 0.504, at the convex corner of the step. The writer reports them (`min_dihedral_deg` 0, `max_dihedral_deg` 180, `layer_min_volume_ratio` 0) but does not stop. The time-step code of the solver took the logarithm of the volume, so the velocity became NaN at step 1. The first run of the 3-D step on the A30 lost 2 hours on this. The defect needs a hierarchy: the same config without the hierarchy has no zero cell. With the walls 3 and 4 only, there is no zero cell. With the walls 7 and 8 only, there are 2. A first height of 0.0025 or 0.005 with 2 layers removes it, and 0.005 with 3 layers does not. The case now uses 0.005 with 2 layers. A writer fix and a guard (an error when `layer_min_volume_ratio` is 0) are a task for the writer.
+10. **Periodic directions need cells.** A periodic direction with one cell on level 0 gives an edge that joins a dof to itself. `build_adjacency` stops with an error. The 3-D step case first failed for this reason, and the config now uses `mesh_size` 0.2.
 
 ## Reproduce
 
 Sandbox (Julia 1.10.11):
 
 ```bash
-julia --project=. solvers/test_solvers.jl     # T01 to T09 and T17, 167 checks
+julia --project=. solvers/test_solvers.jl     # T01 to T09 and T17, 174 checks
 julia --project=. solvers/test_flow.jl        # T11 to T15, 34 checks, 10 to 15 minutes
 ```
 
@@ -202,4 +231,4 @@ julia --project=. solvers/make_cluster_inputs.jl NAME [NAME ...]    # mesh progr
 python3 solvers/make_job.py --main solvers/batch_launch.jl ...      # see the header of make_job.py
 ```
 
-The main files are `gpu_main.jl` (T20), `t18_main.jl` (T18), `digests.jl` (T19) and `flow_main.jl` (T13, T14, flow parity).
+The main files are `gpu_main.jl` (T20), `t18_main.jl` (T18), `digests.jl` (T19) and `flow_main.jl` (T13, T14, flow parity). `profile_main.jl` times the phases of a flow step. `render_main.jl` draws the sphere gallery images with ParaView.

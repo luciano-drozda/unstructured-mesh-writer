@@ -22,12 +22,12 @@ cpu = cpu_backend()
 res["gpu_name"] = CUDA.name(CUDA.device())
 res["host"] = strip(read(`hostname`, String))
 
-# A run named only_KEY runs the part KEY alone. Any other name runs all parts.
-const ONLY = startswith(name, "only_") ? name[6:end] : nothing
+# A run named only_KEY1+KEY2 runs the parts KEY1 and KEY2 alone. Any other name runs all parts.
+const ONLY = startswith(name, "only_") ? split(name[6:end], "+") : nothing
 
 # Run f and store its dictionary under res[key], or the error.
 function part!(f, key)
-    ONLY === nothing || ONLY == key || return nothing
+    ONLY === nothing || key in ONLY || return nothing
     res["stage"] = key
     save()
     try
@@ -102,6 +102,24 @@ part!(() -> begin
     end
     return out
 end, "dfg")
+# Experiment on c_L (DFG 2D-1): SUPG off, pressure stabilization off, both off, and a tighter tolerance.
+part!(() -> begin
+    out = Dict{String,Any}()
+    meshes = getmeshes("flow_dfg5")
+    variants = (("tight_tol", 1.0, 1.0, 1e-9, 0:2), ("neither", 0.0, 0.0, 1e-6, 0:1))
+    for (lab, supg, pstab, tol, lv) in variants
+        rows = Dict{String,Any}()
+        for k in lv
+            r = dfg_run(gpu, meshes[1:k+1]; maxSteps = 8000, tol = tol, supg = supg, pstab = pstab)
+            rows["level_$k"] = Dict{String,Any}("nv" => size(meshes[k+1].pts, 1), "steps" => length(r.hist), "seconds" => r.seconds,
+                                                "c_D" => r.cD, "c_L" => r.cL, "dp" => r.dp, "last_change" => r.hist[end])
+            out[lab] = rows
+            res["cl_experiment"] = out
+            save()
+        end
+    end
+    return out
+end, "cl_experiment")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin

@@ -1,0 +1,160 @@
+{
+ "cpu_threads": 1,
+ "dfg_level2_cpu": {
+  "launch": {
+   "axpy_us": 1.3076759999999998,
+   "dot_with_host_copy_us": 9.466448,
+   "momentum_matvec_us": 1037.6389345
+  },
+  "mean_momentum_its": 100.2,
+  "mean_pressure_its": 18.1,
+  "ms_per_step_momentum_rhs": 3.0356526374816895,
+  "ms_per_step_momentum_solve": 434.83190536499023,
+  "ms_per_step_pressure_rhs": 1.9206523895263672,
+  "ms_per_step_pressure_solve": 66.34713411331177,
+  "ms_per_step_update": 0.9384751319885254,
+  "ms_per_step_update_cells": 1.1221766471862793,
+  "ms_per_step_velocity_copy": 0.04787445068359375,
+  "nv": 6380,
+  "seconds_per_step": 0.5082462027,
+  "steps": 20
+ },
+ "dfg_level2_gpu": {
+  "launch": {
+   "axpy_us": 4.283256000000001,
+   "dot_with_host_copy_us": 27.974035500000003,
+   "momentum_matvec_us": 33.011174999999994
+  },
+  "mean_momentum_its": 100.2,
+  "mean_pressure_its": 18.1,
+  "ms_per_step_momentum_rhs": 0.25289058685302734,
+  "ms_per_step_momentum_solve": 61.09272241592407,
+  "ms_per_step_pressure_rhs": 0.13649463653564453,
+  "ms_per_step_pressure_solve": 297.79595136642456,
+  "ms_per_step_update": 0.7796168327331543,
+  "ms_per_step_update_cells": 0.16998052597045898,
+  "ms_per_step_velocity_copy": 0.1095890998840332,
+  "nv": 6380,
+  "seconds_per_step": 0.3603398602,
+  "steps": 20
+ },
+ "dfg_level3_cpu": {
+  "launch": {
+   "axpy_us": 5.032748000000001,
+   "dot_with_host_copy_us": 35.365860999999995,
+   "momentum_matvec_us": 3999.5376075000004
+  },
+  "mean_momentum_its": 242.125,
+  "mean_pressure_its": 19.55,
+  "ms_per_step_momentum_rhs": 11.850547790527344,
+  "ms_per_step_momentum_solve": 4036.7730498313904,
+  "ms_per_step_pressure_rhs": 7.763123512268066,
+  "ms_per_step_pressure_solve": 134.07906293869019,
+  "ms_per_step_update": 3.829014301300049,
+  "ms_per_step_update_cells": 4.384446144104004,
+  "ms_per_step_velocity_copy": 0.48432350158691406,
+  "nv": 25080,
+  "seconds_per_step": 4.1991670509,
+  "steps": 20
+ },
+ "dfg_level3_gpu": {
+  "launch": {
+   "axpy_us": 4.252443499999999,
+   "dot_with_host_copy_us": 28.102847,
+   "momentum_matvec_us": 66.56593099999999
+  },
+  "mean_momentum_its": 242.85,
+  "mean_pressure_its": 19.55,
+  "ms_per_step_momentum_rhs": 0.2724885940551758,
+  "ms_per_step_momentum_solve": 150.74121952056885,
+  "ms_per_step_pressure_rhs": 0.16579627990722656,
+  "ms_per_step_pressure_solve": 321.5171813964844,
+  "ms_per_step_update": 0.6613016128540039,
+  "ms_per_step_update_cells": 0.25789737701416016,
+  "ms_per_step_velocity_copy": 0.17092227935791016,
+  "nv": 25080,
+  "seconds_per_step": 0.4737901957,
+  "steps": 20
+ },
+ "gpu_name": "NVIDIA A30",
+ "host": "krakenngpu01.cluster",
+ "julia": "1.11.9",
+ "name": "profile_flow",
+ "stage": "done",
+ "step2d_level1_cpu": {
+  "launch": {
+   "axpy_us": 0.167657,
+   "dot_with_host_copy_us": 2.013644,
+   "momentum_matvec_us": 160.17198599999998
+  },
+  "mean_momentum_its": 16.55,
+  "mean_pressure_its": 20.0,
+  "ms_per_step_momentum_rhs": 1.4557600021362305,
+  "ms_per_step_momentum_solve": 11.133027076721191,
+  "ms_per_step_pressure_rhs": 0.3043174743652344,
+  "ms_per_step_pressure_solve": 34.27269458770752,
+  "ms_per_step_update": 0.1624464988708496,
+  "ms_per_step_update_cells": 0.18984079360961914,
+  "ms_per_step_velocity_copy": 0.9184479713439941,
+  "nv": 1073,
+  "seconds_per_step": 0.04843742255,
+  "steps": 20
+ },
+ "step2d_level1_gpu": {
+  "launch": {
+   "axpy_us": 4.264733,
+   "dot_with_host_copy_us": 30.771262,
+   "momentum_matvec_us": 33.004659
+  },
+  "mean_momentum_its": 16.55,
+  "mean_pressure_its": 20.0,
+  "ms_per_step_momentum_rhs": 1.2241482734680176,
+  "ms_per_step_momentum_solve": 9.974408149719238,
+  "ms_per_step_pressure_rhs": 0.12542009353637695,
+  "ms_per_step_pressure_solve": 326.4443635940552,
+  "ms_per_step_update": 0.3317832946777344,
+  "ms_per_step_update_cells": 0.13831853866577148,
+  "ms_per_step_velocity_copy": 0.07581710815429688,
+  "nv": 1073,
+  "seconds_per_step": 0.33831612475,
+  "steps": 20
+ },
+ "step2d_level2_cpu": {
+  "launch": {
+   "axpy_us": 0.9591894999999999,
+   "dot_with_host_copy_us": 6.3735805,
+   "momentum_matvec_us": 649.6683780000001
+  },
+  "mean_momentum_its": 36.275,
+  "mean_pressure_its": 25.0,
+  "ms_per_step_momentum_rhs": 1.8980979919433594,
+  "ms_per_step_momentum_solve": 98.31300973892212,
+  "ms_per_step_pressure_rhs": 1.2482643127441406,
+  "ms_per_step_pressure_solve": 54.96175289154053,
+  "ms_per_step_update": 0.7262945175170898,
+  "ms_per_step_update_cells": 0.7251739501953125,
+  "ms_per_step_velocity_copy": 0.02357959747314453,
+  "nv": 4153,
+  "seconds_per_step": 0.1578976283,
+  "steps": 20
+ },
+ "step2d_level2_gpu": {
+  "launch": {
+   "axpy_us": 4.2851655,
+   "dot_with_host_copy_us": 28.325623500000003,
+   "momentum_matvec_us": 35.4759015
+  },
+  "mean_momentum_its": 36.275,
+  "mean_pressure_its": 25.0,
+  "ms_per_step_momentum_rhs": 0.24521350860595703,
+  "ms_per_step_momentum_solve": 22.00937271118164,
+  "ms_per_step_pressure_rhs": 0.1377582550048828,
+  "ms_per_step_pressure_solve": 415.66221714019775,
+  "ms_per_step_update": 0.15588998794555664,
+  "ms_per_step_update_cells": 0.16311407089233398,
+  "ms_per_step_velocity_copy": 0.10200738906860352,
+  "nv": 4153,
+  "seconds_per_step": 0.4384774536,
+  "steps": 20
+ }
+}

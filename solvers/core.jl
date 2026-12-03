@@ -966,6 +966,7 @@ mutable struct Multigrid
     alpha::Float64         # lmin = lmax / alpha
     xs::Vector{Any}
     bs::Vector{Any}
+    coarseFactor::Any      # Cholesky factor of the coarsest matrix, or nothing (then conjugate gradients solve it)
 end
 
 # Build the multigrid from the meshes of a hierarchy (coarsest first) and the Dirichlet
@@ -1004,14 +1005,45 @@ function Multigrid(be::Backend, meshes::Vector, markers::Vector{Int}; deg::Int =
         push!(p1, be.dev(a1))
         push!(p2, be.dev(a2))
     end
-    mg = Multigrid(levels, p1, p2, bad, deg, alpha, Any[], Any[])
+    mg = Multigrid(levels, p1, p2, bad, deg, alpha, Any[], Any[], nothing)
     for L in levels
         L.lmax = 1.1 * estimate_lmax!(L)
         L.lmin = L.lmax / alpha
         push!(mg.xs, newvec(L))
         push!(mg.bs, newvec(L))
     end
+    # a single level keeps the plain conjugate gradient solve, because the tests use it as an iterative solver
+    length(levels) > 1 && (mg.coarseFactor = dense_factor(levels[1], 4000))
     return mg
+end
+
+# Return the Cholesky factor of the matrix of the level L, or nothing when L has more than maxN dofs or the factor fails.
+# One factor serves every V-cycle. It replaces 200 conjugate gradient steps, which are slow on a GPU because
+# each step waits for the host.
+function dense_factor(L::Level, maxN::Int)
+    n = L.nd
+    n <= maxN || return nothing
+    be = L.be
+    A = zeros(n, n)
+    e = zeros(n)
+    y = newvec(L)
+    for j in 1:n
+        e[j] = 1.0
+        apply!(L, be.dev(e), y)
+        A[:, j] = be.host(y)
+        e[j] = 0.0
+    end
+    A = 0.5 * (A + A')
+    # One BLAS thread. On a node with a CPU limit, 16 threads made the factor of 943 dofs 600 times slower (23.7 s, not 0.04 s).
+    nthr = BLAS.get_num_threads()
+    BLAS.set_num_threads(1)
+    try
+        return cholesky(Symmetric(A))
+    catch
+        return nothing
+    finally
+        BLAS.set_num_threads(nthr)
+    end
 end
 
 # Solve the coarsest level with conjugate gradients, with the same iteration count each time.
@@ -1043,7 +1075,12 @@ function vcycle!(mg::Multigrid, k::Int, x, b; zeroinit::Bool = false)
     L = mg.levels[k]
     be = L.be
     if k == 1
-        coarse_solve!(L, x, b)
+        if mg.coarseFactor === nothing
+            coarse_solve!(L, x, b)
+        else
+            # the factor lives on the host: copy the small vectors
+            copyto!(x, be.dev(mg.coarseFactor \ be.host(b)))
+        end
         return x
     end
     cheb_smooth!(L, x, b, mg.deg, zeroinit)

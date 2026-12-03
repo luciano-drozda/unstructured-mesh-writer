@@ -326,6 +326,18 @@ if want("T09")
             @printf("  %-26s levels %d to %d: relative difference %.1e\n", name, k - 2, k - 1, e)
             check("T09 $name levels $(k - 2) to $(k - 1): Galerkin product", e <= 1e-12)
         end
+        # The dense factor of the coarsest level and the conjugate gradient solve of that level give the same V-cycle.
+        L = mg.levels[end]
+        rhs = L.be.dev(L.mask .* [sin(0.7 * i) for i in 1:L.nd])
+        x1 = newvec(L); x2 = newvec(L)
+        vcycle!(mg, length(mg.levels), x1, rhs; zeroinit = true)
+        saved = mg.coarseFactor
+        mg.coarseFactor = nothing
+        vcycle!(mg, length(mg.levels), x2, rhs; zeroinit = true)
+        mg.coarseFactor = saved
+        dv = maximum(abs.(x1 .- x2)) / max(maximum(abs.(x2)), 1e-300)
+        @printf("  %-26s V-cycle with the dense factor against conjugate gradients: relative difference %.1e\n", name, dv)
+        check("T09 $name: the dense coarse solve gives the V-cycle of the conjugate gradient solve", saved !== nothing && dv <= 1e-9)
     end
 end
 

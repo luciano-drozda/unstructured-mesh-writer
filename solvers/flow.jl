@@ -369,6 +369,8 @@ mutable struct Flow
     dinvA::Any
     pstab::Float64           # factor of the pressure stabilization
     work::Vector{Any}        # work vectors
+    supg::Float64            # factor of the SUPG parameter of the convection (1 = standard, 0 = off)
+    tauc::Any                # supg * tau, for each cell
 end
 
 # Return the dofs of the level L that lie on the boundary facets with a marker in markers.
@@ -379,7 +381,7 @@ end
 # Make a flow problem. velMarkers are the markers where the velocity is fixed. outMarkers are the markers where the
 # pressure is fixed (the outlet). The multigrid of the pressure uses all the meshes of the hierarchy.
 function Flow(be::Backend, meshes::Vector; nu::Float64, dt::Float64, velMarkers::Vector{Int}, outMarkers::Vector{Int},
-              force::Vector{Float64} = [0.0, 0.0, 0.0], pstab::Float64 = 1.0)
+              force::Vector{Float64} = [0.0, 0.0, 0.0], pstab::Float64 = 1.0, supg::Float64 = 1.0)
     m = meshes[end]
     mgP = Multigrid(be, meshes, outMarkers; pin = isempty(outMarkers))
     Lv = Level(be, m)
@@ -389,7 +391,7 @@ function Flow(be::Backend, meshes::Vector; nu::Float64, dt::Float64, velMarkers:
     work = Any[newvec(Lv) for _ in 1:10]
     F = Flow(be, m.dim, nu, dt, force, Lv, mgP, newvec(Lv), newvec(Lv), newvec(Lv), newvec(mgP.levels[end]),
              be.alloc(Float64, Lv.nc, 3), be.alloc(Float64, Lv.nc), be.alloc(Float64, Lv.nc),
-             newvec(Lv), be.alloc(Float64, size(m.edges, 1)), newvec(Lv), newvec(Lv), newvec(Lv), pstab, work)
+             newvec(Lv), be.alloc(Float64, size(m.edges, 1)), newvec(Lv), newvec(Lv), newvec(Lv), pstab, work, supg, be.alloc(Float64, Lv.nc))
     # the matrix M / dt + nu K of the momentum step
     kcall(be, vec_axpy_kernel, 1.0 / dt, Lv.d_mdiag, F.dA, n)
     kcall(be, vec_axpy_kernel, nu, Lv.d_diag, F.dA, n)
@@ -434,10 +436,12 @@ function update_cells!(F::Flow)
     be = F.be
     kcall(be, cell_velocity_kernel, Lv.d_cells, Lv.d_vdof, F.ux, F.uy, F.uz, Lv.nc, Lv.nloc, F.cvel)
     kcall(be, cell_tau_kernel, F.cvel, Lv.d_cvn, Lv.d_vol, Lv.nc, Lv.nloc, Lv.dim, F.nu, F.dt, F.tau)
+    kcall(be, vec_zero_kernel, F.tauc, Lv.nc)
+    kcall(be, vec_axpy_kernel, F.supg, F.tau, F.tauc, Lv.nc)
     # the diagonal of the momentum matrix, for the Jacobi preconditioner
     d = newvec(Lv)
     kcall(be, vec_copy_kernel, F.dA, d, Lv.nd)
-    kcall(be, conv_diag_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, F.tau, 1.0 / F.dt, Lv.nc, Lv.nloc, Lv.dim, d)
+    kcall(be, conv_diag_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, F.tauc, 1.0 / F.dt, Lv.nc, Lv.nloc, Lv.dim, d)
     dh = be.host(d)
     F.dinvA = be.dev([Lv.mask[i] / dh[i] for i in 1:Lv.nd])
     return F
@@ -452,7 +456,7 @@ function momentum_apply!(F::Flow, x, y)
     xm = F.work[9]; yc = F.work[10]
     kcall(be, vec_mul_kernel, Lv.d_mask, x, n, xm)
     kcall(be, vec_zero_kernel, yc, n)
-    kcall(be, conv_apply_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, F.tau, xm, 1.0 / F.dt, Lv.nc, Lv.nloc, Lv.dim, yc)
+    kcall(be, conv_apply_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, F.tauc, xm, 1.0 / F.dt, Lv.nc, Lv.nloc, Lv.dim, yc)
     kcall(be, vec_mul_kernel, Lv.d_mask, yc, n, yc)
     kcall(be, vec_axpy_kernel, 1.0, yc, y, n)
     return y
@@ -521,7 +525,7 @@ function momentum_residual!(F::Flow, k::Int, r; full::Bool = false)
     kcall(be, vec_axpy_kernel, -F.nu, t, r, n)
     # convection
     kcall(be, vec_zero_kernel, t, n)
-    kcall(be, conv_apply_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, full ? F.tau0 : F.tau, u, 0.0, Lv.nc, Lv.nloc, Lv.dim, t)
+    kcall(be, conv_apply_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, full ? F.tau0 : F.tauc, u, 0.0, Lv.nc, Lv.nloc, Lv.dim, t)
     kcall(be, vec_axpy_kernel, -1.0, t, r, n)
     # pressure
     pl = F.mgP.levels[end]

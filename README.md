@@ -534,8 +534,8 @@ The kernels follow the house style of STADE, so a CUDA port comes from `solvers/
 - A diffusion solver (vertex-centered P1, Chebyshev multigrid on the writer hierarchy as a conjugate gradient preconditioner).
 - A laminar flow solver (pressure correction, SUPG). `solvers/flow_design.md` describes it.
 
-`julia --project=. solvers/test_solvers.jl` runs 167 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 34 checks (T11 to T15).
-The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
+`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 34 checks (T11 to T15).
+The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. It also records an open writer defect: a 3-D backward-facing step with a hierarchy and layers on the step walls can have zero-volume cells at the step corner (finding 9). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
 
 ## Gallery
 
