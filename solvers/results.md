@@ -154,7 +154,7 @@ The reference values (Schaefer and Turek, 1996, Table 3) are c_D 5.57 to 5.59, c
 - c_D is inside the published range at level 3 (5.5804). Level 4 is 0.4 % below the lower value of the range.
 - The pressure difference rises toward the published range. At level 4 it is 0.6 % to 0.9 % below it.
 - c_L converges from below to a value that is above the published range (0.0149 against 0.0104 to 0.0110). The lift is a small difference of two large forces.
-- The offset of c_L does not come from the stabilization or from the stopping rule (see the next table).
+- The offset of c_L does not come from the stabilization or from the stopping rule (see the next table). It comes from the cylinder polygon (see the experiment after it).
 - The scheme uses P1 for velocity and pressure with SUPG and a pressure stabilization. The result is a plan-rule pass ("in the range, or converging toward it") for c_D and for the pressure difference. For c_L the error is 0.004 at level 4. This is not a pass of the plan rule. It is a finding.
 - On the CPU, levels 0 and 1 give the same numbers as the GPU (differences 1e-15 relative).
 - The sandbox test uses `flow_dfg` (3 levels, other first heights). The error of c_D falls on every level (11.1 %, 5.3 %, 1.2 %).
@@ -173,7 +173,26 @@ Same case on the A30. One factor changes in each row. The three last columns are
 | pressure stabilization off | 3 | 5.5647 | 0.01592 | 0.11823 |
 | stopping change 1e-9 instead of 1e-6 | 2 | 5.6804 | 0.00834 | 0.11633 |
 
-The tight stopping rule changes nothing (levels 0 to 2 agree to 3 digits). So the slow tail of the iteration is not the cause. The SUPG term and the pressure stabilization change c_L by 0.001 to 0.003 on level 3, and c_L stays at 0.015 to 0.016. Both off gives no usable run: level 0 needs 5 365 steps and c_L is 0.15. The remaining candidates are the polygon that replaces the cylinder and the P1 pair. They were not tested.
+The tight stopping rule changes nothing (levels 0 to 2 agree to 3 digits). So the slow tail of the iteration is not the cause. The SUPG term and the pressure stabilization change c_L by 0.001 to 0.003 on level 3, and c_L stays at 0.015 to 0.016. Both off gives no usable run: level 0 needs 5 365 steps and c_L is 0.15.
+
+### Experiment on c_L: the cylinder polygon
+
+The case `flow_dfg5` has a polygon with 24 vertices on the cylinder on all 5 levels. The reason is that a refined level keeps the polygon of level 0. The mesher puts the size 0.025 on the circle of the reduced domain, which has the radius 0.05 plus the layer thickness 0.0368. The area of the polygon is 1.14 % below the area of the circle. The cases `flow_dfg_b`, `_c` and `_d` have a finer polygon at level 0 and one level fewer for each halving of the size. The finest level of each case has the same size next to the cylinder as level 4 of `flow_dfg5` (0.0016), and the same layer thickness (the number of layers and the growth differ). Their far field is coarser. The cases `flow_dfg_e` and `flow_dfg_g` have a far field twice as fine. The runs are on the A30 (job `only_cl_polygon`, data in `results/cl_polygon.json` and `results/cl_polygon2.json`).
+
+| Case | Cylinder vertices | Size in the far field | Level | Vertices | c_D | c_L | Pressure difference |
+|---|---|---|---|---|---|---|---|
+| `flow_dfg5` | 24 | 0.0075 | 4 | 99 440 | 5.5487 | 0.01490 | 0.11652 |
+| `flow_dfg_e` | 57 | 0.0075 | 3 | 70 788 | 5.5723 | 0.01185 | 0.11651 |
+| `flow_dfg_b` | 50 | 0.015 | 3 | 46 748 | 5.5710 | 0.00910 | 0.11640 |
+| `flow_dfg_g` | 103 | 0.015 | 2 | 32 968 | 5.5820 | 0.00961 | 0.11639 |
+| `flow_dfg_c` | 102 | 0.03 | 2 | 26 166 | 5.5843 | 0.00951 | 0.11647 |
+| `flow_dfg_d` | 195 | 0.06 | 1 | 13 501 | 5.5974 | 0.00977 | 0.11621 |
+
+- The polygon is the main cause of the c_L offset. `flow_dfg5` and `flow_dfg_e` differ in the polygon only (24 and 57 vertices, same size next to the cylinder, same far field). Their c_D differs by +0.42 %, and c_D of `flow_dfg_e` is inside the published range. Their c_L differs by -0.0031, and the pressure difference does not change.
+- The P1 pair does not cause the offset. With the fine polygon, c_L of `flow_dfg_e` falls on the levels 1 to 3 (0.0278, 0.0158, 0.0118). The ratio of the last two differences is 3.0. This gives the limit 0.0099, near the lower end of the published range (0.0104 to 0.0110). The extrapolation from 3 levels is rough. The 24-gon gives the limit 0.0153 by the same method on its levels 2 to 4.
+- The far field matters too. `flow_dfg_b` and `flow_dfg_e` have the same polygon class and the same size next to the cylinder. Their c_L is 0.0091 and 0.0118 when the far field is twice as coarse or as fine. So c_L needs a resolved wake, and a comparison with the published range needs both.
+- For the plan rule of T13, c_D passes with the finer polygon. c_L is converging toward the published range with a limit about 5 % below it. This is not a full pass, but the earlier offset of +0.004 is gone.
+- The real repair is in the writer: the midpoints of the boundary edges of a refined level should move to the true circle. The writer does not do this. A refined level keeps the polygon of level 0.
 
 ## T14: self-convergence
 

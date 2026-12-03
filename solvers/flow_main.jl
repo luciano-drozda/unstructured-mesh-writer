@@ -120,6 +120,31 @@ part!(() -> begin
     end
     return out
 end, "cl_experiment")
+# Experiment on c_L (DFG 2D-1): the cylinder polygon. The case flow_dfg5 has a 24-gon on all levels.
+# A refined level keeps the polygon of level 0. The cases flow_dfg_b, _c and _d have 50, 102 and 195 vertices
+# on the cylinder. Each case has one level fewer for each halving of the size. So its finest level has the
+# same size next to the cylinder as level 4 of flow_dfg5. The far field of these cases is coarser.
+# The cases flow_dfg_e (57 vertices) and flow_dfg_g (103) have a far field twice as fine.
+function polygon_part(names, key)
+    return () -> begin
+        out = Dict{String,Any}()
+        for nm in names
+            meshes = getmeshes(nm)
+            rows = Dict{String,Any}("cylinder_vertices" => count(==(10), meshes[1].ptMk))
+            for k in 1:length(meshes)
+                r = dfg_run(gpu, meshes[1:k]; maxSteps = 4000, tol = 1e-6)
+                rows["level_$(k - 1)"] = Dict{String,Any}("nv" => size(meshes[k].pts, 1), "steps" => length(r.hist), "seconds" => r.seconds,
+                                                          "c_D" => r.cD, "c_L" => r.cL, "dp" => r.dp, "last_change" => r.hist[end])
+                out[nm] = rows
+                res[key] = out
+                save()
+            end
+        end
+        return out
+    end
+end
+part!(polygon_part(("flow_dfg_d", "flow_dfg_c", "flow_dfg_b"), "cl_polygon"), "cl_polygon")
+part!(polygon_part(("flow_dfg_g", "flow_dfg_e"), "cl_polygon2"), "cl_polygon2")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin
