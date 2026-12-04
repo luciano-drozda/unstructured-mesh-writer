@@ -147,6 +147,8 @@ part!(polygon_part(("flow_dfg_d", "flow_dfg_c", "flow_dfg_b"), "cl_polygon"), "c
 part!(polygon_part(("flow_dfg_g", "flow_dfg_e"), "cl_polygon2"), "cl_polygon2")
 # The same cylinder with the hierarchy option boundary: projected.
 part!(polygon_part(("flow_dfg5p", "flow_dfg_ep"), "cl_projected"), "cl_projected")
+# One more level of the fine far field: 5 levels, the finest has the first height of flow_dfg_ep.
+part!(polygon_part(("flow_dfg_ep5",), "cl_projected2"), "cl_projected2")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin

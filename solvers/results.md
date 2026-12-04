@@ -206,9 +206,24 @@ The hierarchy option `boundary: projected` (v0.0.60) moves the midpoints of the 
 | `flow_dfg_ep` (57 vertices at level 0) | 2 | 17 898 | 5.6237 | 0.01485 | 0.11700 |
 | `flow_dfg_ep` | 3 | 70 788 | 5.5794 | 0.01086 | 0.11655 |
 
+A fifth level confirms the trend. The case `flow_dfg_ep5` is `flow_dfg_ep` with 5 levels, so its finest level has 237 736 vertices and a polygon of 912 vertices. Its level 4 has the same first height as level 3 of `flow_dfg_ep`. The data are in `solvers/results/cl_projected2.json` (run `only_cl_projected2`, one A30, 5 minutes in all).
+
+| Level | Vertices | c_D | c_L | Pressure difference | Steps |
+|---|---|---|---|---|---|
+| 0 | 1 021 | 6.0996 | 0.07102 | 0.11967 | 109 |
+| 1 | 3 887 | 5.7715 | 0.03156 | 0.11912 | 245 |
+| 2 | 15 154 | 5.6372 | 0.01665 | 0.11831 | 363 |
+| 3 | 59 828 | 5.5922 | 0.01191 | 0.11717 | 260 |
+| 4 | 237 736 | 5.5707 | 0.01043 | 0.11657 | 144 |
+
+- The differences of c_L between levels are 0.0395, 0.0149, 0.0047 and 0.0015. The ratios are 2.65, 3.14 and 3.22, so the order is about 1.7 and rises slowly. The limit from the last 3 levels is 0.0098. With the ratio 4 (order 2) it is 0.0099.
+- So c_L converges to about 0.0098 to 0.0099. This is 5 to 6 % below the lower end of the published range (0.0104 to 0.0110). Level 4 itself (0.01043) is at the lower end. The value 0.01086 of `flow_dfg_ep` on level 3 was a point on the way down, not the limit.
+- c_D converges to about 5.55 (ratio 2.1 of the last two differences). This is 0.4 % below the published range of 5.57 to 5.59. The pressure difference converges to about 0.1160, which is 1 % below 0.1172 to 0.1176.
+- The three functionals converge from above to values slightly below the published ranges, with the largest relative offset in c_L. The polygon is no longer the cause. What remains is the scheme (P1 with the SUPG and pressure stabilization) and the far field. A test with a P2 pair, or a finer far field with the same wall resolution, is the next step if the plan requires c_L inside the range.
+
 - With the fixed polygon, `flow_dfg5` gave c_L = 0.01490 and `flow_dfg_e` gave 0.01185 (table above). With the curved boundary, `flow_dfg_ep` gives c_L = 0.01086 on level 3. This is inside the published range of 0.0104 to 0.0110. Its c_D is 5.5794, inside 5.57 to 5.59. The pressure difference is 0.11655, which is 0.5 % below the published range of 0.1172 to 0.1176.
 - `flow_dfg5p` has the same coarse far field as `flow_dfg5`. Its c_L is 0.00838 on level 4 and still rising (0.0031, 0.0074, 0.0084). Its c_D is 5.5717, inside the range. The coarse far field limits c_L here, as the earlier rows `flow_dfg_b` to `flow_dfg_d` show.
-- The fixed polygon gave c_L above the range in both cases (0.01490 and 0.01185). The curved boundary gives a value in the range for the fine far field (0.01086) and a value below it for the coarse far field (0.00838). This agrees with the diagnosis: the polygon was the main cause of the offset, and the far field sets the rest.
+- The fixed polygon gave c_L above the range in both cases (0.01490 and 0.01185). The curved boundary gives 0.01086 for the fine far field on level 3 and 0.00838 for the coarse far field on level 4. The fifth level of the fine far field gives 0.01043 and an extrapolated limit of 0.0098. This agrees with the diagnosis: the polygon was the main cause of the offset, and the far field sets the rest.
 - Level 0 of both cases is the same polygon as before, so the coarse levels of the multigrid are not more accurate. Only the fine levels follow the circle.
 - Capture of the obstacle area in the 2-D test with a circle of radius 0.3 (222 cells at level 0): 94.03, 98.49, 99.62 and 99.90 percent at the levels 0 to 3. The error falls by 4 at each level. A sphere with boundary layers gives 96.6, 99.1 and 99.8 percent. A sphere without layers keeps the vertices that the mesher put inside the sphere at level 0, and gives 87.3, 90.3 and 91.0 percent.
 
@@ -258,7 +273,7 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
    - **Remaining limit.** A scan of 24 step configurations (mesh size 0.1, 0.2 and 0.4, obstacle size 0.06 and 0.2, 2 to 5 layers, growth 1.2 to 1.5) stopped in 17 cases with v0.0.59 and stops in 8 now. The 8 are mostly cases with a fine obstacle size in a coarse mesh. There the prisms of neighbor top faces ask for opposite orders of the same two groups of columns. No order of whole groups serves both. A search over the order of each pair of groups found no better result. A different cut or one more vertex at the edge would be needed. The writer stops with the message, and no cell that overlaps is written.
    - **Checked.** The 28 existing layer meshes of the gallery, the solver cases and the tests are bit-identical to the output of v0.0.57. The new tests in `test_writer.jl` fail on v0.0.57 with 12 failed checks and pass now. `flow_step3d` keeps its first height of 0.005 with 2 layers (no zero cell, no overlap).
 10. **Periodic directions need cells.** A periodic direction with one cell on level 0 gives an edge that joins a dof to itself. `build_adjacency` stops with an error. The 3-D step case first failed for this reason, and the config now uses `mesh_size` 0.2.
-11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field gives c_L = 0.01086, inside the published range.
+11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field converges to c_L = 0.0098 (5 levels), 5 to 6 % below the published range. The 57-gon with the fixed polygon extrapolated to 0.0099 as well, so the polygon error of 57 vertices is small. The 24-gon of `flow_dfg5` gave 0.0149, and that was the offset.
 
 ## Reproduce
 
