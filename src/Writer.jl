@@ -128,9 +128,14 @@ Keys in mesh_options:
 Keys in hierarchy (a mesh hierarchy for geometric multigrid):
     levels              Number of levels, coarsest included. A whole
                         number, 1 or more. Required.
-    boundary            frozen. The only value for now. The new boundary
-                        vertices are edge midpoints, so an obstacle keeps
-                        the polygon (polyhedron) of level 0.
+    boundary            frozen or projected. Default: frozen.
+                        With frozen the new boundary vertices are edge
+                        midpoints, so an obstacle keeps the polygon
+                        (polyhedron) of level 0. With projected the
+                        midpoints of a circle or a sphere move onto it.
+                        The boundary layers move with it. Other shapes
+                        and the box sides do not move. The writer stops
+                        when a fine cell would turn inside out.
     max_cells           Limit on the cells of the finest level. The
                         writer stops with an error before it refines
                         when the estimate is above the limit.
@@ -2071,6 +2076,80 @@ function edge_midpoint_kernel(pts, edges, nV, nE, nd, out)
         a = edges[e, 1]
         b = edges[e, 2]
         out[nV + e, d] = 0.5 * (pts[a, d] + pts[b, d])
+    end
+    return nothing
+end
+
+# project_midpoints_kernel(ptsF, ptMk, edges, obs, nV, nE, nd, nObs, flatMax)
+#
+# Move the midpoint of each edge toward a curved obstacle. The new radius
+# is the mean of the radii of the two ends of the edge. The direction from
+# the center stays. A weight keeps the move at full size up to the
+# distance s0 from the obstacle and lowers it to zero over the width W.
+# An edge with both ends on a box side or on a step face stays as it is.
+#
+# ptsF: vertex array with the midpoints in the rows nV + 1 to nV + nE
+# ptMk: marker of each vertex of the coarse mesh
+# edges: nE-by-2 edge-to-vertex array, 1-based
+# obs: one row per obstacle, columns center (nd values), radius, s0, W
+# nV: number of coarse vertices
+# nE: number of edges
+# nd: number of columns of ptsF, 2 or 3
+# nObs: number of rows of obs
+# flatMax: markers 1 to flatMax - 1 belong to flat sides
+function project_midpoints_kernel(ptsF, ptMk, edges, obs, nV, nE, nd, nObs, flatMax)
+    for e = 1:nE
+        a = edges[e, 1]
+        b = edges[e, 2]
+        mkA = ptMk[a]
+        mkB = ptMk[b]
+        # Both ends on a flat side: the edge lies in that side.
+        flat = 0
+        if min(mkA, mkB) >= 1
+            if max(mkA, mkB) < flatMax
+                flat = 1
+            end
+        end
+        # The obstacle with the smallest distance from the midpoint.
+        best = 0
+        bestS = 1.0e300
+        rm = 0.0
+        for o = 1:nObs
+            sq = 0.0
+            for d = 1:nd
+                dm = ptsF[nV + e, d] - obs[o, d]
+                sq += dm * dm
+            end
+            s = sqrt(sq) - obs[o, nd + 1]
+            if s < bestS
+                bestS = s
+                best = o
+                rm = sqrt(sq)
+            end
+        end
+        if best > 0
+            if flat == 0
+                if rm > 0.0
+                    ra = 0.0
+                    rb = 0.0
+                    for d = 1:nd
+                        da = ptsF[a, d] - obs[best, d]
+                        db = ptsF[b, d] - obs[best, d]
+                        ra += da * da
+                        rb += db * db
+                    end
+                    target = 0.5 * (sqrt(ra) + sqrt(rb))
+                    # Smooth weight: 1 near the obstacle, 0 far away.
+                    t = min(1.0, max(0.0, (bestS - obs[best, nd + 2]) / obs[best, nd + 3]))
+                    w = 1.0 - t * t * (3.0 - 2.0 * t)
+                    scale = 1.0 + w * (target / rm - 1.0)
+                    for d = 1:nd
+                        c = obs[best, d]
+                        ptsF[nV + e, d] = c + (ptsF[nV + e, d] - c) * scale
+                    end
+                end
+            end
+        end
     end
     return nothing
 end
@@ -8227,6 +8306,54 @@ function _layer_periodic_classes(ptsTop::Matrix{Float64}, per, low::Vector{Float
     return cls
 end
 
+# Find the wall-side points that lie inside an edge between two other wall-side points. Such
+# a point is a hanging vertex of the mesh, even when no top face has 3 feet on one line. The
+# neighbor prisms of the fan at a convex edge can have the points on both sides of it.
+# Add each point to mids under the key of the long edge. A grid of the feet finds the
+# candidates for each edge of the cells.
+function _feet_inside_edges!(mids::Dict{Tuple{Int,Int},Vector{Int}}, tets::Matrix{Int}, pts::Matrix{Float64}, feet::Vector{Int})
+    isFoot = Dict(v => true for v in feet)
+    edgeSet = Set{Tuple{Int,Int}}()
+    for t in 1:size(tets, 1), (i, j) in ((1, 2), (1, 3), (1, 4), (2, 3), (2, 4), (3, 4))
+        a, b = tets[t, i], tets[t, j]
+        (haskey(isFoot, a) && haskey(isFoot, b)) || continue
+        push!(edgeSet, (min(a, b), max(a, b)))
+    end
+    isempty(edgeSet) && return nothing
+    lens = sort([sqrt(sum(abs2, pts[a, :] - pts[b, :])) for (a, b) in edgeSet])
+    h = 2.0 * lens[div(length(lens) + 1, 2)]
+    h > 0 || return nothing
+    cellOf(x) = floor.(Int, x ./ h)
+    grid = Dict{NTuple{3,Int},Vector{Int}}()
+    for v in feet
+        c = cellOf(pts[v, :])
+        push!(get!(grid, (c[1], c[2], c[3]), Int[]), v)
+    end
+    for (a, b) in edgeSet
+        pa, pb = pts[a, :], pts[b, :]
+        ab = pb - pa
+        ab2 = sum(abs2, ab)
+        ab2 > 0 || continue
+        lo = cellOf(min.(pa, pb))
+        hi = cellOf(max.(pa, pb))
+        for i in lo[1]:hi[1], j in lo[2]:hi[2], k in lo[3]:hi[3]
+            for m in get(grid, (i, j, k), Int[])
+                (m == a || m == b) && continue
+                am = pts[m, :] - pa
+                am2 = sum(abs2, am)
+                am2 > 0 || continue
+                cr = cross(ab, am)
+                sum(abs2, cr) <= 1.0e-18 * ab2 * am2 || continue
+                d = sum(ab .* am)
+                (d > 1.0e-9 * ab2 && d < (1.0 - 1.0e-9) * ab2) || continue
+                inside = get!(mids, (a, b), Int[])
+                m in inside || push!(inside, m)
+            end
+        end
+    end
+    return nothing
+end
+
 # Split the layer cells at a vertex that lies inside an edge. At a convex
 # edge of a wall, the feet of the 3 columns of one top face can lie on one
 # line. The cut of that prism then has a cell with no volume. The middle foot
@@ -8237,7 +8364,7 @@ end
 # vertices. It cuts each cell that holds a long edge into one cell for each
 # part of the edge. A cell with no volume that has no collinear triple stays
 # in the mesh. The check after this function reports it.
-function _split_collinear_layer_cells(tets::Matrix{Int}, layer::Vector{Int}, pts::Matrix{Float64})
+function _split_collinear_layer_cells(tets::Matrix{Int}, layer::Vector{Int}, pts::Matrix{Float64}, feet::Vector{Int} = Int[])
     nT = size(tets, 1)
     flat = falses(nT)
     mids = Dict{Tuple{Int,Int},Vector{Int}}()
@@ -8267,6 +8394,7 @@ function _split_collinear_layer_cells(tets::Matrix{Int}, layer::Vector{Int}, pts
             break
         end
     end
+    isempty(feet) || _feet_inside_edges!(mids, tets, pts, feet)
     isempty(mids) && return tets, layer
     # A part of a long edge can also be an edge of the mesh. It needs the vertices inside it.
     for key in collect(keys(mids))
@@ -8349,16 +8477,193 @@ end
 # has its own foot keeps the order of its class. The class numbers of periodic images are
 # equal, so their groups get equal numbers too.
 function _layer_cut_numbers(cls::Vector{Int}, footIds::Vector{Int})
-    low = Dict{Int,Int}()
-    for j in eachindex(cls)
-        low[footIds[j]] = min(get(low, footIds[j], cls[j]), cls[j])
-    end
-    keys = [(low[footIds[j]], cls[j]) for j in eachindex(cls)]
+    keys = _layer_unit_keys(cls, footIds)
     rank = Dict{Tuple{Int,Int},Int}()
     for (i, k) in enumerate(sort(unique(keys)))
         rank[k] = i
     end
     return [rank[k] for k in keys]
+end
+
+# Return the key (unit, class) of each column. The unit is the lowest class number in the
+# group of the columns with one foot. The periodic images of a unit have the same number.
+function _layer_unit_keys(cls::Vector{Int}, footIds::Vector{Int})
+    low = Dict{Int,Int}()
+    for j in eachindex(cls)
+        low[footIds[j]] = min(get(low, footIds[j], cls[j]), cls[j])
+    end
+    return [(low[footIds[j]], cls[j]) for j in eachindex(cls)]
+end
+
+# Find the prisms that a column order can cut in an invalid way. Return one entry for each
+# top face: 3 flags. A flag is true when the cut with this column as the lowest one is
+# valid. A cut is valid when the 2 tetrahedra with volume have opposite signs in every layer.
+# This holds for both orders of the other 2 columns. At a convex edge the 3 feet can lie on one
+# line. The first tetrahedron has no volume then, and the 2 others must have one. A face with
+# a repeated foot, or with parallel columns, has 3 true flags. A face with no valid cut also
+# has 3 true flags, because no order can help. The check of the prisms then reports it.
+# The argument faceCols holds the 3 columns of each top face. The argument faceLayers
+# holds the number of layers of each face.
+function _layer_cut_flags(faceCols::Matrix{Int}, colIds::Matrix{Int}, pts::Matrix{Float64}, faceLayers::Vector{Int})
+    nF = size(faceCols, 1)
+    flags = fill((true, true, true), nF)
+    nMax = isempty(faceLayers) ? 1 : maximum(faceLayers)
+    tets = zeros(Int, 3 * nMax, 4)
+    meas = zeros(Float64, 3 * nMax)
+    bad = zeros(Int, nMax)
+    orders = ((1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+    for f in 1:nF
+        c = (faceCols[f, 1], faceCols[f, 2], faceCols[f, 3])
+        foot = (colIds[c[1], 1], colIds[c[2], 1], colIds[c[3], 1])
+        (foot[1] != foot[2] && foot[1] != foot[3] && foot[2] != foot[3]) || continue
+        # Parallel columns make an extruded prism. Every order cuts it well.
+        dirs = ntuple(q -> pts[colIds[c[q], 2], :] - pts[foot[q], :], 3)
+        unitDirs = ntuple(q -> dirs[q] ./ max(sqrt(sum(abs2, dirs[q])), 1.0e-300), 3)
+        spread = max(sum(abs2, unitDirs[2] - unitDirs[1]), sum(abs2, unitDirs[3] - unitDirs[1]))
+        spread > 1.0e-12 || continue
+        nLayers = faceLayers[f]
+        e1 = pts[foot[2], :] - pts[foot[1], :]
+        e2 = pts[foot[3], :] - pts[foot[1], :]
+        length2 = max(sum(abs2, e1), sum(abs2, e2))
+        collinear = sqrt(sum(abs2, cross(e1, e2))) <= 1.0e-8 * length2
+        ok = (true, true, true)
+        for first in 1:3
+            valid = true
+            for o in orders
+                o[1] == first || continue
+                ca, cb, cc = c[o[1]], c[o[2]], c[o[3]]
+                for k in 1:nLayers
+                    a0, a1 = colIds[ca, k], colIds[ca, k + 1]
+                    b0, b1 = colIds[cb, k], colIds[cb, k + 1]
+                    c0, c1 = colIds[cc, k], colIds[cc, k + 1]
+                    tets[3 * k - 2, :] .= (a0, b0, c0, c1)
+                    tets[3 * k - 1, :] .= (a0, b0, b1, c1)
+                    tets[3 * k, :] .= (a0, a1, b1, c1)
+                end
+                signed_measure_3d_kernel(tets, pts, 3 * nLayers, meas)
+                layer_prism_check_kernel(nLayers, meas, bad)
+                valid &= all(==(0), @view bad[1:nLayers])
+                for k in 1:nLayers
+                    big = max(abs(meas[3 * k - 2]), abs(meas[3 * k - 1]), abs(meas[3 * k]))
+                    # A tetrahedron with no volume is wrong, except the first one of a wedge.
+                    (abs(meas[3 * k - 1]) > 1.0e-9 * big && abs(meas[3 * k]) > 1.0e-9 * big) || (valid = false)
+                    collinear || abs(meas[3 * k - 2]) > 1.0e-9 * big || (valid = false)
+                end
+            end
+            ok = Base.setindex(ok, valid, first)
+        end
+        any(ok) && (flags[f] = ok)
+    end
+    return flags
+end
+
+# A small binary min-heap of integers. The array h holds the heap. A sorted
+# array is a heap.
+function _heap_push!(h::Vector{Int}, x::Int)
+    push!(h, x)
+    i = length(h)
+    while i > 1 && h[div(i, 2)] > h[i]
+        h[div(i, 2)], h[i] = h[i], h[div(i, 2)]
+        i = div(i, 2)
+    end
+    return h
+end
+
+# Remove and return the smallest entry of the heap h.
+function _heap_pop!(h::Vector{Int})
+    top = h[1]
+    last = pop!(h)
+    if !isempty(h)
+        h[1] = last
+        i = 1
+        n = length(h)
+        while true
+            l = 2 * i
+            r = l + 1
+            m = i
+            l <= n && h[l] < h[m] && (m = l)
+            r <= n && h[r] < h[m] && (m = r)
+            m == i && break
+            h[m], h[i] = h[i], h[m]
+            i = m
+        end
+    end
+    return top
+end
+
+# Return the place of each unit in a total order that cuts the faces well, as a Dict from the
+# unit to its place. The argument triUnits holds the 3 units of each face with 3 units. The
+# argument flags holds, for the same faces, which unit may be the first one. The order is
+# the order of the unit numbers, except that a unit is delayed while it would be the first
+# of a face where it must not be. When no unit can go next, the lowest unit that is left goes.
+function _order_layer_units(units::Vector{Int}, triUnits::Vector{NTuple{3,Int}}, triFlags::Vector{NTuple{3,Bool}}, forced::Ref{Int} = Ref(0))
+    nU = length(units)
+    index = Dict(u => i for (i, u) in enumerate(units))
+    wedgesOf = [Int[] for _ in 1:nU]
+    blocked = zeros(Int, nU)
+    for (w, u) in enumerate(triUnits), q in 1:3
+        push!(wedgesOf[index[u[q]]], w)
+        triFlags[w][q] || (blocked[index[u[q]]] += 1)
+    end
+    decided = falses(length(triUnits))
+    placed = falses(nU)
+    heap = Int[i for i in 1:nU if blocked[i] == 0]
+    place = Dict{Int,Int}()
+    nextLow = 1
+    for pos in 1:nU
+        u = 0
+        if !isempty(heap)
+            u = _heap_pop!(heap)
+        else
+            forced[] += 1
+            while placed[nextLow]
+                nextLow += 1
+            end
+            u = nextLow
+        end
+        placed[u] = true
+        place[units[u]] = pos
+        for w in wedgesOf[u]
+            decided[w] && continue
+            decided[w] = true
+            for q in 1:3
+                v = index[triUnits[w][q]]
+                if !triFlags[w][q]
+                    blocked[v] -= 1
+                    blocked[v] == 0 && !placed[v] && _heap_push!(heap, v)
+                end
+            end
+        end
+    end
+    return place
+end
+
+# Return the number of each column for the cuts of the layers. A prism is cut well when its
+# lowest column has a true flag (see _layer_cut_flags). The units go in the order of their
+# lowest class number, except that the greedy pass of _order_layer_units delays a unit that
+# would be the first of a prism where it must not be. The columns of one unit stay together.
+# The count of the units that the pass had to place against a flag goes into forced[].
+function _layer_cut_numbers_for(faceCols::Matrix{Int}, cls::Vector{Int}, footIds::Vector{Int}, flags, forced::Ref{Int})
+    forced[] = 0
+    keys = _layer_unit_keys(cls, footIds)
+    all(fl -> all(fl), flags) && return _layer_cut_numbers(cls, footIds)
+    unit = [k[1] for k in keys]
+    triUnits = NTuple{3,Int}[]
+    triFlags = NTuple{3,Bool}[]
+    for f in 1:size(faceCols, 1)
+        all(flags[f]) && continue
+        u = (unit[faceCols[f, 1]], unit[faceCols[f, 2]], unit[faceCols[f, 3]])
+        (u[1] != u[2] && u[1] != u[3] && u[2] != u[3]) || continue
+        push!(triUnits, u)
+        push!(triFlags, flags[f])
+    end
+    place = _order_layer_units(sort(unique(unit)), triUnits, triFlags, forced)
+    placed = [(place[k[1]], k[2]) for k in keys]
+    rank = Dict{Tuple{Int,Int},Int}()
+    for (i, k) in enumerate(sort(unique(placed)))
+        rank[k] = i
+    end
+    return [rank[k] for k in placed]
 end
 
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
@@ -8468,7 +8773,6 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
 
     # The column numbers for the diagonals. They do not change across a periodic side.
     cls = _layer_periodic_classes(ptsR[topV, :], per, lowT, collect(infoR.boxSize) .+ lowT, scale)
-    cls = _layer_cut_numbers(cls, colIds[:, 1])
 
     # The top faces of the reduced mesh that lie on a wall, grouped by record.
     rows = Vector{NTuple{3,Int}}()
@@ -8486,6 +8790,12 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     for (r, p) in enumerate(rows)
         topFaceCols[r, 1] = p[1]; topFaceCols[r, 2] = p[2]; topFaceCols[r, 3] = p[3]
     end
+    # Some prisms, mostly at a convex edge, need another order of their columns to be cut well.
+    cutFlags = _layer_cut_flags(topFaceCols, colIds, ptsAll, Int[recs[r].nLayers for r in topFaceRec])
+    nNeed = count(fl -> !all(fl), cutFlags)
+    nForced = Ref(0)
+    cls = _layer_cut_numbers_for(topFaceCols, cls, colIds[:, 1], cutFlags, nForced)
+    nNeed == 0 || _log(logBuf, "  boundary layers: $nNeed prisms need a special order of the columns for a valid cut, $(nForced[]) units were placed against a flag")
     tetsAll = Matrix{Int}(undef, 0, 4)
     layerAll = Int[]
     for (ri, rec) in enumerate(recs)
@@ -8513,7 +8823,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         tetsAll = vcat(tetsAll, tets[keep, :])
         append!(layerAll, tetLayer[keep])
     end
-    tetsAll, layerAll = _split_collinear_layer_cells(tetsAll, layerAll, ptsAll)
+    tetsAll, layerAll = _split_collinear_layer_cells(tetsAll, layerAll, ptsAll, unique(colIds[:, 1]))
     nLayerCells = size(tetsAll, 1)
     meas = zeros(Float64, nLayerCells)
     signed_measure_3d_kernel(tetsAll, ptsAll, nLayerCells, meas)
@@ -8722,12 +9032,74 @@ function _cell_parents(nCells::Int, children::Int)
     return cp
 end
 
+# Return the table of the curved obstacles of a result record, one row
+# per circle or sphere: the center, the radius, the thickness of its
+# boundary layers and the width of the transition. The weight of the
+# projection is 1 up to the thickness and falls to 0 over the width. The
+# width is the radius. Return a matrix with no rows when there is none.
+function _curved_obstacle_table(res, dim::Int)
+    rows = Vector{Vector{Float64}}()
+    hasLayers = hasproperty(res, :layers) && res.layers !== nothing
+    for obs in res.obstacles
+        (obs.shape == "circle" || obs.shape == "sphere") || continue
+        thick = 0.0
+        if hasLayers
+            for w in res.layers.walls
+                w.marker == obs.marker && (thick = w.T)
+            end
+        end
+        push!(rows, vcat(collect(Float64, obs.center[1:dim]), obs.radius, thick, obs.radius))
+    end
+    table = zeros(Float64, length(rows), dim + 3)
+    for (i, r) in enumerate(rows)
+        table[i, :] = r
+    end
+    return table
+end
+
+# Move the midpoints in ptsF onto the curved obstacles. The rows nV + 1
+# and after hold the midpoints. Return the number of moved midpoints.
+function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int, dim::Int)
+    table = _curved_obstacle_table(res, dim)
+    size(table, 1) == 0 && return 0
+    before = copy(ptsF)
+    project_midpoints_kernel(ptsF, res.ptMk, edges, table, nV, nE, dim, size(table, 1), dim == 2 ? 10 : 100)
+    moved = 0
+    for i in nV + 1:nV + nE, d in 1:dim
+        if ptsF[i, d] != before[i, d]
+            moved += 1
+            break
+        end
+    end
+    return moved
+end
+
+# Stop when a projected child has changed its orientation. The caller
+# passes the signed measures of the children for the projected points
+# and for the straight points. A child that changes the sign is bent
+# through itself. The cause is a mesh size that is too coarse on the
+# curved boundary.
+function _check_projected_children(measProj::Vector{Float64}, measStraight::Vector{Float64}, dim::Int)
+    bad = 0
+    firstBad = 0
+    for c in eachindex(measProj)
+        if measProj[c] * measStraight[c] <= 0.0
+            bad += 1
+            firstBad == 0 && (firstBad = c)
+        end
+    end
+    bad == 0 || error("hierarchy: boundary 'projected' bends $bad fine cells through themselves " *
+                      "(the first one is fine cell $firstBad). The mesh is too coarse on the curved boundary. " *
+                      "Use a smaller mesh_size_obstacle, or use boundary 'frozen'.")
+    return nothing
+end
+
 # Refine a 2-D result record one time. The record must hold edges, c2e
 # and edgeMk. Return the fine record, with its own edges, c2e and edgeMk,
 # and a NamedTuple with the two parent arrays. A midpoint takes the
 # marker of its coarse edge. A fine edge that is half of a coarse edge
 # takes the marker of that edge. Every other fine edge has marker 0.
-function _refine_mesh2(res)
+function _refine_mesh2(res, project::Bool = false)
     pts = res.pts::Matrix{Float64}
     cells = res.cells::Matrix{Int}
     ptMk = res.ptMk::Vector{Int32}
@@ -8742,6 +9114,8 @@ function _refine_mesh2(res)
     ptsF = zeros(Float64, nF, 2)
     ptsF[1:nV, :] = pts
     edge_midpoint_kernel(pts, edges, nV, nE, 2, ptsF)
+    ptsStraight = project ? copy(ptsF) : ptsF
+    project && _project_midpoints!(ptsF, res, edges, nV, nE, 2)
 
     cellsF = zeros(Int, 4 * nC, 3)
     refine_triangles_2d_kernel(cells, c2e, nV, nC, cellsF)
@@ -8749,6 +9123,11 @@ function _refine_mesh2(res)
     # that a cell with a wrong orientation cannot pass.
     meas = zeros(Float64, 4 * nC)
     signed_measure_2d_kernel(cellsF, hcat(ptsF, zeros(Float64, nF)), 4 * nC, meas)
+    if project
+        measStraight = zeros(Float64, 4 * nC)
+        signed_measure_2d_kernel(cellsF, hcat(ptsStraight, zeros(Float64, nF)), 4 * nC, measStraight)
+        _check_projected_children(meas, measStraight, 2)
+    end
     fix_orientation_kernel(meas, 4 * nC, 3, cellsF)
 
     ptMkF = zeros(Int32, nF)
@@ -8944,7 +9323,7 @@ end
 # force one diagonal for every cell. The marker of a midpoint is the lowest
 # marker of the boundary faces that contain its edge. A boundary face has
 # one cell.
-function _refine_mesh3(res, fixedDiagonal::Int = 0)
+function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     pts = res.pts::Matrix{Float64}
     cells = res.cells::Matrix{Int}
     ptMk = res.ptMk::Vector{Int32}
@@ -8959,6 +9338,8 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0)
     ptsF = zeros(Float64, nF, 3)
     ptsF[1:nV, :] = pts
     edge_midpoint_kernel(pts, edges, nV, nE, 3, ptsF)
+    ptsStraight = project ? copy(ptsF) : ptsF
+    project && _project_midpoints!(ptsF, res, edges, nV, nE, 3)
 
     # Choose the diagonal of each cell. The midpoints are known, so the
     # shape of every candidate child can be measured.
@@ -8980,6 +9361,11 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0)
     refine_tets_3d_kernel(cells, c2e, bey, dgSel, nV, nC, cellsF)
     meas = zeros(Float64, 8 * nC)
     signed_measure_3d_kernel(cellsF, ptsF, 8 * nC, meas)
+    if project
+        measStraight = zeros(Float64, 8 * nC)
+        signed_measure_3d_kernel(cellsF, ptsStraight, 8 * nC, measStraight)
+        _check_projected_children(meas, measStraight, 3)
+    end
     fix_orientation_kernel(meas, 8 * nC, 4, cellsF)
 
     # Markers of the midpoints.
@@ -9089,10 +9475,7 @@ function _resolve_hierarchy_options(raw)
     levels = raw["levels"]
     (whole(levels) && levels >= 1) || error("hierarchy['levels'] must be a whole number, 1 or more, got $(repr(levels))")
     boundary = get(raw, "boundary", "frozen")
-    if boundary == "projected"
-        error("hierarchy['boundary'] 'projected' is not available yet. Use 'frozen'.")
-    end
-    boundary == "frozen" || error("hierarchy['boundary'] must be 'frozen', got $(repr(boundary))")
+    boundary in ("frozen", "projected") || error("hierarchy['boundary'] must be 'frozen' or 'projected', got $(repr(boundary))")
     maxCells = get(raw, "max_cells", 100000000)
     (whole(maxCells) && maxCells >= 1) || error("hierarchy['max_cells'] must be a whole number, 1 or more, got $(repr(maxCells))")
     maxCells <= 2^31 - 1 || error("hierarchy['max_cells'] must be below 2^31, got $maxCells. The indices of the cells have 32 bits in some arrays.")
@@ -10010,7 +10393,8 @@ function _write_hierarchy(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::
         if k > 0
             _log(buf, "Refining level $(k - 1) to make level $k …")
             resPrev = res
-            res, parents = dim == 2 ? _refine_mesh2(res) : _refine_mesh3(res)
+            res, parents = dim == 2 ? _refine_mesh2(res, H.boundary == "projected") :
+                                      _refine_mesh3(res, 0, H.boundary == "projected")
             hasLayers && (res = merge(res, (layers = _layers_after_refinement(resPrev.layers, parents.cellParent),)))
         end
         if hasLayers

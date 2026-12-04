@@ -257,7 +257,9 @@ At a convex corner of a plane wall, for example a rectangle or the meeting of 2 
 
 In 3-D each triangle of the layer top is the base of a prism. The writer cuts each prism into 3 tetrahedra. The cut depends on the column numbers only, so neighbor prisms always match. The column number is the same for the 2 images of a vertex on opposite periodic sides. Therefore the faces of the 2 periodic sides still match, and the file has the face pairs and the cell pairs as before. A prism with 2 columns that start in the same corner point gives a tetrahedron with a repeated vertex. The writer drops it. Columns that start in the same corner point get consecutive numbers, so the cut of a prism keeps the faces that its neighbors need.
 
-At a convex edge, a top face can have its 3 columns start on the edge, in 3 different points. The base of the prism is then a segment, and the first layer has a tetrahedron with no volume. When one of the 3 points lies between the other two, the writer drops this tetrahedron. It then cuts every cell around the long edge at that point, so that the mesh has no hanging vertex. The writer stops with an error in 2 cases. A layer cell has no volume that it cannot repair. Or the 3 tetrahedra of a prism overlap, because the cut does not fit the shape of the wedge. Both cases arise when top faces lie inside the fan strip of a convex edge. The strip has the width of the layer thickness. A thinner stack (a smaller first height, a smaller growth or fewer layers) or a finer surface mesh at the edge often removes them, but no sure rule exists. The error message gives the position of the first cell.
+At a convex edge, a top face can have its 3 columns start on the edge, in 3 different points. The base of the prism is then a segment, and the first layer has a tetrahedron with no volume. When one of the 3 points lies between the other two, the writer drops this tetrahedron. It then cuts every cell around the long edge at that point, so that the mesh has no hanging vertex. The same repair applies when a middle point lies on an edge of a prism that does not have its 3 points on one line.
+Such a prism has a valid cut only when its lowest column is one of the right ones. The writer tests the 3 choices for every prism where the 3 columns are not parallel. It then puts the groups of columns in an order that gives each of these prisms a valid cut. It keeps the order of the class numbers wherever that order is valid, so a mesh without such prisms does not change. The line `prisms need a special order` in the log gives the count.
+The writer stops with an error when no order of the groups serves all prisms. A prism then overlaps, or a layer cell has no volume that it cannot repair. Both cases arise when top faces lie inside the fan strip of a convex edge. The strip has the width of the layer thickness. A thinner stack (a smaller first height, a smaller growth or fewer layers) or a finer surface mesh at the edge often removes them, but no sure rule exists. The error message gives the position of the first cell. In a scan of 24 step configurations (mesh size 0.1 to 0.4, obstacle size 0.06 and 0.2, 2 to 5 layers), the previous version stopped in 17 and this version stops in 8. In a set of 16 step variants, the previous version stopped in 6 and this version stops in none.
 
 On a sphere, the mesher puts some vertices on the flat facets of its polyhedron. These vertices lie inside the sphere. Their columns end on the true sphere and are shorter than the thickness, so the first layer there is thinner than `first_height`. The columns on plane walls have exactly the thickness, except at corners. `layer_max_column_ratio` is the longest column divided by the thickness. `layer_min_volume_ratio` shows the effect of short columns on the cells.
 
@@ -353,7 +355,9 @@ cp = fine.hierarchy.cellParent           # (nFineCells,), 1-based coarse cells
 
 ### Boundary of curved obstacles
 
-The value `frozen` is the only one for now. The new boundary vertices are edge midpoints. An obstacle keeps the polygon (2-D) or polyhedron (3-D) of level 0 on every level.
+The key `boundary` has two values. The default is `frozen`.
+
+**`frozen`.** The new boundary vertices are edge midpoints. An obstacle keeps the polygon (2-D) or polyhedron (3-D) of level 0 on every level.
 The hierarchy is exactly nested. The volume is the same on every level. The writer needs no code for each obstacle shape, so new shapes will work.
 The consequence is that the finest level does not follow a circle or a sphere better than level 0. The log shows the share of the obstacle volume that the mesh captures:
 
@@ -362,7 +366,20 @@ obstacle volume captured by the mesh: 96.62 percent of 0.0335103
 ```
 
 A circle with 12 segments captures 95.5 percent, and a regular 8-gon captures 90.0 percent. The writer writes `[warn] hierarchy:` at level 0 when the share is below 95 percent. This threshold is my choice. A box or a rectangle is captured completely.
-A boundary that moves onto the true shape (`projected`) is possible, but it needs a closest-point function for each shape. It is not built.
+
+**`projected`.** Level 0 is the same as with `frozen`. A level after level 0 moves the midpoint of each refined edge near a circle or a sphere. The new radius is the mean of the radii of the two ends of the edge. The direction from the center stays. A boundary edge between two points on the shape gives a point on the shape. A layer top, which is a circle or sphere of larger radius, follows in the same way. A weight keeps the move at full size up to the layer thickness. It then falls to zero over a distance of one radius. The other midpoints stay where they were. A box, a rectangle and the box sides do not move.
+The error of the captured share falls by about 4 at each 2-D level. The test case below has a circle of radius 0.3 and 222 cells at level 0.
+
+| Level | `frozen` | `projected` |
+|---|---|---|
+| 0 | 94.03 % | 94.03 % |
+| 1 | 94.03 % | 98.49 % |
+| 2 | 94.03 % | 99.62 % |
+| 3 | 94.03 % | 99.90 % |
+
+The hierarchy is no longer geometrically nested. A fine cell next to the obstacle is not inside its parent. The parent arrays and the numbering do not change, so a transfer operator on the vertices and cells works as before. The volume of the boundary cells changes by a few percent at level 1 and by less at the finer levels.
+The writer compares the sign of every fine cell with the sign of the straight child. It stops with an error when a fine cell turns inside out. The cause is a mesh size on the obstacle that is too coarse for the radius. The cure is a smaller `mesh_size_obstacle`, or `frozen`.
+A 3-D sphere without boundary layers keeps the vertices of level 0 that the mesher put inside the sphere. The share rises from 87.3 to 91.0 percent in the test case with 3 levels, but it does not reach 100 percent. A sphere with boundary layers has all wall vertices on the sphere at level 0. The share is 96.6, 99.1 and 99.8 percent at the 3 levels.
 
 ### Quality on the fine levels
 

@@ -145,6 +145,8 @@ function polygon_part(names, key)
 end
 part!(polygon_part(("flow_dfg_d", "flow_dfg_c", "flow_dfg_b"), "cl_polygon"), "cl_polygon")
 part!(polygon_part(("flow_dfg_g", "flow_dfg_e"), "cl_polygon2"), "cl_polygon2")
+# The same cylinder with the hierarchy option boundary: projected.
+part!(polygon_part(("flow_dfg5p", "flow_dfg_ep"), "cl_projected"), "cl_projected")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin

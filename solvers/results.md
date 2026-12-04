@@ -3,7 +3,7 @@
 This file holds the measured numbers of the tests in `solver_test_plan.md`. The raw data of the cluster runs are in `solvers/results/`.
 
 - Date of the runs: 2026-12-03.
-- Writer versions: v0.0.58 (layer fix, finding 9). The runs before this fix used v0.0.55 (the sphere fix). Solver code: v0.0.57 (dense coarse solve in the multigrid, see finding 4).
+- Writer versions: v0.0.60 (curved refinement of the hierarchy, column order of the layer prisms, findings 9 and 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.57 (dense coarse solve in the multigrid, see finding 4).
 - Sandbox: Julia 1.10.11, CPU. The tests T01 to T15 run there.
 - Cluster node: `krakenngpu01`, one NVIDIA A30 (23.6 GB), 32 CPU threads, 251 GB memory, Julia 1.11.9.
 - Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 34 checks. All pass.
@@ -192,7 +192,25 @@ The case `flow_dfg5` has a polygon with 24 vertices on the cylinder on all 5 lev
 - The P1 pair does not cause the offset. With the fine polygon, c_L of `flow_dfg_e` falls on the levels 1 to 3 (0.0278, 0.0158, 0.0118). The ratio of the last two differences is 3.0. This gives the limit 0.0099, near the lower end of the published range (0.0104 to 0.0110). The extrapolation from 3 levels is rough. The 24-gon gives the limit 0.0153 by the same method on its levels 2 to 4.
 - The far field matters too. `flow_dfg_b` and `flow_dfg_e` have the same polygon class and the same size next to the cylinder. Their c_L is 0.0091 and 0.0118 when the far field is twice as coarse or as fine. So c_L needs a resolved wake, and a comparison with the published range needs both.
 - For the plan rule of T13, c_D passes with the finer polygon. c_L is converging toward the published range with a limit about 5 % below it. This is not a full pass, but the earlier offset of +0.004 is gone.
-- The real repair is in the writer: the midpoints of the boundary edges of a refined level should move to the true circle. The writer does not do this. A refined level keeps the polygon of level 0.
+- The real repair is in the writer: the midpoints of the boundary edges of a refined level move to the true circle. v0.0.60 does this with `boundary: projected` (next section).
+
+### Experiment on c_L: curved refinement (`boundary: projected`)
+
+The hierarchy option `boundary: projected` (v0.0.60) moves the midpoints of the refined edges of a circle onto it. Level 0 stays the same polygon. The two cases are `flow_dfg5` and `flow_dfg_e` with the option added (`flow_dfg5p` and `flow_dfg_ep`). The run is `only_cl_projected` in `solvers/flow_main.jl`, on the A30. The data are in `solvers/results/cl_projected.json`.
+
+| Case | Level | Vertices | c_D | c_L | Pressure difference |
+|---|---|---|---|---|---|
+| `flow_dfg5p` (24 vertices at level 0) | 2 | 6 380 | 5.7143 | 0.00310 | 0.11694 |
+| `flow_dfg5p` | 3 | 25 080 | 5.6126 | 0.00740 | 0.11670 |
+| `flow_dfg5p` | 4 | 99 440 | 5.5717 | 0.00838 | 0.11631 |
+| `flow_dfg_ep` (57 vertices at level 0) | 2 | 17 898 | 5.6237 | 0.01485 | 0.11700 |
+| `flow_dfg_ep` | 3 | 70 788 | 5.5794 | 0.01086 | 0.11655 |
+
+- With the fixed polygon, `flow_dfg5` gave c_L = 0.01490 and `flow_dfg_e` gave 0.01185 (table above). With the curved boundary, `flow_dfg_ep` gives c_L = 0.01086 on level 3. This is inside the published range of 0.0104 to 0.0110. Its c_D is 5.5794, inside 5.57 to 5.59. The pressure difference is 0.11655, which is 0.5 % below the published range of 0.1172 to 0.1176.
+- `flow_dfg5p` has the same coarse far field as `flow_dfg5`. Its c_L is 0.00838 on level 4 and still rising (0.0031, 0.0074, 0.0084). Its c_D is 5.5717, inside the range. The coarse far field limits c_L here, as the earlier rows `flow_dfg_b` to `flow_dfg_d` show.
+- The fixed polygon gave c_L above the range in both cases (0.01490 and 0.01185). The curved boundary gives a value in the range for the fine far field (0.01086) and a value below it for the coarse far field (0.00838). This agrees with the diagnosis: the polygon was the main cause of the offset, and the far field sets the rest.
+- Level 0 of both cases is the same polygon as before, so the coarse levels of the multigrid are not more accurate. Only the fine levels follow the circle.
+- Capture of the obstacle area in the 2-D test with a circle of radius 0.3 (222 cells at level 0): 94.03, 98.49, 99.62 and 99.90 percent at the levels 0 to 3. The error falls by 4 at each level. A sphere with boundary layers gives 96.6, 99.1 and 99.8 percent. A sphere without layers keeps the vertices that the mesher put inside the sphere at level 0, and gives 87.3, 90.3 and 91.0 percent.
 
 ## T14: self-convergence
 
@@ -235,9 +253,12 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
    - **Cause.** The writer cuts each prism of a layer into 3 tetrahedra. The cut uses the column numbers. At the step corner the columns of a fan start in the same corner point and share one foot vertex, but the numbers of these columns were not consecutive. A column with a number between them made a flat tetrahedron that the writer needed for matching faces. Removing it left 2494 boundary faces of area 12.54 instead of 2470 of area 12.5.
    - **Fix.** Columns that share a foot vertex get consecutive numbers (`_layer_cut_numbers`). The repro (first height 0.01, 2 layers) now has no zero cell on the 3 levels, with 2470, 9880 and 39520 boundary faces of area 12.5. A second repair handles a top face whose 3 feet lie on one edge line: the writer drops the flat cell and cuts each cell around the long edge at the middle foot (`_split_collinear_layer_cells`).
    - **Guards.** The writer stops with a message when a layer cell has no volume (`_check_layer_cells`, 2-D and 3-D), and when the 3 tetrahedra of a prism overlap (`layer_prism_check_kernel`). The overlap was not visible before. The orientation fix made every volume positive. For `mesh_size` 0.3 with first height 0.01 the sum of the volumes was 3.1e-6 above the exact volume of 1.875, and the old writer gave this number too.
-   - **Limit.** A sweep of 13 variants of the step (mesh size 0.15 to 0.35, first height 0.003 to 0.01, 2 to 4 layers) gave 7 clean meshes. In the other 6 a top face lies inside the fan strip of the step edge (the strip has the width of the thickness, here 0.02 to 0.09 against `mesh_size_obstacle` 0.12). The cut of the wedge then cannot match the neighbors, and the writer stops with the message. The thickness alone does not decide: 0.0214 passed at mesh size 0.35 and failed at 0.15 and 0.25. A smaller first height or fewer layers often removes the error. The general repair is open: it needs a column order that is valid for every wedge, or a different cut near the edge.
+   - **Limit (v0.0.58).** A sweep of 13 variants of the step (mesh size 0.15 to 0.35, first height 0.003 to 0.01, 2 to 4 layers) gave 7 clean meshes. In the other 6 a top face lies inside the fan strip of the step edge (the strip has the width of the thickness, here 0.02 to 0.09 against `mesh_size_obstacle` 0.12). The cut of the wedge then cannot match the neighbors, and the writer stops with the message. The thickness alone does not decide: 0.0214 passed at mesh size 0.35 and failed at 0.15 and 0.25.
+   - **Repair of the column order (v0.0.60).** The validity of a cut depends on the lowest column of the prism only. The writer now tests the 3 choices for every prism with columns that are not parallel (`_layer_cut_flags`). It puts the groups of columns in an order where the lowest column of each prism is a valid one (`_order_layer_units`, a greedy pass that keeps the order of the class numbers where that is valid). A second repair cuts the cells around a long edge when a foot lies inside it, also when no top face has 3 feet on one line (`_feet_inside_edges!`). The 13 variants and 3 more now give clean meshes on all 3 levels: the sum of the volumes equals 1.875 to 1e-10, the boundary area is 12.5, and no face is shared by 3 cells. The meshes without such prisms are unchanged.
+   - **Remaining limit.** A scan of 24 step configurations (mesh size 0.1, 0.2 and 0.4, obstacle size 0.06 and 0.2, 2 to 5 layers, growth 1.2 to 1.5) stopped in 17 cases with v0.0.59 and stops in 8 now. The 8 are mostly cases with a fine obstacle size in a coarse mesh. There the prisms of neighbor top faces ask for opposite orders of the same two groups of columns. No order of whole groups serves both. A search over the order of each pair of groups found no better result. A different cut or one more vertex at the edge would be needed. The writer stops with the message, and no cell that overlaps is written.
    - **Checked.** The 28 existing layer meshes of the gallery, the solver cases and the tests are bit-identical to the output of v0.0.57. The new tests in `test_writer.jl` fail on v0.0.57 with 12 failed checks and pass now. `flow_step3d` keeps its first height of 0.005 with 2 layers (no zero cell, no overlap).
 10. **Periodic directions need cells.** A periodic direction with one cell on level 0 gives an edge that joins a dof to itself. `build_adjacency` stops with an error. The 3-D step case first failed for this reason, and the config now uses `mesh_size` 0.2.
+11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field gives c_L = 0.01086, inside the published range.
 
 ## Reproduce
 

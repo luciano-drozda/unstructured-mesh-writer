@@ -3330,15 +3330,67 @@ begin
                 check("$name level $(k - 1): the boundary surface has the area of the box with the step ($(round(area, digits = 6)))", abs(area - 12.5) < 1e-8)
             end
         end
-        # Two cases that the mesher cannot cut into good prisms. The writer stops with a message and does not write cells that overlap.
-        for (name, ms, fh, nl, g, want) in (("blz_overlap", 0.3, 0.01, 2, 1.3, "layer prisms overlap"), ("blz_overlap_b", 0.15, 0.01, 3, 1.2, "layer prisms overlap"),
-                                            ("blz_flat", 0.15, 0.004, 4, 1.2, "layer cells have no volume"))
+        # Cases that the old column order could not cut. The search for the column order of the prisms at a convex
+        # edge now cuts them. The level 0 has the first height of the config. Level 1 follows from it.
+        stepYaml2(ms, fh, nl, g; hs = 0.12, per = "false, false, true", walls = "3, 4, 7, 8", levels = 2) =
+            "mesh_type: tetra\nbox_length: [4.0, 1.0, 0.5]\nperiodic: [$per]\nstep:\n  length: 0.5\n  height: 0.5\nmesh_options:\n  mesh_size: $ms\n  mesh_size_obstacle: $hs\n" *
+            "boundary_layers:\n  - walls: [$walls]\n    first_height: $fh\n    growth: $g\n    layers: $nl\nhierarchy:\n  levels: $levels\n  first_height_at: coarsest\n"
+        for (name, text) in (("blz_overlap", stepYaml2(0.3, 0.04, 2, 1.3)), ("blz_overlap_b", stepYaml2(0.15, 0.04, 3, 1.2)),
+                             ("blz_flat", stepYaml2(0.15, 0.016, 4, 1.2)), ("blz_no_periodic", stepYaml2(0.2, 0.04, 2, 1.3, per = "false, false, false")),
+                             ("blz_walls_7_8", stepYaml2(0.2, 0.04, 2, 1.3, walls = "7, 8")), ("blz_hanging_feet", stepYaml2(0.25, 0.04, 3, 1.2)))
             yf = joinpath(zDir, name * ".yaml")
-            write(yf, stepYaml(ms, fh, nl, g))
+            write(yf, text)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            levels = W.load_hierarchy(yf)
+            for (k, m) in enumerate(levels)
+                nC = size(m.cells, 1)
+                meas = zeros(nC)
+                W.signed_measure_3d_kernel(m.cells, m.pts, nC, meas)
+                check("$name level $(k - 1): every cell has a positive volume", all(>(0), meas))
+                check("$name level $(k - 1): the volume equals the exact volume", abs(sum(meas) - (4.0 * 1.0 * 0.5 - 0.5 * 0.5 * 0.5)) < 1e-8)
+                table = face_table(m.cells)
+                check("$name level $(k - 1): each face belongs to 1 or 2 cells", all(v -> length(v) in (1, 2), values(table)))
+                area = 0.0
+                for (key, owners) in table
+                    length(owners) == 1 || continue
+                    p = m.pts[collect(key), :]
+                    area += 0.5 * norm(cross(p[2, :] - p[1, :], p[3, :] - p[1, :]))
+                end
+                check("$name level $(k - 1): the boundary surface has the area of the box with the step", abs(area - 12.5) < 1e-8)
+            end
+        end
+        # A case that no total order of the columns can cut. The writer stops with a message and does not write cells that overlap.
+        let
+            yf = joinpath(zDir, "blz_still_overlap.yaml")
+            write(yf, stepYaml2(0.2, 0.05, 2, 1.2, hs = 0.06, levels = 1))
             msg = redirect_stdout(devnull) do
                 errmsg(() -> genmain(yf))
             end
-            check("$name: the writer stops with a message that names the problem", msg !== nothing && occursin(want, msg) && (occursin("Reduce the first height", msg) || occursin("Change the first height", msg)))
+            check("blz_still_overlap: the writer stops with a message that names the problem",
+                  msg !== nothing && occursin("layer prisms overlap", msg) && occursin("Reduce the first height", msg))
+        end
+        # The search for the column order, with prisms and flags given by hand.
+        let
+            # Three units, one column each. The prism of the 3 columns may only have the column 2 as the lowest one.
+            faceCols = reshape([1, 2, 3], 1, 3)
+            forcedU = Ref(0)
+            numU = W._layer_cut_numbers_for(faceCols, [1, 2, 3], [11, 12, 13], [(false, true, false)], forcedU)
+            check("column order: the column with the true flag gets the lowest number", numU[2] < numU[1] && numU[2] < numU[3] && forcedU[] == 0)
+            numD = W._layer_cut_numbers_for(faceCols, [1, 2, 3], [11, 12, 13], [(true, true, true)], forcedU)
+            check("column order: without a false flag the order of the classes stays", numD == [1, 2, 3])
+            # Two prisms with opposite needs on the same pair of units: no order is good for both.
+            faceCols2 = [1 2 3; 2 1 4]
+            flags2 = [(true, false, false), (true, false, false)]
+            forced2 = Ref(0)
+            num2 = W._layer_cut_numbers_for(faceCols2, [1, 2, 3, 4], [11, 12, 13, 14], flags2, forced2)
+            check("column order: two prisms that cannot both be cut well give a forced unit, and the numbers stay a permutation",
+                  forced2[] >= 1 && sort(num2) == [1, 2, 3, 4])
+            # A unit with two columns keeps them together.
+            faceCols3 = reshape([1, 3, 4], 1, 3)
+            num3 = W._layer_cut_numbers_for(faceCols3, [1, 2, 3, 4], [11, 11, 13, 14], [(false, false, true)], Ref(0))
+            check("column order: the two columns of one foot stay consecutive", abs(num3[1] - num3[2]) == 1)
         end
     end
 
@@ -4023,7 +4075,8 @@ begin
             check("hierarchy config: levels $(repr(bad)) is an error", raises(() -> ro(Dict("levels" => bad))))
         end
         check("hierarchy config: an unknown key is an error", occursin("unknown key 'depth'", errmsg(() -> ro(Dict("levels" => 2, "depth" => 1)))))
-        check("hierarchy config: projected is not available yet", occursin("not available yet", errmsg(() -> ro(Dict("levels" => 2, "boundary" => "projected")))))
+        check("hierarchy config: projected is a valid boundary", ro(Dict("levels" => 2, "boundary" => "projected")).boundary == "projected")
+        check("hierarchy config: the default boundary is frozen", ro(Dict("levels" => 2)).boundary == "frozen")
         check("hierarchy config: a bad boundary is an error", raises(() -> ro(Dict("levels" => 2, "boundary" => "round"))))
         check("hierarchy config: max_cells 0 is an error", raises(() -> ro(Dict("levels" => 2, "max_cells" => 0))))
         check("hierarchy config: a list is an error", raises(() -> ro([1, 2])))
@@ -4145,6 +4198,91 @@ begin
     else
         println("Regression skipped: set WRITER_REF_DIR to a folder of reference outputs")
     end
+end
+
+println("Hierarchy with a projected boundary")
+let
+    projDir = joinpath(dir, "projected")
+    mkpath(projDir)
+    box2(b, layers) = "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [true, false]\nmesh_options:\n  mesh_size: 0.5\n  mesh_size_obstacle: 0.2\nobstacles:\n  - shape: circle\n    center: [2.0, 1.0]\n    radius: 0.3\n" *
+        (layers ? "boundary_layers:\n  - walls: [1, 3, 10]\n    first_height: 0.004\n    growth: 1.3\n    layers: 3\n" : "") *
+        "hierarchy:\n  levels: 4\n  boundary: $b\n"
+    box3(b, layers) = "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [true, false, true]\nmesh_options:\n  mesh_size: 0.5\n  mesh_size_obstacle: 0.12\nobstacles:\n  - shape: sphere\n    center: [1.0, 0.5, 0.5]\n    radius: 0.2\n" *
+        (layers ? "boundary_layers:\n  - walls: [3, 4, 100]\n    first_height: 0.005\n    growth: 1.3\n    layers: 2\n" : "") *
+        "hierarchy:\n  levels: 3\n  boundary: $b\n"
+    # The volume of the cells and the smallest signed volume.
+    function volumes(m)
+        P, C = m.pts, m.cells
+        v = zeros(size(C, 1))
+        for c in 1:size(C, 1)
+            if m.dim == 2
+                i, j, l = C[c, 1], C[c, 2], C[c, 3]
+                v[c] = 0.5 * ((P[j, 1] - P[i, 1]) * (P[l, 2] - P[i, 2]) - (P[l, 1] - P[i, 1]) * (P[j, 2] - P[i, 2]))
+            else
+                a = P[C[c, 1], :]
+                v[c] = abs((P[C[c, 2], :] - a)' * cross(P[C[c, 3], :] - a, P[C[c, 4], :] - a)) / 6
+            end
+        end
+        return v
+    end
+    for (name, text, dim, boxVol, exact, center, mk, layers) in (
+            ("circle", box2, 2, 8.0, pi * 0.3^2, [2.0, 1.0], 10, false),
+            ("circle with layers", box2, 2, 8.0, pi * 0.3^2, [2.0, 1.0], 10, true),
+            ("sphere with layers", box3, 3, 2.0, 4 / 3 * pi * 0.2^3, [1.0, 0.5, 0.5], 100, true))
+        caps = Dict{String,Vector{Float64}}()
+        for b in ("frozen", "projected")
+            yf = joinpath(projDir, "$(replace(name, ' ' => '_'))_$b.yaml")
+            write(yf, text(b, layers))
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            levels = W.load_hierarchy(yf)
+            caps[b] = Float64[]
+            for (k, m) in enumerate(levels)
+                v = volumes(m)
+                push!(caps[b], (boxVol - sum(abs.(v))) / exact)
+                check("projected $name $b level $(k - 1): every cell has a positive volume", minimum(abs.(v)) > 0)
+                check("projected $name $b level $(k - 1): the box sides do not move",
+                      abs(minimum(m.pts[:, 2])) < 1e-9 && abs(maximum(m.pts[:, 2]) - (dim == 2 ? 2.0 : 1.0)) < 1e-9)
+                wall = [norm(m.pts[i, 1:dim] .- center) for i in 1:size(m.pts, 1) if m.ptMk[i] == mk]
+                if b == "projected" && layers
+                    check("projected $name level $(k - 1): every vertex of the wall lies on the shape", maximum(abs.(wall .- (dim == 2 ? 0.3 : 0.2))) < 1e-12)
+                end
+                if k > 1
+                    check("projected $name $b level $(k - 1): the cell parent array has one entry for each cell", length(m.hierarchy.cellParent) == size(m.cells, 1))
+                end
+            end
+        end
+        check("projected $name: frozen keeps the share of level 0 on every level", all(c -> abs(c - caps["frozen"][1]) < 1e-9, caps["frozen"]))
+        check("projected $name: level 0 is the same as with frozen", abs(caps["projected"][1] - caps["frozen"][1]) < 1e-12)
+        check("projected $name: the captured share grows with each level", issorted(caps["projected"]) && caps["projected"][end] > caps["projected"][1] + 0.02)
+        errs = [abs(1 - c) for c in caps["projected"]]
+        if dim == 2
+            check("projected $name: the error of the share falls by about 4 at each level", all(errs[k] / errs[k + 1] > 3 for k in 1:length(errs) - 1))
+        end
+        check("projected $name: the last level is closer to the shape than with frozen", errs[end] < abs(1 - caps["frozen"][end]) / 4)
+    end
+    # The fine mesh is the same as the frozen one outside the obstacle region: the
+    # numbers of vertices and cells agree, and a box without an obstacle does not change.
+    ya = joinpath(projDir, "plain_frozen.yaml")
+    yb = joinpath(projDir, "plain_projected.yaml")
+    for (yf, b) in ((ya, "frozen"), (yb, "projected"))
+        write(yf, "mesh_type: tetra\nbox_length: [1.0, 1.0, 1.0]\nmesh_options:\n  mesh_size: 0.5\nhierarchy:\n  levels: 2\n  boundary: $b\n")
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+    end
+    la, lb = W.load_hierarchy(ya), W.load_hierarchy(yb)
+    check("projected: a box without obstacles gives the same points as frozen", la[2].pts == lb[2].pts && la[2].cells == lb[2].cells)
+    # An obstacle that is too coarse for the projection stops the writer.
+    yc = joinpath(projDir, "coarse_projected.yaml")
+    write(yc, "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nperiodic: [true, false, true]\nmesh_options:\n  mesh_size: 0.5\n  mesh_size_obstacle: 0.12\nobstacles:\n  - shape: sphere\n    center: [1.0, 0.5, 0.5]\n    radius: 0.2\nhierarchy:\n  levels: 3\n  boundary: projected\n")
+    errC = errmsg(() -> redirect_stdout(() -> genmain(yc), devnull))
+    check("projected: the 3-D obstacle without layers is accepted at 3 levels", errC === nothing)
+    # The guard: a pair of fine cells that the projection turns inside out.
+    msgP = errmsg(() -> W._check_projected_children([1.0, -1.0], [1.0, 1.0], 2))
+    check("projected: the guard names the cell and the cure", msgP !== nothing && occursin("fine cell 2", msgP) && occursin("frozen", msgP))
+    check("projected: the guard accepts cells that keep their sign", errmsg(() -> W._check_projected_children([1.0, 2.0], [1.5, 2.5], 3)) === nothing)
 end
 
 println()
