@@ -189,6 +189,37 @@ part!(variant_part("flow_dfg_ep5", (("supg_0_dt_1_tol_1e-9", (dt = 1.0, tol = 1e
 # The far field: the size 0.03 and 0.12 instead of 0.06 in the far field of level 0, with the standard solver.
 part!(variant_part("flow_dfg_ep5f", (("standard", NamedTuple()),), 3:4, "cl_far_fine"), "cl_far_fine")
 part!(variant_part("flow_dfg_ep5c", (("standard", NamedTuple()),), 2:4, "cl_far_coarse"), "cl_far_coarse")
+# Converged runs of the DFG cases (v0.0.64). The time step is 0.1 on every level. The march stops at the change tol. The ladder
+# records the values at the first step below 1e-6, 1e-7 and 1e-8, so one run shows how the values depend on the stopping change.
+# An extrapolation of the change (stop when the sum of the later changes is small) failed here: on the fine levels a slow
+# mode hides under the fast decay for the first 200 steps, and the run stopped there with c_L 3 % to 6 % too low.
+function converged_part(cases, kw, levels, key)
+    return () -> begin
+        out = Dict{String,Any}()
+        for nm in cases
+            meshes = getmeshes(nm)
+            rows = Dict{String,Any}()
+            for k in levels
+                k + 1 <= length(meshes) || continue
+                r = dfg_run(gpu, meshes[1:k+1]; merge((dt = 0.1, maxSteps = 20000, tol = 1e-9, ladder = [1e-6, 1e-7, 1e-8]), kw)...)
+                rows["level_$k"] = Dict{String,Any}("nv" => size(meshes[k+1].pts, 1), "steps" => length(r.hist), "seconds" => r.seconds,
+                                                    "c_D" => r.cD, "c_L" => r.cL, "dp" => r.dp, "last_change" => r.hist[end],
+                                                    "ladder" => [Dict{String,Any}(string(f) => getfield(x, f) for f in keys(x)) for x in r.rungs])
+                out[nm] = rows
+                res[key] = out
+                save()
+            end
+        end
+        return out
+    end
+end
+part!(converged_part(("flow_dfg5", "flow_dfg5p"), NamedTuple(), 0:4, "conv_a"), "conv_a")
+part!(converged_part(("flow_dfg_ep", "flow_dfg_e", "flow_dfg_g", "flow_dfg_b", "flow_dfg_c", "flow_dfg_d"), (tol = 1e-8,), 0:4, "conv_b"), "conv_b")
+part!(converged_part(("flow_dfg_ep5",), NamedTuple(), 0:4, "conv_ep5"), "conv_ep5")
+part!(converged_part(("flow_dfg_ep5c",), NamedTuple(), 2:4, "conv_far_coarse"), "conv_far_coarse")
+part!(converged_part(("flow_dfg_ep5f",), (tol = 1e-8,), 2:4, "conv_far_fine"), "conv_far_fine")
+part!(converged_part(("flow_dfg_ep5",), (supg = 0.0,), 3:4, "conv_supg0"), "conv_supg0")
+part!(converged_part(("flow_dfg_ep5",), (pstab = 0.0,), 3:4, "conv_pstab0"), "conv_pstab0")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin

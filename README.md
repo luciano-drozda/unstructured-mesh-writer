@@ -543,7 +543,7 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4021 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4124 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
@@ -554,8 +554,8 @@ The kernels follow the house style of STADE, so a CUDA port comes from `solvers/
 - A diffusion solver (vertex-centered P1, Chebyshev multigrid on the writer hierarchy as a conjugate gradient preconditioner).
 - A laminar flow solver (pressure correction, SUPG). `solvers/flow_design.md` describes it.
 
-`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 34 checks (T11 to T15).
-The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. It also records an open writer defect: a 3-D backward-facing step with a hierarchy and layers on the step walls can have zero-volume cells at the step corner (finding 9). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
+`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 37 checks (T11 to T15).
+The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. It also records the writer defects that the solvers found (finding 9, fixed in v0.0.58 to v0.0.62) and the cylinder benchmark: when the time march runs to a change of 1e-8 or less, c_D and c_L converge into the published ranges (finding 12). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
 
 ## Gallery
 

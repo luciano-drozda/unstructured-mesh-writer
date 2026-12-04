@@ -3,10 +3,10 @@
 This file holds the measured numbers of the tests in `solver_test_plan.md`. The raw data of the cluster runs are in `solvers/results/`.
 
 - Date of the runs: 2026-12-03.
-- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.63 (stopping rule on the remaining change, see finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
+- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.64 (`dfg_run` has a tolerance ladder, see finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
 - Sandbox: Julia 1.10.11, CPU. The tests T01 to T15 run there.
 - Cluster node: `krakenngpu01`, one NVIDIA A30 (23.6 GB), 32 CPU threads, 251 GB memory, Julia 1.11.9.
-- Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 38 checks. All pass.
+- Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 37 checks. All pass.
 
 ## How the runs were made
 
@@ -173,7 +173,7 @@ Same case on the A30. One factor changes in each row. The three last columns are
 | pressure stabilization off | 3 | 5.5647 | 0.01592 | 0.11823 |
 | stopping change 1e-9 instead of 1e-6 | 2 | 5.6804 | 0.00834 | 0.11633 |
 
-The tight stopping rule changes nothing on levels 0 to 2 at dt = 0.25 (agreement to 3 digits). This did not hold on the finer levels, see "Experiment on c_L: the gap and the stopping rule" below. There the slow tail is the main cause of the remaining gap. The SUPG term and the pressure stabilization change c_L by 0.001 to 0.003 on level 3, and c_L stays at 0.015 to 0.016. Both off gives no usable run: level 0 needs 5 365 steps and c_L is 0.15.
+The tight stopping rule changes nothing on levels 0 to 2 at dt = 0.25 (agreement to 3 digits). This did not hold on the finer levels. See "Experiment on c_L: the gap and the stopping rule" below. There the slow tail is the main cause of the remaining gap. The SUPG term and the pressure stabilization change c_L by 0.001 to 0.003 on level 3, and c_L stays at 0.015 to 0.016. Both off gives no usable run: level 0 needs 5 365 steps and c_L is 0.15.
 
 ### Experiment on c_L: the cylinder polygon
 
@@ -229,9 +229,9 @@ A fifth level confirms the trend. The case `flow_dfg_ep5` is `flow_dfg_ep` with 
 
 ### Experiment on c_L: the gap and the stopping rule
 
-The finest level of `flow_dfg_ep5` gave c_L = 0.01043, and the limit of the levels 2 to 4 was 0.0098. Both are below the published range. The runs of this subsection look for the cause. All use `flow_dfg_ep5` on the A30 unless the table says otherwise. The data are in `solvers/results/cl_gap.json` (runs `only_cl_dt`, `_supg`, `_pstab`, `_tol_a`, `_tol_b`, `_steady`, `_steady_fine`, `_steady_coarse`, `_far_fine` and `_far_coarse`).
+The finest level of `flow_dfg_ep5` gave c_L = 0.01043, and the limit of the levels 2 to 4 was 0.0098. Both are below the published range. The runs of this subsection look for the cause. All use `flow_dfg_ep5` on the A30 unless the table says otherwise. The data are in `solvers/results/cl_gap.json` (the runs `only_cl_*`) and `solvers/results/cl_converged.json` (the runs `only_conv_*`).
 
-**Time step and stopping change.** The solver stops when the largest change of the velocity in one step is below `tol`. The change is not divided by dt. A smaller dt stops the run earlier, further from the steady state. The tail of the march is slow: the change falls by a factor of 10 in about 1 100 steps.
+**Time step and stopping change.** The solver stops when the largest change of the velocity in one step is below `tol`. The change is not divided by dt. A smaller dt stops the run earlier, further from the steady state. The tail of the march is slow: the change falls by a factor of 10 in 1 000 to 2 000 steps.
 
 | dt | Stopping change | Level | Steps | c_D | c_L | Pressure difference |
 |---|---|---|---|---|---|---|
@@ -245,53 +245,87 @@ The finest level of `flow_dfg_ep5` gave c_L = 0.01043, and the limit of the leve
 | 0.05 | 1e-6 | 4 | 318 | 5.5828 | 0.01094 | 0.11746 |
 | 0.1 | 1e-9 | 4 | 6 727 | 5.5835 | 0.01104 | 0.11785 |
 
-- The runs with the stopping change 1e-9 give the same numbers at dt = 0.25 and dt = 0.1 (level 3: four digits). So the steady state does not depend on dt, and the runs with 1e-6 stop before it. The value of the stopping change 1e-6 moves c_L by 3 % on level 3 and by 6 % on level 4.
-- The older statement that the tight rule changes nothing came from the levels 0 to 2 at dt = 0.25. There the run reaches the steady state before the change falls below 1e-6.
-- The run on level 4 with 1e-9 took 6 727 steps and 4 908 s.
+- The runs with the stopping change 1e-9 give the same numbers at dt = 0.25 and dt = 0.1 on level 3 (four digits). The runs with 1e-6 stop before the steady state. The stop at 1e-6 moves c_L by 1.3 % on level 3 and by 3 % on level 4 at dt = 0.1. It moves it by 3 % and 6 % at dt = 0.25.
+- The steady state itself depends on dt on the coarse levels, because tau holds the term (2/dt)^2. The c_L of level 0 is 0.07197, 0.07110 and 0.07053 for dt = 0.1, 0.25 and 1. On level 1 it is 0.03154, 0.03159 and 0.03160 for the same dt. On level 2 it is 0.01671 (dt = 0.1) and 0.01672 (dt = 1). The dependence is gone on level 3. All tables below use dt = 0.1 on every level.
+- The older statement that the tight rule changes nothing came from the levels 0 to 2 at dt = 0.25. There the run is near the steady state when the change falls below 1e-6.
 
-**Converged values on all levels.** The runs of this table stop at the change 1e-9 (levels 0 to 2 with dt = 1, levels 3 and 4 from the table above).
+**Tolerance ladder.** One run records the values at the first step below each stopping change (dt = 0.1, `flow_dfg_ep5`). The last row of each level is the run end.
 
-| Level | Vertices | c_D | c_L | Pressure difference |
+| Level | Stopping change | Steps | c_D | c_L | Pressure difference |
+|---|---|---|---|---|---|
+| 3 | 1e-6 | 197 | 5.5940 | 0.01209 | 0.11751 |
+| 3 | 1e-7 | 769 | 5.5949 | 0.01224 | 0.11802 |
+| 3 | 1e-8 | 1 939 | 5.5950 | 0.01225 | 0.11814 |
+| 3 | 1e-9 | 3 462 | 5.5950 | 0.01225 | 0.11815 |
+| 4 | 1e-6 | 174 | 5.5794 | 0.01070 | 0.11707 |
+| 4 | 1e-7 | 548 | 5.5826 | 0.01091 | 0.11742 |
+| 4 | 1e-8 | 2 181 | 5.5834 | 0.01103 | 0.11774 |
+| 4 | 1e-9 | 6 727 | 5.5835 | 0.01104 | 0.11785 |
+
+- On level 4 the stop at 1e-7 leaves c_L 1.2 % low and the pressure difference 0.4 % low. The stop at 1e-8 leaves 0.1 % and 0.1 %. It needs one third of the steps of 1e-9. The runs below stop at 1e-9, and the far-field runs on level 4 of the fine far field stop at 1e-8.
+- The fixed polygon (`flow_dfg5`) gives the same picture on level 4: c_L is 0.01521, 0.01567, 0.01573 for 1e-6, 1e-7, 1e-8.
+
+**Converged values on all levels** (dt = 0.1, stopping change 1e-9).
+
+| Level | Vertices | c_D | c_L | Pressure difference | Steps |
+|---|---|---|---|---|---|
+| 0 | 1 021 | 6.0991 | 0.07197 | 0.12011 | 293 |
+| 1 | 3 887 | 5.7705 | 0.03154 | 0.11919 | 475 |
+| 2 | 15 154 | 5.6373 | 0.01671 | 0.11867 | 1 410 |
+| 3 | 59 828 | 5.5950 | 0.01225 | 0.11815 | 3 462 |
+| 4 | 237 736 | 5.5835 | 0.01104 | 0.11785 | 6 727 |
+
+- The differences of c_L are 0.0404, 0.0148, 0.0045 and 0.0012. The ratios are 2.7, 3.3 and 3.7. The limit from the last ratio is 0.0106, and from the ratio 4 it is 0.0106 too. This is inside the published range of 0.0104 to 0.0110. Level 4 itself (0.01104) is 0.4 % above the upper end.
+- c_D converges to 5.579 (ratios 2.5, 3.2, 3.7), inside the range of 5.57 to 5.59.
+- The differences of the pressure difference are -0.0009, -0.0005, -0.0005 and -0.0003. The limit is about 0.1174 to 0.1177. Level 4 (0.11785) is 0.2 % above the upper end of 0.1172 to 0.1176. This functional is not yet in its asymptotic range.
+- So the gap of c_L of 5 to 6 % came from the stopping rule, not from the scheme. All three functionals converge into or at the published ranges.
+
+**The polygon at converged state.** The same runs for the cylinder with the fixed 24-gon (`flow_dfg5`, coarse far field) and with the projected boundary (`flow_dfg5p`, same mesh at level 0).
+
+| Level | `flow_dfg5` c_D | c_L | Pressure difference | `flow_dfg5p` c_D | c_L | Pressure difference |
+|---|---|---|---|---|---|---|
+| 0 | 6.3406 | -0.02033 | 0.11427 | 6.3406 | -0.02033 | 0.11427 |
+| 1 | 5.9428 | -0.00409 | 0.11592 | 5.9721 | -0.00791 | 0.11647 |
+| 2 | 5.6798 | 0.00836 | 0.11633 | 5.7139 | 0.00317 | 0.11699 |
+| 3 | 5.5821 | 0.01400 | 0.11682 | 5.6170 | 0.00846 | 0.11718 |
+| 4 | 5.5540 | 0.01573 | 0.11723 | 5.5892 | 0.01007 | 0.11732 |
+
+- The fixed polygon converges to c_L about 0.0165 (ratio 3.3 of the last two differences). This is 50 % above the published range. So the polygon offset is real, and the earlier finding holds at converged state.
+- The projected boundary rises from below (0.0032, 0.0085, 0.0101) and its far field is coarse. The values on level 3 of the 57-gon cases are 0.01280 (`flow_dfg_e`, fixed) and 0.01186 (`flow_dfg_ep`, projected). The coarser far fields give 0.01024 (`flow_dfg_b`, 50-gon, fixed) on level 3.
+
+**Stabilization at converged state** (`flow_dfg_ep5`, stopping change 1e-9).
+
+| Variant | Level | c_D | c_L | Pressure difference |
 |---|---|---|---|---|
-| 0 | 1 021 | 6.0986 | 0.07053 | 0.11959 |
-| 1 | 3 887 | 5.7718 | 0.03160 | 0.11917 |
-| 2 | 15 154 | 5.6374 | 0.01672 | 0.11867 |
-| 3 | 59 828 | 5.5950 | 0.01225 | 0.11815 |
-| 4 | 237 736 | 5.5835 | 0.01104 | 0.11785 |
+| standard | 3 | 5.5950 | 0.01225 | 0.11815 |
+| SUPG off | 3 | 5.5858 | 0.01180 | 0.11809 |
+| standard | 4 | 5.5835 | 0.01104 | 0.11785 |
+| SUPG off | 4 | 5.5811 | 0.01092 | 0.11784 |
 
-- The differences of c_L are 0.0389, 0.0149, 0.0045 and 0.0012. The ratios are 2.6, 3.3 and 3.7. The limit from the last ratio is 0.0106. With the ratio 4 it is 0.0106 too. This is inside the published range of 0.0104 to 0.0110. Level 4 itself (0.01104) is 0.4 % above the upper end.
-- c_D converges to 5.579 (ratios 2.4, 3.2, 3.7), inside the range of 5.57 to 5.59.
-- The pressure difference falls on every level and its last difference is smaller (ratio 1.7). The limit is about 0.1174 to 0.1177. Level 4 (0.11785) is 0.2 % above the upper end of 0.1172 to 0.1176. The sequence is not yet in its asymptotic range for this functional.
-- So the gap of c_L of 5 to 6 % came from the stopping rule, not from the scheme or the polygon. All three functionals converge into or at the published ranges.
+- SUPG changes c_L by 3.7 % on level 3 and by 1.1 % on level 4. It does not change the pressure difference. It is not the cause of the gap.
+- With the pressure stabilization off, the run does not reach the steady state. After 20 000 steps on level 3 the change is 1e-8, c_L is 0.01174 and the pressure difference is 0.126, which is 7 % above the converged value. The pressure keeps drifting. The run on level 4 was cancelled. At the stopping change 1e-6 the same variant gave a pressure difference of 0.11749 (the table of the earlier run), so that value only shows an early stop.
+- The earlier table with the stopping change 1e-6 (SUPG and pressure stabilization at 0.5, 0.25 and 0) changed c_L by 1.5 % or less on level 4. The converged runs agree with that for SUPG.
 
-**Stabilization at the stopping change 1e-6.** One factor changes in each row. These runs stop early, so they show the effect on the stopped state.
+**Far field at converged state** (dt = 0.1). The far-field size of level 0 is 0.12 (`flow_dfg_ep5c`), 0.06 (`flow_dfg_ep5`) and 0.03 (`flow_dfg_ep5f`). The runs of the fine far field stop at 1e-8, the others at 1e-9.
 
-| Variant | Level 3 c_L | Level 4 c_L | Level 4 c_D | Level 4 pressure difference |
-|---|---|---|---|---|
-| standard | 0.01191 | 0.01043 | 5.5707 | 0.11657 |
-| SUPG 0.5 | 0.01168 | 0.01038 | 5.5695 | 0.11656 |
-| SUPG 0.25 | 0.01157 | 0.01035 | 5.5689 | 0.11656 |
-| SUPG 0 | 0.01146 | 0.01032 | 5.5683 | 0.11656 |
-| pressure stabilization 0.5 | 0.01161 | 0.01036 | 5.5700 | 0.11660 |
-| pressure stabilization 0.25 | 0.01146 | 0.01031 | 5.5697 | 0.11662 |
-| pressure stabilization 0 | 0.01131 | 0.01028 | 5.5693 | 0.11663 |
+| Level | Far field | Vertices | c_D | c_L | Pressure difference |
+|---|---|---|---|---|---|
+| 2 | coarse | 9 902 | 5.6420 | 0.00926 | 0.11791 |
+| 2 | standard | 15 154 | 5.6373 | 0.01671 | 0.11867 |
+| 2 | fine | 32 674 | 5.6393 | 0.01165 | 0.11877 |
+| 3 | coarse | 39 052 | 5.5966 | 0.01017 | 0.11769 |
+| 3 | standard | 59 828 | 5.5950 | 0.01225 | 0.11815 |
+| 3 | fine | 129 588 | 5.5955 | 0.01087 | 0.11817 |
+| 4 | coarse | 155 096 | 5.5839 | 0.01050 | 0.11759 |
+| 4 | standard | 237 736 | 5.5835 | 0.01104 | 0.11785 |
+| 4 | fine | 516 136 | 5.5836 | 0.01067 | 0.11775 |
 
-The two terms change c_L by 1.5 % or less on level 4 (5 % on level 3). They are not the cause of the gap. The runs with both terms at converged state were stopped (the job was cancelled, see below), so this result holds for the stopped state only.
+- On level 4 the c_L of the coarse and the fine far field is 4.9 % and 3.4 % below the standard one. The c_D agrees to 0.01 %, and the pressure difference to 0.2 %. The three values are 0.0105 to 0.0110, so all are inside or at the published range.
+- The effect has no direction: the standard far field gives the highest c_L on levels 2, 3 and 4. So it is not a resolution effect of the wake. The three meshes differ in the grading between the far field and the cylinder, and so in the cell sizes near it. The effect falls from 30 % to 45 % on level 2 to 11 % to 17 % on level 3 and 3 % to 5 % on level 4. It is a discretization error of the same size as the difference between the levels.
 
-**Far field.** At the stopping change 1e-6 on level 4, c_L is 0.00981, 0.01043 and 0.00996 for the far-field sizes 0.12 (`flow_dfg_ep5c`), 0.06 (`flow_dfg_ep5`) and 0.03 (`flow_dfg_ep5f`). c_D and the pressure difference are nearly equal. On level 3 the fine far field gives 0.01047 (standard 0.01191). At converged state (dt = 1, change 1e-9) only level 2 exists: c_L is 0.00925, 0.01672 and 0.01165, and the pressure difference is 0.11791, 0.11867 and 0.11876. The values do not change in one direction with the far-field size. A converged comparison on levels 3 and 4 needs hours for the fine far field (level 2 took 2 936 s with 9 820 steps) and was not made. So the effect of the far field at converged state is open. The data do not show a gap that needs it.
+**An extrapolation rule failed (v0.0.63, removed in v0.0.64).** v0.0.63 added an option to `run_to_steady!` that stops when the estimated sum of the later changes is small. It estimates the rate of fall from the last 20 steps. On the fine levels a slow mode hides under the fast decay during the first 200 steps. The estimate then sees only the fast mode, and the run stopped after 174 to 183 steps with the same errors as the stop at 1e-6. The test on level 0 and the run on level 3 did not show this (the slow mode shows there). A check of the rate over two windows did not help, because the slow mode has no effect on the history before it shows. The option is removed. The tolerance ladder replaces it as the way to see how far a stopped run is from the steady state.
 
-**Stopping rule in the solver (v0.0.63).** `run_to_steady!` has a new option `remaining = true`. It stops when the estimated sum of the later changes is below `tol`. The estimate is `change * rho / (1 - rho)`, where `rho` is the mean change ratio of the last 20 steps (`remaining_change`). `dfg_run` passes the option. On level 0 of `flow_dfg_ep5` (dt = 1) the results are:
-
-| Rule | Steps | c_D | c_L | Pressure difference |
-|---|---|---|---|---|
-| change below 1e-6 | 314 | 6.0990 | 0.07023 | 0.11948 |
-| remaining below 1e-4 | 290 | 6.0991 | 0.07014 | 0.11944 |
-| remaining below 1e-5 | 522 | 6.0986 | 0.07050 | 0.11959 |
-| change below 1e-9 | 1 042 | 6.0986 | 0.07053 | 0.11959 |
-
-The rule with 1e-5 reaches the converged values to 4 digits with half the steps. The default of `run_to_steady!` does not change. The option was not run on the finer levels. `test_flow.jl` has 4 new checks of `remaining_change`.
-
-**Cluster use.** The jobs `only_cl_steady`, `_steady_fine`, `_steady_coarse` and `_steady_stab` were cancelled after 1.5 hours, when level 4 with the change 1e-9 was complete. Their levels 3 and 4 were not needed for the result. `only_cl_steady_stab` (both stabilization terms off at converged state) has no result.
+**Cluster use.** The jobs `only_cl_steady`, `_steady_fine`, `_steady_coarse` and `_steady_stab` were cancelled after 1.5 hours, when level 4 with the change 1e-9 was complete (v0.0.63). The ladder jobs `only_conv_a`, `_b`, `_ep5`, `_far_coarse`, `_far_fine`, `_supg0` and `_pstab0` ran to the end, except `only_conv_pstab0`, which was cancelled on level 4.
 
 ## T14: self-convergence
 
@@ -315,7 +349,7 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
 
 1. **Multigrid and layers.** The point smoother needs more iterations as the aspect ratio rises. The count goes from 8 at ratio 2 to 32 at ratio 80 (T08). A line smoother or semi-coarsening is the next step if a solver needs it. This is a solver finding. It does not point to an error of the writer.
 2. **Momentum solve on layers.** BiCGStab with Jacobi preconditioner needs 113 and 106 iterations for the two momentum solves of one step on level 2 of `flow_poiseuille2d_layers`. It needs 23 on level 0.
-3. **Slow tail of the flow scheme.** The pressure drifts slowly in the pressure-correction scheme. The change per step is about 1e-6 for hundreds of steps. The tests stop at a change of 1e-6 (2e-5 for the Poiseuille cases with dt = 2). On the fine levels of the cylinder case this stop is too early: the change falls by a factor of 10 in about 1 100 steps, so a change of 1e-6 leaves a remaining change of about 5e-4. It moves c_L by 3 % on level 3 and 6 % on level 4 (T13, finding 12). The option `remaining = true` of `run_to_steady!` uses the estimated remaining change.
+3. **Slow tail of the flow scheme.** The pressure drifts slowly in the pressure-correction scheme. The change per step is about 1e-6 for hundreds of steps. The tests stop at a change of 1e-6 (2e-5 for the Poiseuille cases with dt = 2). On the fine levels of the cylinder case this stop is too early. The change falls by a factor of 10 in 1 000 to 2 000 steps. The stop at 1e-6 leaves c_L 1.3 % low on level 3 and 3 % low on level 4 at dt = 0.1. A stop at 1e-8 leaves 0.1 % (T13, finding 12). An extrapolation of the change does not detect the slow mode early enough.
 4. **GPU speed of the flow solver (fixed in v0.0.57).** The first runs of the 2-D step were slower on the A30 than on one CPU thread (337 s against 181 s at 4 153 vertices). `profile_main.jl` showed the cause: the pressure solve took 300 to 415 ms of each step of 340 to 440 ms. Each V-cycle ran 200 conjugate gradient steps on the coarsest level, and each step waits for the host (about 16 ms for each V-cycle, for every mesh size). The coarsest matrix is now factored once (dense Cholesky, up to 4 000 dofs) and each V-cycle solves with the factor. The results on the CPU are the same to 6 digits. The time of one step changes as follows:
 
    | Case | Vertices | Step before | Step after | CPU step |
@@ -339,9 +373,9 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
    - **Remaining limit.** A scan of 24 step configurations (mesh size 0.1, 0.2 and 0.4, obstacle size 0.06 and 0.2, 2 to 5 layers, growth 1.2 to 1.5) stopped in 17 cases with v0.0.59 and stops in 8 now. The 8 are mostly cases with a fine obstacle size in a coarse mesh. There the prisms of neighbor top faces ask for opposite orders of the same two groups of columns. No order of whole groups serves both. A search over the order of each pair of groups found no better result. A different cut or one more vertex at the edge would be needed. The writer stops with the message, and no cell that overlaps is written.
    - **Checked.** The 28 existing layer meshes of the gallery, the solver cases and the tests are bit-identical to the output of v0.0.57. The new tests in `test_writer.jl` fail on v0.0.57 with 12 failed checks and pass now. `flow_step3d` keeps its first height of 0.005 with 2 layers (no zero cell, no overlap).
 10. **Periodic directions need cells.** A periodic direction with one cell on level 0 gives an edge that joins a dof to itself. `build_adjacency` stops with an error. The 3-D step case first failed for this reason, and the config now uses `mesh_size` 0.2.
-11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field gave c_L = 0.0098 (5 levels, stopping change 1e-6). Finding 12 shows that this limit was too low because of the stopping rule. The 57-gon with the fixed polygon extrapolated to 0.0099 as well, so the polygon error of 57 vertices is small. The 24-gon of `flow_dfg5` gave 0.0149, and that was the offset.
+11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field gave c_L = 0.0098 (5 levels, stopping change 1e-6). Finding 12 shows that this limit was too low because of the stopping rule (the converged limit is 0.0106). The 57-gon with the fixed polygon extrapolated to 0.0099 as well, so the polygon error of 57 vertices is small. The 24-gon of `flow_dfg5` gave 0.0149, and that was the offset.
 
-12. **The gap of c_L came from the stopping rule (found in v0.0.63).** With the stopping change 1e-9 the five levels of `flow_dfg_ep5` give c_L = 0.0705, 0.0316, 0.0167, 0.01225 and 0.01104. The limit is about 0.0106, inside the published range of 0.0104 to 0.0110. c_D (limit 5.579) is inside its range. The pressure difference (limit 0.1174 to 0.1177) is at the range. The run with the change 1e-6 stops 3 % early on level 3 and 6 % early on level 4, because the change of one step is not divided by dt and the tail is slow. SUPG and the pressure stabilization change c_L by 1.5 % or less on level 4. The effect of the far field at converged state is open. The solver has the option `remaining = true` (stop on the estimated remaining change). The older table of T13 for `flow_dfg5` and the polygon experiments used the change 1e-6. Their trends hold, and their values on the fine levels are low.
+12. **The gap of c_L came from the stopping rule (found in v0.0.63, data in v0.0.64).** With the stopping change 1e-9 and dt = 0.1 the five levels of `flow_dfg_ep5` give c_L = 0.0720, 0.0315, 0.0167, 0.01225 and 0.01104. The limit is about 0.0106, inside the published range of 0.0104 to 0.0110. c_D (limit 5.579) is inside its range. The pressure difference (limit 0.1174 to 0.1177) is at the range. The stop at 1e-6 is early by 1.3 % to 3 % of c_L on levels 3 and 4, because the change of one step is not divided by dt and the tail is slow. SUPG changes c_L by 1.1 % on level 4. The pressure stabilization cannot be taken off, because the pressure then keeps drifting. The far field changes c_L by 5 % or less on level 4, with no direction. The steady state depends on dt on the coarse levels (2 % on level 0) and not on level 3. The fixed 24-gon still gives c_L = 0.0157 on level 4 with a limit near 0.0165, so the polygon offset of finding 11 holds at converged state. The older tables of T13 used the change 1e-6. Their trends hold, and their values on the fine levels are low.
 
 ## Reproduce
 
@@ -349,7 +383,7 @@ Sandbox (Julia 1.10.11):
 
 ```bash
 julia --project=. solvers/test_solvers.jl     # T01 to T09 and T17, 174 checks
-julia --project=. solvers/test_flow.jl        # T11 to T15, 34 checks, 10 to 15 minutes
+julia --project=. solvers/test_flow.jl        # T11 to T15, 37 checks, 10 to 15 minutes
 ```
 
 Cluster:

@@ -18,20 +18,41 @@ function interpolate_at(L::Level, p, x)
     return NaN
 end
 
+# Return the coefficients c_D and c_L and the pressure difference of the flow F in the DFG benchmark.
+function dfg_values(be, F::Flow)
+    Um = 0.3
+    react = boundary_reaction(F, [10])
+    Ubar = 2 * Um / 3
+    p = be.host(F.p)
+    dp = interpolate_at(F.Lv, p, [0.15, 0.2]) - interpolate_at(F.Lv, p, [0.25, 0.2])
+    return (cD = 2 * react[1] / (Ubar^2 * 0.1), cL = 2 * react[2] / (Ubar^2 * 0.1), dp = dp)
+end
+
+# Run the DFG benchmark 2D-1 (Re = 20) to the steady state. The march stops when the change in one step is below tol.
+# The list ladder holds larger changes. The result then has the values at the first step below each of them (field rungs).
+# The ladder shows how far the values are from the steady state when the march stops early.
 function dfg_run(be, meshes; dt = 0.25, maxSteps = 400, tol = 1e-6, verbose = false, pstab = 1.0, supg = 1.0,
-                 remaining = false)
+                 ladder::Vector{Float64} = Float64[])
     Um = 0.3; H = 0.41
     F = Flow(be, meshes; nu = 1e-3, dt = dt, velMarkers = [1, 3, 4, 10], outMarkers = [2], pstab = pstab, supg = supg)
     set_velocity!(F, [4], x -> [4 * Um * x[2] * (H - x[2]) / H^2, 0.0, 0.0])
     set_velocity!(F, [1, 3, 10], x -> [0.0, 0.0, 0.0])
-    t = @elapsed hist = run_to_steady!(F; tol = tol, maxSteps = maxSteps, verbose = verbose, remaining = remaining)
-    react = boundary_reaction(F, [10])
-    Ubar = 2 * Um / 3
-    cD = 2 * react[1] / (Ubar^2 * 0.1)
-    cL = 2 * react[2] / (Ubar^2 * 0.1)
-    p = be.host(F.p)
-    dp = interpolate_at(F.Lv, p, [0.15, 0.2]) - interpolate_at(F.Lv, p, [0.25, 0.2])
-    return (F = F, hist = hist, cD = cD, cL = cL, dp = dp, seconds = t)
+    rungs = NamedTuple[]
+    pending = sort(filter(>(tol), ladder); rev = true)
+    t0 = time()
+    hist = Float64[]
+    t = @elapsed for s in 1:maxSteps
+        st = step!(F)
+        push!(hist, st.change)
+        verbose && @printf("    step %4d  change %.3e  momentum %s  pressure %d\n", s, st.change, string(st.momentum), st.pressure)
+        while !isempty(pending) && st.change < pending[1]
+            push!(rungs, merge((tol = pending[1], steps = s, seconds = time() - t0), dfg_values(be, F)))
+            popfirst!(pending)
+        end
+        st.change < tol && break
+    end
+    v = dfg_values(be, F)
+    return (F = F, hist = hist, cD = v.cD, cL = v.cL, dp = v.dp, seconds = t, rungs = rungs)
 end
 
 

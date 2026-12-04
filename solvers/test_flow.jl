@@ -80,14 +80,12 @@ end
 # ── T13: flow around a cylinder in a channel (DFG benchmark 2D-1, see flow_cases.jl) ──
 if want("T13")
     println("T13 flow around a cylinder in a channel (DFG 2D-1, Re = 20): reference c_D 5.57-5.59, c_L 0.0104-0.0110, dp 0.1172-0.1176")
-    # The estimate of the remaining change on changes that fall by a fixed factor in each step.
-    geo = [0.5^s for s in 1:60]
-    check("T13: remaining change of a geometric series", abs(remaining_change(geo, 20) - geo[end]) < 1e-12 * 2)
-    check("T13: remaining change is Inf for a short list", remaining_change(geo[1:10], 20) == Inf)
-    check("T13: remaining change is Inf when the changes grow", remaining_change(reverse(geo), 20) == Inf)
-    slow = [0.9979^s for s in 1:400]
-    check("T13: remaining change of a slow tail is the change times rho / (1 - rho)", abs(remaining_change(slow, 20) / slow[end] - 0.9979 / 0.0021) < 1e-6)
     meshes = getmeshes("flow_dfg")
+    # The ladder of dfg_run records the values at the first step below each stopping change.
+    rl = dfg_run(cpu, meshes[1:1]; tol = 1e-7, maxSteps = 2000, ladder = [1e-4, 1e-5, 1e-6])
+    check("T13 ladder: one rung for each stopping change", length(rl.rungs) == 3)
+    check("T13 ladder: the rungs come in the order of the steps", issorted([x.steps for x in rl.rungs], lt = <=))
+    check("T13 ladder: the rungs lie below the stopping end", rl.rungs[end].steps <= length(rl.hist) && abs(rl.rungs[end].cL - rl.cL) < 1e-3 * abs(rl.cL))
     errCD = Float64[]
     for k in 1:length(meshes)
         r = dfg_run(cpu, meshes[1:k]; verbose = false)
