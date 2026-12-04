@@ -2942,6 +2942,48 @@ function layer_split_prisms_3d_kernel(nFaces, nLayers, faceCols, colIds, colNum,
     return nothing
 end
 
+# layer_split_prisms_ordered_3d_kernel(nFaces, nLayers, cols, colIds, tets, tetLayer)
+#
+# Cut each prism of a 3-D layer into 3 tetrahedra, like layer_split_prisms_3d_kernel.
+# The columns are not sorted here. The 3 columns of a face come in the order of the cut,
+# from a to c. The rows 1 to nFaces of cols give the order for the first layer. The rows
+# nFaces + 1 to 2 nFaces give the order for the other layers. So the cut of the first layer,
+# where the wall-side points can lie on a line, may differ from the cut of the others.
+#
+# nFaces: number of top faces
+# nLayers: number of layers
+# cols: 2 * nFaces-by-3 column numbers, in the order of the cut
+# colIds: array with one row for each column. Entry k + 1 is the vertex number of the point k
+# tets: 3 * nFaces * nLayers-by-4 output array of vertex numbers
+# tetLayer: length 3 * nFaces * nLayers output array of layer numbers
+function layer_split_prisms_ordered_3d_kernel(nFaces, nLayers, cols, colIds, tets, tetLayer)
+    for idx = 1:nFaces * nLayers
+        f = div(idx - 1, nLayers) + 1
+        k = mod(idx - 1, nLayers) + 1
+        # row of the first layer, or the row of the other layers
+        row = f + nFaces * min(k - 1, 1)
+        ca = cols[row, 1]
+        cb = cols[row, 2]
+        cc = cols[row, 3]
+        a0 = colIds[ca, k]
+        a1 = colIds[ca, k + 1]
+        b0 = colIds[cb, k]
+        b1 = colIds[cb, k + 1]
+        c0 = colIds[cc, k]
+        c1 = colIds[cc, k + 1]
+        t1 = 3 * idx - 2
+        t2 = 3 * idx - 1
+        t3 = 3 * idx
+        tets[t1, 1] = a0; tets[t1, 2] = b0; tets[t1, 3] = c0; tets[t1, 4] = c1
+        tets[t2, 1] = a0; tets[t2, 2] = b0; tets[t2, 3] = b1; tets[t2, 4] = c1
+        tets[t3, 1] = a0; tets[t3, 2] = a1; tets[t3, 3] = b1; tets[t3, 4] = c1
+        tetLayer[t1] = k
+        tetLayer[t2] = k
+        tetLayer[t3] = k
+    end
+    return nothing
+end
+
 # layer_prism_check_kernel(nPrisms, meas, bad)
 #
 # Find the prisms of a 3-D layer whose 3 tetrahedra overlap. The 3 tetrahedra
@@ -8666,6 +8708,418 @@ function _layer_cut_numbers_for(faceCols::Matrix{Int}, cls::Vector{Int}, footIds
     return [rank[k] for k in placed]
 end
 
+# The 6 orders of the 3 columns of a top face. The first column of an order is the lowest one.
+const _LAYER_ORDERS = ((1, 2, 3), (1, 3, 2), (2, 1, 3), (2, 3, 1), (3, 1, 2), (3, 2, 1))
+
+# Add s times the oriented triangle (a, b, c) to the chain ch. The chain has one entry for each
+# triangle of the 6 vertices of a prism. The entry of a triangle with the sorted vertices
+# i < j < k has the index 36 (i - 1) + 6 (j - 1) + k.
+function _chain_raw!(ch::Vector{Int}, a::Int, b::Int, c::Int, s::Int)
+    sg = s
+    if a > b
+        a, b = b, a
+        sg = -sg
+    end
+    if b > c
+        b, c = c, b
+        sg = -sg
+    end
+    if a > b
+        a, b = b, a
+        sg = -sg
+    end
+    ch[36 * (a - 1) + 6 * (b - 1) + c] += sg
+    return ch
+end
+
+# Add s times the oriented triangle (a, b, c) to the chain ch, after the merge of equal points.
+# The array rep gives the first vertex that equals each vertex. A triangle with a repeated
+# vertex has no area and is skipped. The array line holds, in order along the line, the 3
+# wall-side points of a prism when they are different and lie on one line. A triangle with 2
+# points on the line is then the sum of the triangles over the short segments between the
+# points, because the areas add up. A triangle with 3 points on the line has no area.
+function _chain_add!(ch::Vector{Int}, a::Int, b::Int, c::Int, s::Int, rep::Vector{Int}, line::Vector{Int})
+    a = rep[a]
+    b = rep[b]
+    c = rep[c]
+    (a == b || b == c || a == c) && return ch
+    if length(line) == 3
+        ia = findfirst(==(a), line)
+        ib = findfirst(==(b), line)
+        ic = findfirst(==(c), line)
+        nOn = (ia !== nothing) + (ib !== nothing) + (ic !== nothing)
+        nOn == 3 && return ch
+        if nOn == 2
+            # turn the triangle so that the point off the line comes last
+            if ia === nothing
+                a, b, c = b, c, a
+                ia, ib = ib, ic
+            elseif ib === nothing
+                a, b, c = c, a, b
+                ia, ib = ic, ia
+            end
+            if ia < ib
+                for m in ia:ib - 1
+                    _chain_raw!(ch, line[m], line[m + 1], c, s)
+                end
+            else
+                for m in ib:ia - 1
+                    _chain_raw!(ch, line[m], line[m + 1], c, -s)
+                end
+            end
+            return ch
+        end
+    end
+    return _chain_raw!(ch, a, b, c, s)
+end
+
+# Six times the signed volume of the tetrahedron with the rows i, j, k, l of X.
+function _tet_det(X::Matrix{Float64}, i::Int, j::Int, k::Int, l::Int)
+    u1 = X[j, 1] - X[i, 1]; u2 = X[j, 2] - X[i, 2]; u3 = X[j, 3] - X[i, 3]
+    v1 = X[k, 1] - X[i, 1]; v2 = X[k, 2] - X[i, 2]; v3 = X[k, 3] - X[i, 3]
+    w1 = X[l, 1] - X[i, 1]; w2 = X[l, 2] - X[i, 2]; w3 = X[l, 3] - X[i, 3]
+    return u1 * (v2 * w3 - v3 * w2) - u2 * (v1 * w3 - v3 * w1) + u3 * (v1 * w2 - v2 * w1)
+end
+
+# Tell if the cut of a prism in the order (a, b, c) fills the prism. The rows 1 to 3 of X are the
+# wall-side points of the 3 columns, and the rows 4 to 6 are the top-side points. The cut is the
+# one of layer_split_prisms_ordered_3d_kernel. It is valid when the boundary of the tetrahedra
+# equals the boundary of the prism, with the diagonals that the order sets on the 3 sides, and
+# when the tetrahedra do not overlap. A tetrahedron with no volume must have no area on the
+# boundary either, as it has when a vertex repeats or when 3 wall-side points lie on a line.
+function _layer_cut_valid(X::Matrix{Float64}, order::NTuple{3,Int})
+    a, b, c = order
+    h = 0.0
+    for i in 1:6, j in i + 1:6
+        h = max(h, sqrt((X[i, 1] - X[j, 1])^2 + (X[i, 2] - X[j, 2])^2 + (X[i, 3] - X[j, 3])^2))
+    end
+    h > 0.0 || return false
+    rep = collect(1:6)
+    for i in 2:6, j in 1:i - 1
+        if rep[i] == i && sqrt((X[i, 1] - X[j, 1])^2 + (X[i, 2] - X[j, 2])^2 + (X[i, 3] - X[j, 3])^2) <= 1.0e-9 * h
+            rep[i] = rep[j]
+        end
+    end
+    bottom = unique(rep[1:3])
+    line = Int[]
+    if length(bottom) == 3
+        d1 = X[bottom[2], :] - X[bottom[1], :]
+        d2 = X[bottom[3], :] - X[bottom[1], :]
+        if sqrt(sum(abs2, cross(d1, d2))) <= 1.0e-9 * h^2
+            line = bottom[sortperm([0.0, dot(d1, d2), dot(d2, d2)])]
+        end
+    end
+    # the side of the prism, and so the sign of its tetrahedra
+    cen = [(X[1, q] + X[2, q] + X[3, q]) / 3 for q in 1:3]
+    Xc = vcat(X, cen')
+    sig = -sign(_tet_det(Xc, 4, 5, 6, 7))
+    sig == 0.0 && return false
+    tets = ((a, b, c, c + 3), (a, b, b + 3, c + 3), (a, a + 3, b + 3, c + 3))
+    vol = [_tet_det(X, t[1], t[2], t[3], t[4]) / 6 for t in tets]
+    scale = maximum(abs, vol)
+    scale > 0.0 || return false
+    total = zeros(Int, 216)
+    sumVol = 0.0
+    for (q, t) in enumerate(tets)
+        one = zeros(Int, 216)
+        _chain_add!(one, t[2], t[3], t[4], 1, rep, line)
+        _chain_add!(one, t[1], t[3], t[4], -1, rep, line)
+        _chain_add!(one, t[1], t[2], t[4], 1, rep, line)
+        _chain_add!(one, t[1], t[2], t[3], -1, rep, line)
+        if abs(vol[q]) > 1.0e-9 * scale
+            total .+= Int(sign(vol[q])) .* one
+            sumVol += abs(vol[q])
+        elseif any(!=(0), one)
+            return false
+        end
+    end
+    # the boundary of the prism, with the diagonals of the order
+    pos = zeros(Int, 3)
+    pos[a] = 1
+    pos[b] = 2
+    pos[c] = 3
+    goal = zeros(Int, 216)
+    _chain_add!(goal, 4, 5, 6, 1, rep, line)
+    _chain_add!(goal, 1, 3, 2, 1, rep, line)
+    for (u, v) in ((1, 2), (2, 3), (3, 1))
+        if pos[u] < pos[v]
+            _chain_add!(goal, u, v, v + 3, 1, rep, line)
+            _chain_add!(goal, u, v + 3, u + 3, 1, rep, line)
+        else
+            _chain_add!(goal, u, v, u + 3, 1, rep, line)
+            _chain_add!(goal, v, v + 3, u + 3, 1, rep, line)
+        end
+    end
+    total == Int(sig) .* goal || return false
+    # the volume of the prism, from its boundary
+    polyVol = 0.0
+    for i in 1:6, j in i + 1:6, k in j + 1:6
+        coef = goal[36 * (i - 1) + 6 * (j - 1) + k]
+        coef == 0 && continue
+        polyVol += coef * _tet_det(Xc, 7, i, j, k) / 6
+    end
+    return abs(sumVol - abs(polyVol)) <= 1.0e-6 * abs(polyVol) + 1.0e-12 * scale
+end
+
+# Tell for each of the 6 orders of the columns of a face if its cut is valid in the layers
+# first(layers) to last(layers), as far as the face has them.
+function _layer_face_valid(cols::NTuple{3,Int}, colIds::Matrix{Int}, pts::Matrix{Float64}, layers::UnitRange{Int})
+    ok = fill(true, 6)
+    X = Matrix{Float64}(undef, 6, 3)
+    for k in layers
+        for q in 1:3, a in 1:3
+            X[q, a] = pts[colIds[cols[q], k], a]
+            X[q + 3, a] = pts[colIds[cols[q], k + 1], a]
+        end
+        for (oi, o) in enumerate(_LAYER_ORDERS)
+            ok[oi] && (ok[oi] = _layer_cut_valid(X, o))
+        end
+    end
+    return ntuple(q -> ok[q], 6)
+end
+
+# Return the 3 columns of each top face in the order of their numbers, from the lowest one up.
+function _sorted_columns(faceCols::Matrix{Int}, nums::Vector{Int})
+    out = copy(faceCols)
+    for f in 1:size(out, 1)
+        if nums[out[f, 1]] > nums[out[f, 2]]
+            out[f, 1], out[f, 2] = out[f, 2], out[f, 1]
+        end
+        if nums[out[f, 2]] > nums[out[f, 3]]
+            out[f, 2], out[f, 3] = out[f, 3], out[f, 2]
+        end
+        if nums[out[f, 1]] > nums[out[f, 2]]
+            out[f, 1], out[f, 2] = out[f, 2], out[f, 1]
+        end
+    end
+    return out
+end
+
+# Solve a set of clauses by unit propagation and branching. A literal l > 0 says that variable l is
+# true, and l < 0 says that variable -l is false. A branch tries true first. Return the values 1 and -1
+# of the variables, with 0 for a variable that no open clause needs. Return nothing when the clauses
+# have no solution, or when the search needs more than maxNodes branches.
+function _layer_dpll(clauses::Vector{Vector{Int}}, nVar::Int, maxNodes::Int)
+    asg = zeros(Int8, nVar)
+    nodes = 0
+    value(l::Int) = l > 0 ? asg[l] : -asg[-l]
+    function propagate!(trail::Vector{Int})
+        changed = true
+        while changed
+            changed = false
+            for c in clauses
+                nFree = 0
+                unit = 0
+                done = false
+                for l in c
+                    v = value(l)
+                    if v == 1
+                        done = true
+                        break
+                    end
+                    if v == 0
+                        nFree += 1
+                        unit = l
+                    end
+                end
+                done && continue
+                nFree == 0 && return false
+                if nFree == 1
+                    asg[abs(unit)] = unit > 0 ? Int8(1) : Int8(-1)
+                    push!(trail, abs(unit))
+                    changed = true
+                end
+            end
+        end
+        return true
+    end
+    # 0: no solution below this node, 1: solved, 2: out of nodes
+    function search()
+        nodes += 1
+        nodes > maxNodes && return 2
+        trail = Int[]
+        if !propagate!(trail)
+            for t in trail
+                asg[t] = 0
+            end
+            return 0
+        end
+        branch = 0
+        shortest = typemax(Int)
+        for c in clauses
+            nFree = 0
+            firstFree = 0
+            done = false
+            for l in c
+                v = value(l)
+                if v == 1
+                    done = true
+                    break
+                end
+                if v == 0
+                    nFree += 1
+                    firstFree == 0 && (firstFree = abs(l))
+                end
+            end
+            done && continue
+            if nFree < shortest
+                shortest = nFree
+                branch = firstFree
+            end
+        end
+        branch == 0 && return 1
+        for v in (Int8(1), Int8(-1))
+            asg[branch] = v
+            r = search()
+            r != 0 && return r
+            asg[branch] = 0
+        end
+        for t in trail
+            asg[t] = 0
+        end
+        return 0
+    end
+    return search() == 1 ? asg : nothing
+end
+
+# Look for an order of the columns of each face that cuts every prism of the layers in the range
+# well. The result is the 3 columns of each face in the order of the cut, the count of the faces
+# that changed, and a flag that is true when all prisms are valid. The numbers of the columns
+# set a start order, as in the cut of the kernel. Each pair of columns has one direction. The
+# diagonal of a side depends on it. Two prisms that share a side must agree. A prism needs a
+# direction for each of its 3 pairs that makes a valid order, and not a cycle. Each such rule
+# forbids a few combinations of directions, so the rules are clauses. The search solves them with
+# the pairs of the prisms that have some invalid order free, and the other pairs fixed to the
+# start. When it finds no solution, it frees the pairs of the neighbours and tries again.
+function _layer_repair_orders(faceCols::Matrix{Int}, nums::Vector{Int}, colIds::Matrix{Int}, pts::Matrix{Float64},
+                              faceLayers::Vector{Int}, layers::UnitRange{Int}, maxNodes::Int)
+    out = _sorted_columns(faceCols, nums)
+    members = Int[]
+    pairOf = Int[]
+    pairIndex = Dict{Tuple{Int,Int},Int}()
+    for f in 1:size(faceCols, 1)
+        faceLayers[f] >= first(layers) || continue
+        u = (nums[faceCols[f, 1]], nums[faceCols[f, 2]], nums[faceCols[f, 3]])
+        (u[1] != u[2] && u[1] != u[3] && u[2] != u[3]) || continue
+        push!(members, f)
+        for (i, j) in ((1, 2), (2, 3), (3, 1))
+            key = (min(u[i], u[j]), max(u[i], u[j]))
+            push!(pairOf, get!(pairIndex, key, length(pairIndex) + 1))
+        end
+    end
+    nM = length(members)
+    valid = Vector{NTuple{6,Bool}}(undef, nM)
+    for m in 1:nM
+        f = members[m]
+        valid[m] = _layer_face_valid((faceCols[f, 1], faceCols[f, 2], faceCols[f, 3]), colIds, pts, first(layers):min(last(layers), faceLayers[f]))
+    end
+    nP = length(pairIndex)
+    facesOfPair = [Int[] for _ in 1:nP]
+    for m in 1:nM, q in 1:3
+        push!(facesOfPair[pairOf[3 * (m - 1) + q]], m)
+    end
+    # For a face and one of the 8 combinations of the directions of its pairs: the index of the order
+    # that they make, or 0 for a cycle. Bit q of code - 1 says that the first column of pair q is the lower one.
+    function orderOfCode(code::Int)
+        wins = (0, 0, 0)
+        for (q, (i, j)) in enumerate(((1, 2), (2, 3), (3, 1)))
+            w = ((code - 1) >> (q - 1)) & 1 == 1 ? i : j
+            wins = Base.setindex(wins, wins[w] + 1, w)
+        end
+        lowest = findfirst(==(2), wins)
+        high = findfirst(==(0), wins)
+        (lowest === nothing || high === nothing) && return 0
+        return findfirst(==((lowest, 6 - lowest - high, high)), _LAYER_ORDERS)
+    end
+    codeOrder = [orderOfCode(code) for code in 1:8]
+    # needSmallerLower(m, q, code): the value of smallerLower for the pair q of face m in this combination
+    function pairNeed(m::Int, q::Int, code::Int)
+        f = members[m]
+        i, j = ((1, 2), (2, 3), (3, 1))[q]
+        smallIsFirst = nums[faceCols[f, i]] < nums[faceCols[f, j]]
+        firstLower = ((code - 1) >> (q - 1)) & 1 == 1
+        return firstLower == smallIsFirst
+    end
+    # smallerLower[p] is true when the column with the smaller number is the lower one of pair p
+    smallerLower = fill(true, nP)
+    function currentCode(m::Int)
+        code = 1
+        for q in 1:3
+            f = members[m]
+            i, j = ((1, 2), (2, 3), (3, 1))[q]
+            smallIsFirst = nums[faceCols[f, i]] < nums[faceCols[f, j]]
+            firstLower = smallerLower[pairOf[3 * (m - 1) + q]] == smallIsFirst
+            code += firstLower ? 1 << (q - 1) : 0
+        end
+        return code
+    end
+    isWrong(m::Int) = (oi = codeOrder[currentCode(m)]; oi == 0 || !valid[m][oi])
+    isempty(findall(isWrong, 1:nM)) && return out, 0, true
+    # the pairs of the faces that have an invalid order, and the pairs of the wrong faces
+    free = falses(nP)
+    for m in 1:nM
+        (all(valid[m]) && !isWrong(m)) && continue
+        for q in 1:3
+            free[pairOf[3 * (m - 1) + q]] = true
+        end
+    end
+    solved = false
+    for ring in 1:8
+        idx = zeros(Int, nP)
+        nFree = 0
+        for p in 1:nP
+            free[p] && (nFree += 1; idx[p] = nFree)
+        end
+        touched = Int[m for m in 1:nM if any(q -> free[pairOf[3 * (m - 1) + q]], 1:3)]
+        clauses = Vector{Vector{Int}}()
+        for m in touched, code in 1:8
+            oi = codeOrder[code]
+            (oi != 0 && valid[m][oi]) && continue
+            clause = Int[]
+            satisfied = false
+            for q in 1:3
+                p = pairOf[3 * (m - 1) + q]
+                need = pairNeed(m, q, code)
+                if idx[p] > 0
+                    # this literal is true when the pair does not take the value of the forbidden combination
+                    push!(clause, need ? -idx[p] : idx[p])
+                elseif smallerLower[p] != need
+                    satisfied = true
+                end
+            end
+            satisfied || push!(clauses, clause)
+        end
+        values = _layer_dpll(clauses, nFree, maxNodes)
+        if values !== nothing
+            for p in 1:nP
+                idx[p] > 0 && (smallerLower[p] = values[idx[p]] != -1)
+            end
+            solved = true
+            break
+        end
+        # free the pairs of the neighbours of the free pairs
+        grown = copy(free)
+        for m in touched, q in 1:3
+            grown[pairOf[3 * (m - 1) + q]] = true
+        end
+        grown == free && break
+        free = grown
+    end
+    solved || return out, 0, false
+    any(isWrong, 1:nM) && return out, 0, false
+    nChanged = 0
+    for m in 1:nM
+        o = _LAYER_ORDERS[codeOrder[currentCode(m)]]
+        f = members[m]
+        cols = (faceCols[f, o[1]], faceCols[f, o[2]], faceCols[f, o[3]])
+        if (out[f, 1], out[f, 2], out[f, 3]) != cols
+            nChanged += 1
+            out[f, 1], out[f, 2], out[f, 3] = cols
+        end
+    end
+    return out, nChanged, true
+end
+
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
 # makes the reduced domain. The layers fill the space between its
 # boundary and the walls. See the comment at the top of the section on
@@ -8796,38 +9250,57 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     nForced = Ref(0)
     cls = _layer_cut_numbers_for(topFaceCols, cls, colIds[:, 1], cutFlags, nForced)
     nNeed == 0 || _log(logBuf, "  boundary layers: $nNeed prisms need a special order of the columns for a valid cut, $(nForced[]) units were placed against a flag")
-    tetsAll = Matrix{Int}(undef, 0, 4)
-    layerAll = Int[]
-    for (ri, rec) in enumerate(recs)
-        sel = findall(==(ri), topFaceRec)
-        isempty(sel) && continue
-        N = rec.nLayers
-        fc = topFaceCols[sel, :]
-        tets = zeros(Int, 3 * length(sel) * N, 4)
-        tetLayer = zeros(Int, 3 * length(sel) * N)
-        layer_split_prisms_3d_kernel(length(sel), N, fc, colIds, cls, tets, tetLayer)
-        # A prism at a convex edge can have its 3 wall-side points on one line. Its tetrahedra can then overlap.
-        nPr = div(size(tets, 1), 3)
-        prMeas = zeros(Float64, size(tets, 1))
-        signed_measure_3d_kernel(tets, ptsAll, size(tets, 1), prMeas)
-        prBad = zeros(Int, nPr)
-        layer_prism_check_kernel(nPr, prMeas, prBad)
-        nBadPr = count(==(1), prBad)
-        if nBadPr > 0
-            g = findfirst(==(1), prBad)
-            feet = [ptsAll[tets[3 * g - 2, q], :] for q in 1:3]
-            error("boundary_layers: $(nBadPr) layer prisms overlap. They lie at a convex edge, where a top face has all its columns in the fan strip of the edge. The first one has its wall-side points at $(feet[1]), $(feet[2]), $(feet[3]). Reduce the first height, the growth or the number of layers, or the mesh size near the wall.")
+    # The cut of all prisms. The columns of a face come in the order of the cut. The first array
+    # holds the order of the first layer, and the second one the order of the other layers.
+    function cutPrisms(colsFirst::Matrix{Int}, colsRest::Matrix{Int})
+        tetsAll = Matrix{Int}(undef, 0, 4)
+        layerAll = Int[]
+        for (ri, rec) in enumerate(recs)
+            sel = findall(==(ri), topFaceRec)
+            isempty(sel) && continue
+            N = rec.nLayers
+            fc = vcat(colsFirst[sel, :], colsRest[sel, :])
+            tets = zeros(Int, 3 * length(sel) * N, 4)
+            tetLayer = zeros(Int, 3 * length(sel) * N)
+            layer_split_prisms_ordered_3d_kernel(length(sel), N, fc, colIds, tets, tetLayer)
+            # A prism at a convex edge can have its 3 wall-side points on one line. Its tetrahedra can then overlap.
+            nPr = div(size(tets, 1), 3)
+            prMeas = zeros(Float64, size(tets, 1))
+            signed_measure_3d_kernel(tets, ptsAll, size(tets, 1), prMeas)
+            prBad = zeros(Int, nPr)
+            layer_prism_check_kernel(nPr, prMeas, prBad)
+            nBadPr = count(==(1), prBad)
+            if nBadPr > 0
+                g = findfirst(==(1), prBad)
+                feet = [ptsAll[tets[3 * g - 2, q], :] for q in 1:3]
+                error("boundary_layers: $(nBadPr) layer prisms overlap. They lie at a convex edge, where a top face has all its columns in the fan strip of the edge. The first one has its wall-side points at $(feet[1]), $(feet[2]), $(feet[3]). Reduce the first height, the growth or the number of layers, or the mesh size near the wall.")
+            end
+            # A tetrahedron with a repeated vertex has no volume. It comes from a prism with equal wall-side points.
+            keep = [length(unique(@view tets[t, :])) == 4 for t in 1:size(tets, 1)]
+            tetsAll = vcat(tetsAll, tets[keep, :])
+            append!(layerAll, tetLayer[keep])
         end
-        # A tetrahedron with a repeated vertex has no volume. It comes from a prism with equal wall-side points.
-        keep = [length(unique(@view tets[t, :])) == 4 for t in 1:size(tets, 1)]
-        tetsAll = vcat(tetsAll, tets[keep, :])
-        append!(layerAll, tetLayer[keep])
+        tetsAll, layerAll = _split_collinear_layer_cells(tetsAll, layerAll, ptsAll, unique(colIds[:, 1]))
+        meas = zeros(Float64, size(tetsAll, 1))
+        signed_measure_3d_kernel(tetsAll, ptsAll, size(tetsAll, 1), meas)
+        _check_layer_cells(meas, tetsAll, ptsAll, 3)
+        return tetsAll, layerAll, meas
     end
-    tetsAll, layerAll = _split_collinear_layer_cells(tetsAll, layerAll, ptsAll, unique(colIds[:, 1]))
+    colsStart = _sorted_columns(topFaceCols, cls)
+    local tetsAll, layerAll, meas
+    try
+        tetsAll, layerAll, meas = cutPrisms(colsStart, colsStart)
+    catch err
+        # A prism that the order of the numbers cuts badly can have another order that works.
+        (err isa ErrorException && (occursin("layer prisms overlap", err.msg) || occursin("layer cells have no volume", err.msg))) || rethrow()
+        nLay = Int[recs[r].nLayers for r in topFaceRec]
+        colsFirst, nFirst, okFirst = _layer_repair_orders(topFaceCols, cls, colIds, ptsAll, nLay, 1:1, 200000)
+        colsRest, nRest, okRest = _layer_repair_orders(topFaceCols, cls, colIds, ptsAll, nLay, 2:maximum(nLay), 200000)
+        (okFirst && okRest) || rethrow()
+        _log(logBuf, "  boundary layers: the numbers of the columns cut some prisms badly. $nFirst faces in the first layer and $nRest faces in the other layers got another order of their columns")
+        tetsAll, layerAll, meas = cutPrisms(colsFirst, colsRest)
+    end
     nLayerCells = size(tetsAll, 1)
-    meas = zeros(Float64, nLayerCells)
-    signed_measure_3d_kernel(tetsAll, ptsAll, nLayerCells, meas)
-    _check_layer_cells(meas, tetsAll, ptsAll, 3)
     fix_orientation_kernel(meas, nLayerCells, 4, tetsAll)
     cells = vcat(cellsR, tetsAll)
     cellLayer = vcat(zeros(Int32, size(cellsR, 1)), Int32.(layerAll))

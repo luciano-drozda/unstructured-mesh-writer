@@ -3337,7 +3337,11 @@ begin
             "boundary_layers:\n  - walls: [$walls]\n    first_height: $fh\n    growth: $g\n    layers: $nl\nhierarchy:\n  levels: $levels\n  first_height_at: coarsest\n"
         for (name, text) in (("blz_overlap", stepYaml2(0.3, 0.04, 2, 1.3)), ("blz_overlap_b", stepYaml2(0.15, 0.04, 3, 1.2)),
                              ("blz_flat", stepYaml2(0.15, 0.016, 4, 1.2)), ("blz_no_periodic", stepYaml2(0.2, 0.04, 2, 1.3, per = "false, false, false")),
-                             ("blz_walls_7_8", stepYaml2(0.2, 0.04, 2, 1.3, walls = "7, 8")), ("blz_hanging_feet", stepYaml2(0.25, 0.04, 3, 1.2)))
+                             ("blz_walls_7_8", stepYaml2(0.2, 0.04, 2, 1.3, walls = "7, 8")), ("blz_hanging_feet", stepYaml2(0.25, 0.04, 3, 1.2)),
+                             # No order of the numbers of the columns cuts these 3 cases. The repair of the directions of the pairs does.
+                             ("blz_repair_a", stepYaml2(0.2, 0.05, 2, 1.2, hs = 0.06, levels = 1)),
+                             ("blz_repair_b", stepYaml2(0.4, 0.03, 3, 1.3, hs = 0.06, levels = 1)),
+                             ("blz_repair_c", stepYaml2(0.4, 0.05, 2, 1.2, hs = 0.06, levels = 1)))
             yf = joinpath(zDir, name * ".yaml")
             write(yf, text)
             redirect_stdout(devnull) do
@@ -3361,15 +3365,37 @@ begin
                 check("$name level $(k - 1): the boundary surface has the area of the box with the step", abs(area - 12.5) < 1e-8)
             end
         end
-        # A case that no total order of the columns can cut. The writer stops with a message and does not write cells that overlap.
+        # The cut of one prism for each order of its columns, and the repair of the directions of the pairs, with prisms given by hand.
         let
-            yf = joinpath(zDir, "blz_still_overlap.yaml")
-            write(yf, stepYaml2(0.2, 0.05, 2, 1.2, hs = 0.06, levels = 1))
-            msg = redirect_stdout(devnull) do
-                errmsg(() -> genmain(yf))
-            end
-            check("blz_still_overlap: the writer stops with a message that names the problem",
-                  msg !== nothing && occursin("layer prisms overlap", msg) && occursin("Reduce the first height", msg))
+            cube = [0.0 0 0; 1 0 0; 0 1 0; 0 0 1; 1 0 1; 0 1 1]
+            check("prism cut: a right prism is cut well in all 6 orders", all(o -> W._layer_cut_valid(cube, o), W._LAYER_ORDERS))
+            bowtie = [0.0 0 0; 1 0 0; 0 1 0; 1 0 1; 0 0 1; 0 1 1]
+            check("prism cut: a prism with crossing columns has no valid order", !any(o -> W._layer_cut_valid(bowtie, o), W._LAYER_ORDERS))
+            flatPrism = [0.0 0 0; 1 0 0; 0 1 0; 0 0 0; 1 0 0; 0 1 0]
+            check("prism cut: a prism with no volume has no valid order", !any(o -> W._layer_cut_valid(flatPrism, o), W._LAYER_ORDERS))
+            # Three wall-side points on one line, as at a convex edge. The columns 2 and 1 and 3, in this order, give overlap.
+            edge = [0.5 0.5 0.1585553742; 0.5 0.5 0.1666666667; 0.5 0.5 0.2083333333; 0.5326599968 0.55 0.1585553742; 0.55 0.55 0.1666666667; 0.55 0.55 0.2083333333]
+            okOrders = [W._layer_cut_valid(edge, o) for o in W._LAYER_ORDERS]
+            check("prism cut: feet on one line: the orders (1,2,3), (1,3,2) and (2,1,3) are wrong, and the others are valid", okOrders == [false, false, false, true, true, true])
+            pts = edge
+            colIds = [1 4; 2 5; 3 6]
+            cols, nChanged, ok = W._layer_repair_orders(reshape([1, 2, 3], 1, 3), [2, 1, 3], colIds, pts, [1], 1:1, 1000)
+            oi = findfirst(==((cols[1, 1], cols[1, 2], cols[1, 3])), W._LAYER_ORDERS)
+            check("repair of the orders: a prism with a wrong order gets a valid one", ok && nChanged == 1 && oi !== nothing && okOrders[oi])
+            cols2, n2, ok2 = W._layer_repair_orders(reshape([1, 2, 3], 1, 3), [1, 2, 3], colIds, cube, [1], 1:1, 1000)
+            check("repair of the orders: a good prism keeps the order of the numbers", ok2 && n2 == 0 && cols2 == [1 2 3])
+            cols3, n3, ok3 = W._layer_repair_orders(reshape([1, 2, 3], 1, 3), [1, 2, 3], colIds, bowtie, [1], 1:1, 1000)
+            check("repair of the orders: a prism with no valid order is reported", !ok3)
+            check("clauses: a solvable set gets values that satisfy it", W._layer_dpll([[1, 2], [-1, 2], [1, -2]], 2, 100) == Int8[1, 1])
+            check("clauses: a set with no solution gives nothing", W._layer_dpll([[1], [-1]], 1, 100) === nothing)
+            check("clauses: a variable that no clause needs stays at 0", W._layer_dpll([[-1], [-2], [1, 2, 3]], 3, 100) == Int8[-1, -1, 1])
+            check("ordered cut kernel: the first layer and the other layers can have other orders", let
+                cd = [1 4 7; 2 5 8; 3 6 9]
+                tets = zeros(Int, 6, 4)
+                tl = zeros(Int, 6)
+                W.layer_split_prisms_ordered_3d_kernel(1, 2, [1 2 3; 3 2 1], cd, tets, tl)
+                tets[1, :] == [1, 2, 3, 6] && tets[4, :] == [6, 5, 4, 7] && tl == [1, 1, 1, 2, 2, 2]
+            end)
         end
         # The search for the column order, with prisms and flags given by hand.
         let
