@@ -18,12 +18,13 @@ function interpolate_at(L::Level, p, x)
     return NaN
 end
 
-function dfg_run(be, meshes; dt = 0.25, maxSteps = 400, tol = 1e-6, verbose = false, pstab = 1.0, supg = 1.0)
+function dfg_run(be, meshes; dt = 0.25, maxSteps = 400, tol = 1e-6, verbose = false, pstab = 1.0, supg = 1.0,
+                 remaining = false)
     Um = 0.3; H = 0.41
     F = Flow(be, meshes; nu = 1e-3, dt = dt, velMarkers = [1, 3, 4, 10], outMarkers = [2], pstab = pstab, supg = supg)
     set_velocity!(F, [4], x -> [4 * Um * x[2] * (H - x[2]) / H^2, 0.0, 0.0])
     set_velocity!(F, [1, 3, 10], x -> [0.0, 0.0, 0.0])
-    t = @elapsed hist = run_to_steady!(F; tol = tol, maxSteps = maxSteps, verbose = verbose)
+    t = @elapsed hist = run_to_steady!(F; tol = tol, maxSteps = maxSteps, verbose = verbose, remaining = remaining)
     react = boundary_reaction(F, [10])
     Ubar = 2 * Um / 3
     cD = 2 * react[1] / (Ubar^2 * 0.1)

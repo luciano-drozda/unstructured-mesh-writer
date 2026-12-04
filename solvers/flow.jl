@@ -596,14 +596,28 @@ function step!(F::Flow; tol::Float64 = 1e-10, ptol::Float64 = 1e-10)
     return (momentum = its, pressure = pits, change = change)
 end
 
+# Return the sum of the changes that the steps still add, if the changes keep their rate of the last window steps.
+# Return Inf when there are too few steps or the changes do not fall.
+function remaining_change(hist::Vector{Float64}, window::Int)
+    n = length(hist)
+    n > window || return Inf
+    (hist[n] > 0 && hist[n - window] > 0) || return 0.0
+    rho = (hist[n] / hist[n - window])^(1 / window)
+    rho < 1 || return Inf
+    return hist[n] * rho / (1 - rho)
+end
+
 # Run steps until the change of the velocity in one step is below tol, or maxSteps steps. Return the list of changes.
-function run_to_steady!(F::Flow; tol::Float64 = 1e-9, maxSteps::Int = 500, verbose::Bool = false)
+# With remaining = true, the rule is on the estimated sum of the later changes. A slow tail then does not stop the run early.
+function run_to_steady!(F::Flow; tol::Float64 = 1e-9, maxSteps::Int = 500, verbose::Bool = false,
+                        remaining::Bool = false, window::Int = 20)
     hist = Float64[]
     for s in 1:maxSteps
         st = step!(F)
         push!(hist, st.change)
         verbose && @printf("    step %4d  change %.3e  momentum %s  pressure %d\n", s, st.change, string(st.momentum), st.pressure)
-        st.change < tol && break
+        remaining || (st.change < tol && break)
+        remaining && remaining_change(hist, window) < tol && break
     end
     return hist
 end

@@ -149,6 +149,46 @@ part!(polygon_part(("flow_dfg_g", "flow_dfg_e"), "cl_polygon2"), "cl_polygon2")
 part!(polygon_part(("flow_dfg5p", "flow_dfg_ep"), "cl_projected"), "cl_projected")
 # One more level of the fine far field: 5 levels, the finest has the first height of flow_dfg_ep.
 part!(polygon_part(("flow_dfg_ep5",), "cl_projected2"), "cl_projected2")
+# Experiments on the gap of c_L (DFG 2D-1, projected boundary). Each part runs variants of the solver or of the far field.
+# A variant is a label with the keywords of dfg_run. The levels are the levels of the hierarchy that run.
+function variant_part(caseName, variants, levels, key)
+    return () -> begin
+        out = Dict{String,Any}()
+        meshes = getmeshes(caseName)
+        for (lab, kw) in variants
+            rows = Dict{String,Any}()
+            for k in levels
+                k + 1 <= length(meshes) || continue
+                r = dfg_run(gpu, meshes[1:k+1]; merge((maxSteps = 20000, tol = 1e-6), kw)...)
+                rows["level_$k"] = Dict{String,Any}("nv" => size(meshes[k+1].pts, 1), "steps" => length(r.hist), "seconds" => r.seconds,
+                                                    "c_D" => r.cD, "c_L" => r.cL, "dp" => r.dp, "last_change" => r.hist[end])
+                out[lab] = rows
+                res[key] = out
+                save()
+            end
+        end
+        return out
+    end
+end
+# The time step. The steady state of the scheme depends on the time step through tau, and through the splitting.
+part!(variant_part("flow_dfg_ep5", (("dt_0.1", (dt = 0.1,)), ("dt_0.05", (dt = 0.05,))), 3:4, "cl_dt"), "cl_dt")
+# The strength of the SUPG term.
+part!(variant_part("flow_dfg_ep5", (("supg_0.5", (supg = 0.5,)), ("supg_0.25", (supg = 0.25,)), ("supg_0", (supg = 0.0,))), 3:4, "cl_supg"), "cl_supg")
+# The strength of the pressure stabilization.
+part!(variant_part("flow_dfg_ep5", (("pstab_0.5", (pstab = 0.5,)), ("pstab_0.25", (pstab = 0.25,)), ("pstab_0", (pstab = 0.0,))), 3:4, "cl_pstab"), "cl_pstab")
+# The stopping rule. The change per step is the test of the time march. A small time step makes the change per step small
+# for the same distance from the steady state. These runs use the tolerance 1e-9 with 4 time steps.
+part!(variant_part("flow_dfg_ep5", (("dt_0.25_tol_1e-9", (dt = 0.25, tol = 1e-9)), ("dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9))), 3:4, "cl_tol_a"), "cl_tol_a")
+part!(variant_part("flow_dfg_ep5", (("dt_0.1_tol_1e-9", (dt = 0.1, tol = 1e-9)), ("dt_0.05_tol_1e-9", (dt = 0.05, tol = 1e-9))), 3:4, "cl_tol_b"), "cl_tol_b")
+# The steady state with the tight tolerance and a large time step. The tail of the march is slow, so a small time step needs
+# thousands of steps. With dt = 1 or 2 the term (2/dt)^2 of tau is small, and the steady state does not depend on dt.
+part!(variant_part("flow_dfg_ep5", (("dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9)), ("dt_2_tol_1e-9", (dt = 2.0, tol = 1e-9))), 0:4, "cl_steady"), "cl_steady")
+part!(variant_part("flow_dfg_ep5f", (("dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9)),), 2:4, "cl_steady_fine"), "cl_steady_fine")
+part!(variant_part("flow_dfg_ep5c", (("dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9)),), 2:4, "cl_steady_coarse"), "cl_steady_coarse")
+part!(variant_part("flow_dfg_ep5", (("supg_0_dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9, supg = 0.0)), ("pstab_0_dt_1_tol_1e-9", (dt = 1.0, tol = 1e-9, pstab = 0.0))), 3:4, "cl_steady_stab"), "cl_steady_stab")
+# The far field: the size 0.03 and 0.12 instead of 0.06 in the far field of level 0, with the standard solver.
+part!(variant_part("flow_dfg_ep5f", (("standard", NamedTuple()),), 3:4, "cl_far_fine"), "cl_far_fine")
+part!(variant_part("flow_dfg_ep5c", (("standard", NamedTuple()),), 2:4, "cl_far_coarse"), "cl_far_coarse")
 # T14 on the GPU: the three cases, all levels that fit the plan.
 for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
     part!(() -> begin
