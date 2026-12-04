@@ -231,3 +231,6 @@ __marimo__/
 
 # Folders that Writer generates next to the YAML files
 *-writer-gen/
+
+# Generated files of the solvers (STADE ports, programs for the cluster)
+solvers/gen/

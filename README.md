@@ -15,7 +15,7 @@ writer_file("configs_dir/")    # every .yaml file that lies directly in the fold
 The call writes the folder `config-writer-gen/` next to the YAML file. Run the mesh program with `julia --project=. config-writer-gen/config.jl`. The program writes `config.h5` and `config.xdmf` next to the YAML file.
 The mesh types are `gridsplit`, `equilateral` (2-D), `kuhn` (3-D), `triangle` and `tetra` (Delaunay, with obstacles).
 The header of `src/Writer.jl` lists the config keys. The 2-D `diagonal` names are `backslash` (default), `slash` and `alternate`.
-Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only.
+Three optional keys control the generated files: `diff_mode` (`adjoint` or `tangent`), `gpu_backend` (`cuda`, `amdgpu`, `metal` or `jacc`) and `hdf5_deflate` (0 to 9). The key `stretching_ratio` takes positive numbers only. The key `stretching_first_height` sets the width of the first cell at a wall (see "Wall grading and boundary layers"). The key `boundary_layers` puts layers of thin cells next to walls of `triangle` and `tetra` meshes (see the same section).
 
 ## Generated programs, derivative files and GPU code (`Writer`)
 
@@ -35,7 +35,7 @@ The program is always made again. `writer_file` writes it only when its text cha
 
 ### The mesh program
 
-The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension.
+The program needs only `HDF5`, `LinearAlgebra` and `Random`. It does not need `Writer`, `YAML` or `STADE`. The values in the output files are identical to the values that the earlier `writer.jl` wrote, bit by bit. The exception is a mesh with `stretching_ratio` other than 1, where the breakpoints differ by 1.3e-15 at most (closed form of `stretch_positions_kernel`, which lets STADE see independent loops). The stored bytes can differ from the earlier files, because of the key `hdf5_deflate`. The program takes an optional argument: the path of the output files without extension. The meshes do not depend on the Julia version or on the machine. The program gave the same sums of points, cells and volumes on Julia 1.10.11 (the sandbox) and on Julia 1.11.9 (an A30 node) for 13 configs. Before v0.0.55 a 3-D sphere used the random stream of `MersenneTwister`, which differs between these two versions, and the node made another mesh (50 072 vertices instead of 49 200). The sphere now uses a fixed generator (SplitMix64) that the program holds.
 
 ### Derivative files
 
@@ -102,9 +102,13 @@ Connectivity is 0-based. In Julia, load a dataset with `_read_ds` to get the arr
 | `boundary/face_vertices` | (nBoundaryFaces, 3) | 3-D only. The vertices of each boundary face. They go around the face so that its normal points out of the domain. |
 | `boundary/face_cell` | (nBoundaryFaces) | 3-D only. The cell that holds each boundary face. |
 | `boundary/face_markers` | (nBoundaryFaces) | 3-D only. The marker of each boundary face (see "Markers"). |
+| `layers/wall_distance`, `layers/wall_distance_cell` | (nVertices), (nCells) | Only with `stretching_first_height` or `boundary_layers`. The distance of each vertex and of each cell centroid to the nearest wall. |
+| `layers/cell_layer` | (nCells) | Only with `boundary_layers`. The layer number of each cell. It is 0 for the cells of the outer mesh and k for the cells of the layer k from the wall (1 is the first layer). |
+| `layers/record_<i>` | group | Only with `boundary_layers`. One group for each record, counted from 0. Its attributes are `walls`, `first_height`, `growth`, `growth_given`, `n_layers`, `thickness` and, if the record has it, `top_size`. |
 | `periodicity/*_pairs`, `all_pairs` | (nPairs, 2) | Periodic vertex pairs; only for periodic axes. |
 | `periodicity/*_edge_pairs`, `all_edge_pairs` | (nPairs, 2) | Periodic edge pairs: rows of `vertex_to_vertex`. |
 | `periodicity/*_face_pairs` | (nPairs, 2) | 3-D only. Periodic face pairs: rows of `boundary/face_vertices`. |
+| `periodicity/*_cell_pairs` | (nPairs, 2) | Periodic cell pairs: the cells that touch across a periodic side. Row r belongs to row r of `*_face_pairs` (3-D) or `*_edge_pairs` (2-D). |
 
 Attributes: `schema_version` (1: row-major matrices, 0-based connectivity; it increases when a layout or a meaning changes), `mesh_type` (`triangle` for every 2-D mesh, `tetra` for every 3-D mesh), `dimension`,
 `box_length`, `n_vertices`, `n_cells`, `n_edges` and, in 3-D, `n_boundary_faces`.
@@ -131,9 +135,10 @@ A periodic axis does not wrap the mesh. The low side and the high side keep thei
 - `<axis>_pairs`: the vertex pairs (low side, high side).
 - `<axis>_edge_pairs`: the edge pairs (low side, high side). The numbers are rows of `vertex_to_vertex`. An edge lies on a side when both of its vertices lie on it. The vertices of its image are the partners of its vertices.
 - `<axis>_face_pairs` (3-D): the pairs of boundary faces (low side, high side). The numbers are rows of `boundary/face_vertices`. The two outward normals are opposite.
+- `<axis>_cell_pairs`: the cells that touch each other across the periodic side (cell of the low side, cell of the high side). Row r of this list belongs to row r of `<axis>_face_pairs` in 3-D, or of `<axis>_edge_pairs` in 2-D, and holds the cell of each face or edge. A boundary face or edge is in exactly one cell, so the pairing is unambiguous. A cell can appear in several rows, for example a cell at the corner of a mesh that is periodic along two axes (one row for each axis).
 - `all_pairs` and `all_edge_pairs`: every pair inside a group of vertices (or edges) that map onto each other over one or more axes. A corner of a mesh that is periodic along x and y gives a group of 4 vertices and 6 pairs. A 3-D mesh that is periodic along all axes has 8 vertices at a corner.
 
-The writer finds the pairs from the coordinates and logs a `[warn]` line when a vertex, an edge or a face has no image. A mesh that comes from `Writer` has none. In 2-D the edge pairs are the pairs of boundary faces. The dataset of a pair list is absent when it has no rows.
+The writer finds the pairs from the coordinates and logs a `[warn]` line when a vertex, an edge or a face has no image. A mesh that comes from `Writer` has none. In 2-D the edge pairs are the pairs of boundary faces. The dataset of a pair list is absent when it has no rows. Cells that touch over two axes at an edge or a vertex (a diagonal neighbor) are not listed. Neighbors inside the mesh are not stored as a list: in 2-D, two cells that hold the same row of `cell_to_edge` are neighbors.
 `vertex_vol` holds the total of a group at every member of it.
 
 Quality attributes (floats, angles in degrees; `Writer` computes them and logs them):
@@ -142,6 +147,8 @@ Quality attributes (floats, angles in degrees; `Writer` computes them and logs t
 |---|---|
 | 2-D | `min_angle_deg`, `max_angle_deg`: the smallest and the largest interior angle of the triangles |
 | 3-D | `min_dihedral_deg`, `max_dihedral_deg`: the smallest and the largest dihedral angle of the tetrahedra; `max_radius_edge_ratio`: the largest ratio of circumradius to shortest edge (0.612 for a regular tetrahedron) |
+
+A mesh with `boundary_layers` also has the attributes `outer_*` (the figures of the table above for the cells that are not in a layer), `layer_max_aspect_ratio`, `layer_max_growth` (the largest growth of the records), `layer_min_volume_ratio` (the smallest ratio of the volumes of two cells that are neighbors in a column) and `layer_max_column_ratio` (the longest column divided by the thickness of its layers; 1 for straight columns and the square root of 2 at a mitre corner). The plain attributes keep their names and cover all cells.
 
 A mesh with a backward-facing step also has the group `domain`. It has the attributes `kind` (`backward_facing_step`), `step_length` and `step_height`. A mesh without a step has no such group.
 Adding attributes or groups does not change `schema_version`.
@@ -186,8 +193,107 @@ meas = zeros(size(m.cells, 1))
 signed_measure_3d_kernel(m.cells, m.pts, size(m.cells, 1), meas)
 ```
 
-The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
+The other fields are `edges`, `cellVol`, `cvn`, `vertexVol`, `v2cOff` and `v2cIdx`, `ptMk`, `edgeMk` (2-D only), `faceVerts`, `faceCell` and `faceMk` (3-D only, else `nothing`), `layers` (`nothing`, or the record of the group `layers`), `periodic`, `perPairs`, `allPairs`, `perEdgePairs`, `allEdgePairs`, `perFacePairs`, `perCellPairs`, `obstacles`, `step` (the NamedTuple `(length, height)`, or `nothing`), `quality`, `dim`, `meshType`, `boxLength` and `schemaVersion`.
 The cells of vertex `v` are `v2cIdx[v2cOff[v]:v2cOff[v+1]-1]`. The function stops with an error when `schema_version` is not 1. A file of an older writer has no face table and no edge or face pairs, and `load_mesh` gives `nothing` and empty dictionaries for them.
+
+## Wall grading and boundary layers (`Writer`)
+
+This section describes the grading of the grid types toward walls and the layers of thin cells on `triangle` meshes.
+
+### First-height grading on grids
+
+The key `stretching_first_height` (`gridsplit` and `kuhn`) gives the width of the first cell at the end of an axis. It has one number for each axis. The value 0 turns it off on that axis.
+
+```yaml
+mesh_type: gridsplit
+box_length: [4.0, 2.0]
+n_divisions: [8, 40]
+periodic: [true, false]
+stretching_first_height: [0.0, 0.02]   # the first cell next to each wall is 0.02 high
+stretching_symmetric: [false, true]    # both ends of y are walls
+```
+
+A positive value grades toward the low end of the axis. A negative value grades toward the high end. With `stretching_symmetric` the value holds at both ends and `n_divisions` must be even. The writer solves for the ratio of consecutive cell widths by bisection. It uses the ratio as `stretching_ratio`, so the kernel `stretch_positions_kernel` and the derivative files do not change. An axis must not have both `stretching_first_height` and a `stretching_ratio` other than 1. The first cell must be smaller than the uniform width, because the cells grow away from the wall. A step is not possible with this key yet.
+
+The writer logs the ratio and the range of the widths. The HDF5 file gets the group `layers`. Its attributes are `kind` (`grid_first_height`), `first_height`, `stretching_ratio`, `stretching_symmetric` (one entry for each axis) and `wall_markers` (the box side markers of the graded ends). Its datasets are `wall_distance` (each vertex) and `wall_distance_cell` (each cell centroid). The distance is the distance to the nearest graded end. The group exists only when the key is present, so the other files do not change.
+
+The derivative of the mesh with respect to the first height is not a separate input. The independent variable of the derivative file stays the ratio. The ratio is a function of the first height, the length and the number of cells. Use the chain rule outside the derivative file.
+
+### Boundary layers on `triangle` and `tetra` meshes
+
+The key `boundary_layers` is a list of records. Each record gives a group of walls and the layer stack at them. The writer builds `triangle` and `tetra` meshes with layers. It does not accept the key for the grid types or for `equilateral`. It works together with `hierarchy` (see below). The 3-D marker numbers are the box sides 1 to 6, the step floor 7, the step face 8, and the obstacles 100, 101, …
+
+```yaml
+mesh_type: triangle
+box_length: [4.0, 2.0]
+periodic: [true, false]
+mesh_options:
+  mesh_size: 0.4
+  mesh_size_obstacle: 0.15
+obstacles:
+  - shape: circle
+    center: [2.0, 1.0]
+    radius: 0.3
+boundary_layers:
+  - walls: [1, 3]          # the bottom and the top of the box
+    first_height: 0.02
+    growth: 1.2
+    layers: 4
+  - walls: [10]            # the first obstacle
+    first_height: 0.01
+    growth: 1.25
+    thickness: 0.06        # the writer fits the number of layers
+```
+
+| Key | Meaning |
+|---|---|
+| `walls` | List of marker numbers: the box sides 1 to 4, the step markers 5 and 6, and the obstacle markers 10, 11, … (see "Markers"). A side with `periodic: true` is not a wall. With a step, the inlet side 4 cannot have layers. A wall is in one record only. |
+| `first_height` | Height of the first layer at the wall. Required. |
+| `growth` | Ratio of the heights of two layers. 1 or more. Required. The value 1 gives layers of equal height. |
+| `layers` or `thickness` | Give exactly one. With `layers` the thickness is `first_height` times the geometric sum. With `thickness` the writer takes the nearest whole number of layers that fits, and it solves the growth again so that the layers fill the thickness. The log shows the growth that the writer used. It can be larger than the growth you gave. |
+| `top_size` | Optional. The size of the outer mesh next to the layer top of a body or a step. The smallest value among such records replaces `mesh_size_obstacle`. The box sides use `mesh_size`. |
+
+The writer meshes a reduced domain with the Delaunay mesher. The wall sides move inward and the bodies grow outward by the thickness. For each vertex on the layer top the writer finds the closest point of the wall. The segment between them is a column. The writer puts the layer points on the column and cuts each quadrilateral into 2 triangles. The cut depends on the vertex numbers only, so that cells of neighbor columns always match. The wall vertices lie on the exact geometry: on the circle, on the sides of the rectangle and on the box sides. The markers are made again on the final mesh from the true geometry.
+
+At a convex corner of a plane wall, for example a rectangle or the meeting of 2 box sides, the columns form a mitre. The corner column has the length of the square root of 2 times the thickness, and the layers form a fan around the corner. In 3-D this holds at the edges of a box, of the step and of a box obstacle. A corner of 3 walls has a column of the square root of 3 times the thickness. The thickness of the 2 records must be the same where 2 walls meet at a vertex. A corner where one of the walls is a circle is an error.
+
+In 3-D each triangle of the layer top is the base of a prism. The writer cuts each prism into 3 tetrahedra. The cut depends on the column numbers only, so neighbor prisms always match. The column number is the same for the 2 images of a vertex on opposite periodic sides. Therefore the faces of the 2 periodic sides still match, and the file has the face pairs and the cell pairs as before. A prism with 2 columns that start in the same corner point gives a tetrahedron with a repeated vertex. The writer drops it. Columns that start in the same corner point get consecutive numbers, so the cut of a prism keeps the faces that its neighbors need.
+
+At a convex edge, a top face can have its 3 columns start on the edge, in 3 different points. The base of the prism is then a segment, and the first layer has a tetrahedron with no volume. When one of the 3 points lies between the other two, the writer drops this tetrahedron. It then cuts every cell around the long edge at that point, so that the mesh has no hanging vertex. The same repair applies when a middle point lies on an edge of a prism that does not have its 3 points on one line.
+Such a prism has a valid cut only when its lowest column is one of the right ones. The writer tests the 3 choices for every prism where the 3 columns are not parallel. It then puts the groups of columns in an order that gives each of these prisms a valid cut. It keeps the order of the class numbers wherever that order is valid, so a mesh without such prisms does not change. The line `prisms need a special order` in the log gives the count.
+When the order of the numbers still gives a prism that overlaps, or a layer cell with no volume, the writer looks for another order. Each pair of columns then has its own direction. The direction sets the diagonal of the side that two prisms share. A prism needs 3 directions that make an order and not a cycle, and that give a valid cut. The writer tests the 6 orders of each prism, writes the rules as clauses, and solves them. The pairs of the bad prisms are free at first. The writer frees the pairs of the neighbors when no solution exists. The first layer and the other layers have their own directions, because only the first layer has a base on a line. A mesh that the order of the numbers cuts well does not change. The line `cut some prisms badly` in the log gives the count of the faces that changed.
+The writer stops with an error when this search finds no solution. A prism then overlaps, or a layer cell has no volume that it cannot repair. Both cases arise when top faces lie inside the fan strip of a convex edge. The strip has the width of the layer thickness. A thinner stack (a smaller first height, a smaller growth or fewer layers) or a finer surface mesh at the edge can remove them. The error message gives the position of the first cell. In a scan of 24 step configurations (mesh size 0.1 to 0.4, obstacle size 0.06 and 0.2, 2 to 5 layers), the version 0.0.59 stopped in 17 and the version 0.0.60 in 8. This version builds all 24, with the exact volume and a boundary of the exact area. In a set of 16 step variants, the version 0.0.59 stopped in 6, and the later versions stop in none.
+
+On a sphere, the mesher puts some vertices on the flat facets of its polyhedron. These vertices lie inside the sphere. Their columns end on the true sphere and are shorter than the thickness, so the first layer there is thinner than `first_height`. The columns on plane walls have exactly the thickness, except at corners. `layer_max_column_ratio` is the longest column divided by the thickness. `layer_min_volume_ratio` shows the effect of short columns on the cells.
+
+The group `layers` of the file has `kind` = `boundary_layers`. See the schema table for its content. `wall_distance` is the distance to the nearest wall of any record. `load_mesh` returns the same data in the field `layers`.
+
+The folder `gallery/` holds 4 layer configs (`layers_*`). Each has a YAML file and an image. The first 3 are 2-D. The `layers_tetra_sphere` image is the cut of the 3-D mesh with the plane z = 0.5. The images come from `render.py` with ParaView. The thin lines show the layers, so the line width is 2 pixels for `layers_channel` and `layers_cylinder`. It is 1 pixel for `layers_step` and `layers_tetra_sphere`. The 3-D image uses the option `--clip-z`.
+
+```bash
+pvbatch --force-offscreen-rendering render.py gallery/layers_channel.xdmf 1600 1000 --line-width=2
+pvbatch --force-offscreen-rendering render.py gallery/layers_tetra_sphere.xdmf 1600 1000 --clip-z --line-width=1
+```
+
+| | |
+|---|---|
+| ![layers_channel](gallery/layers_channel.png)<br><b>layers_channel</b>: periodic channel, walls 1 and 3 | ![layers_cylinder](gallery/layers_cylinder.png)<br><b>layers_cylinder</b>: the walls and a circle, 2 records |
+| ![layers_step](gallery/layers_step.png)<br><b>layers_step</b>: step with a circle, mitre at the step corner | ![layers_tetra_sphere](gallery/layers_tetra_sphere.png)<br><b>layers_tetra_sphere</b>: cut at z = 0.5 |
+
+### Boundary layers with a hierarchy
+
+A config can have both `boundary_layers` and `hierarchy`. The writer builds the layer mesh as level 0 and refines it again and again (see "Mesh hierarchies"). One red refinement halves the height of each layer. The first height of level k is therefore the first height of level 0 divided by 2^k, and the number of layers of level k is 2^k times the number of level 0. The growth and the thickness do not change.
+
+The key `hierarchy: first_height_at` says which level holds the `first_height` of the config.
+
+| Value | Meaning |
+|---|---|
+| `finest` (default) | `first_height` is the value at the finest level. Level 0 uses 2^(levels - 1) times that value. This keeps the wall units of the finest level, which is the level that the solver uses. |
+| `coarsest` | `first_height` is the value at level 0. The finest level has a smaller value. |
+
+The key needs `boundary_layers`. `layers` and `thickness` refer to level 0. The log shows the first height and the number of layers of every level. Each level file has the group `layers`. In the record groups, `first_height` is the value of that level and `first_height_given` is the value of the config. In a refined level, `cell_layer` is the layer number of the level 0 ancestor of each cell, because the children of a prism do not follow the new sublayers. The wall distance goes to the true shape. A refined level keeps the polygon (polyhedron) of level 0 (`boundary: frozen`), so the vertices of a circle or a sphere lie a little inside it.
+
+The aspect ratio of the layer cells does not change over the levels. A multigrid solver with a point smoother converges more slowly when the aspect ratio is high. `tools/hierarchy_multigrid_check.jl` (branch `claude`) has 4 layer hierarchies. A V(2,2)-cycle with a Gauss-Seidel smoother gave the factors 0.30 to 0.66 at first heights of 0.005 to 0.06. A first height of 0.02 on the coarsest level of a box of 4 x 2 with `mesh_size` 0.5 gave 0.73 with 3 levels. The factor of 0.7 or more counts as a failure in that script. A solver for such meshes needs a line smoother or a semi-coarsening.
 
 ## Mesh hierarchies (`Writer`)
 
@@ -207,14 +313,14 @@ obstacles:
 hierarchy:
   levels: 3          # required: the number of levels, coarsest included
   boundary: frozen   # the only value for now
-  max_cells: 2000000 # limit on the cells of the finest level (default)
+  max_cells: 100000000 # limit on the cells of the finest level (default)
 ```
 
 - **Levels.** Level 0 is the coarsest mesh. It is the mesh that the other keys describe, and it is the same mesh as without `hierarchy`. Level k comes from k refinements.
 - **Refinement.** A triangle gives 4 triangles. A tetrahedron gives 8 tetrahedra (the method of Bey). Every mesh type works, also the stretched and the `alternate` grids.
 - **Files.** The files are `<stem>_L0.h5`, `<stem>_L1.h5` and so on, each with an XDMF file. A config without `hierarchy` writes `<stem>.h5`.
 - **Provenance.** Level 0 holds the writer source in its XDMF file. The other levels hold the YAML text, the log and a pointer to level 0.
-- **Size.** Each level has 4 (2-D) or 8 (3-D) times the cells of the level before. The writer stops with an error, before it refines, when the finest level would have more than `max_cells` cells.
+- **Size.** Each level has 4 (2-D) or 8 (3-D) times the cells of the level before. The writer stops with an error, before it refines, when the finest level would have more than `max_cells` cells (default 10^8, at most 2^31 - 1). It also logs an estimate of the peak memory. It stops when the estimate is above the memory of the machine, and it warns when the estimate is above half of it. See `tools/large_meshes.md` (branch `claude`) for the measurements.
 
 ### The relation between two levels
 
@@ -252,7 +358,9 @@ cp = fine.hierarchy.cellParent           # (nFineCells,), 1-based coarse cells
 
 ### Boundary of curved obstacles
 
-The value `frozen` is the only one for now. The new boundary vertices are edge midpoints. An obstacle keeps the polygon (2-D) or polyhedron (3-D) of level 0 on every level.
+The key `boundary` has two values. The default is `frozen`.
+
+**`frozen`.** The new boundary vertices are edge midpoints. An obstacle keeps the polygon (2-D) or polyhedron (3-D) of level 0 on every level.
 The hierarchy is exactly nested. The volume is the same on every level. The writer needs no code for each obstacle shape, so new shapes will work.
 The consequence is that the finest level does not follow a circle or a sphere better than level 0. The log shows the share of the obstacle volume that the mesh captures:
 
@@ -261,7 +369,20 @@ obstacle volume captured by the mesh: 96.62 percent of 0.0335103
 ```
 
 A circle with 12 segments captures 95.5 percent, and a regular 8-gon captures 90.0 percent. The writer writes `[warn] hierarchy:` at level 0 when the share is below 95 percent. This threshold is my choice. A box or a rectangle is captured completely.
-A boundary that moves onto the true shape (`projected`) is possible, but it needs a closest-point function for each shape. It is not built.
+
+**`projected`.** Level 0 is the same as with `frozen`. A level after level 0 moves the midpoint of each refined edge near a circle or a sphere. The new radius is the mean of the radii of the two ends of the edge. The direction from the center stays. A boundary edge between two points on the shape gives a point on the shape. A layer top, which is a circle or sphere of larger radius, follows in the same way. A weight keeps the move at full size up to the layer thickness. It then falls to zero over a distance of one radius. The other midpoints stay where they were. A box, a rectangle and the box sides do not move.
+The error of the captured share falls by about 4 at each 2-D level. The test case below has a circle of radius 0.3 and 222 cells at level 0.
+
+| Level | `frozen` | `projected` |
+|---|---|---|
+| 0 | 94.03 % | 94.03 % |
+| 1 | 94.03 % | 98.49 % |
+| 2 | 94.03 % | 99.62 % |
+| 3 | 94.03 % | 99.90 % |
+
+The hierarchy is no longer geometrically nested. A fine cell next to the obstacle is not inside its parent. The parent arrays and the numbering do not change, so a transfer operator on the vertices and cells works as before. The volume of the boundary cells changes by a few percent at level 1 and by less at the finer levels.
+The writer compares the sign of every fine cell with the sign of the straight child. It stops with an error when a fine cell turns inside out. The cause is a mesh size on the obstacle that is too coarse for the radius. The cure is a smaller `mesh_size_obstacle`, or `frozen`.
+A 3-D sphere without boundary layers keeps the vertices of level 0 that the mesher put inside the sphere. The share rises from 87.3 to 91.0 percent in the test case with 3 levels, but it does not reach 100 percent. A sphere with boundary layers has all wall vertices on the sphere at level 0. The share is 96.6, 99.1 and 99.8 percent at the 3 levels.
 
 ### Quality on the fine levels
 
@@ -324,7 +445,7 @@ A stronger smoother or a better coarse mesh lowers the factor. A hierarchy with 
 ### Cost
 
 One run each, on this machine. A `kuhn` hierarchy of 4 levels with 1,572,864 cells at the finest level took 18 s and 1.2 GB of memory in total. A `tetra` hierarchy of 4 levels with a sphere (7,053 cells at level 0, 3,611,136 at the finest level) took 35 s and 2.6 GB.
-These numbers are the reason for the default `max_cells: 2000000`. They come from two runs only.
+These two runs set the first default `max_cells: 2000000` for a machine of a few GB. The measurements in `tools/large_meshes.md` (branch `claude`, about 1 KB of peak memory for each tetrahedron) and the memory estimate of the writer replaced it with 10^8 cells. A machine with 800 GB has room for it. The measurement at 10^8 cells is still to do on that machine.
 
 ### Gallery of hierarchies
 
@@ -424,8 +545,19 @@ In a clean Julia folder this took about 3 minutes. It needs a network. Without `
 
 The branch `main` has no tests. The branch `claude` has them, with the tools. In a checkout of `claude`, `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 3489 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>` of the branch `claude`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4124 checks and no failure. See `tools/README.md` (branch `claude`) for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
+
+### Test solvers (branch `claude`)
+
+The folder `solvers/` holds two small solvers that read the files of the writer like a user would. It exists only on the branch `claude`.
+The kernels follow the house style of STADE, so a CUDA port comes from `solvers/make_ports.jl`.
+
+- A diffusion solver (vertex-centered P1, Chebyshev multigrid on the writer hierarchy as a conjugate gradient preconditioner).
+- A laminar flow solver (pressure correction, SUPG). `solvers/flow_design.md` describes it.
+
+`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 37 checks (T11 to T15).
+The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. It also records the writer defects that the solvers found (finding 9, fixed in v0.0.58 to v0.0.62) and the cylinder benchmark: when the time march runs to a change of 1e-8 or less, c_D and c_L converge into the published ranges (finding 12). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
 
 ## Gallery
 
@@ -437,6 +569,10 @@ Git tracks the YAML files and the images. Git ignores the `.h5` and `.xdmf` file
 julia --project=. -e 'using Writer; for p in writer_file("gallery/"); run(`$(Base.julia_cmd()) --project=. $p`); end'
 pvbatch --force-offscreen-rendering render.py gallery/
 ```
+
+The command above draws every mesh with the default options. The `layers_*` images need the options in the section on boundary layers.
+
+`render.py` has two options. `--clip-z` cuts a 3-D mesh at the middle plane z and keeps the lower half. `--line-width=W` sets the edge line width in pixels. The default is 3.
 
 The images need ParaView (`pvbatch`). The last check ran every gallery config with the current `Writer`. The cells are the same as in the stored files. The points are the same, except for 6e-17 at most in the stretched grids, so the images are still correct.
 
