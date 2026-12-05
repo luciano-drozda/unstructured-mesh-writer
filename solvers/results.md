@@ -3,10 +3,10 @@
 This file holds the measured numbers of the tests in `solver_test_plan.md`. The raw data of the cluster runs are in `solvers/results/`.
 
 - Date of the runs: 2026-12-03.
-- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.64 (`dfg_run` has a tolerance ladder, see finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
+- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.65 (Smagorinsky model, bulk control and the case `flow_channel3d`, see T16). `dfg_run` and `steady_case` have a tolerance ladder (finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
 - Sandbox: Julia 1.10.11, CPU. The tests T01 to T15 run there.
 - Cluster node: `krakenngpu01`, one NVIDIA A30 (23.6 GB), 32 CPU threads, 251 GB memory, Julia 1.11.9.
-- Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 37 checks. All pass.
+- Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 47 checks. All pass.
 
 ## How the runs were made
 
@@ -344,6 +344,42 @@ Richardson order from the last three levels. The drag of the 2-D step is not def
 On the sphere, the inlet pressure changes sign between the last two differences (-0.116, then +0.0007). The Richardson ratio is meaningless there. The difference between the two finest levels is small (0.03 %), so the functional has converged.
 
 The order is about 2 for the smooth functionals of the 2-D step. The orders on the sphere are 1.4 and 1.5. The curved boundary can be the cause. This was not tested.
+ 
+### T14 at converged state
+
+The T14 runs stop at a change of 1e-6 with dt = 0.1. The c_L gap of T13 came from this stop, so the three cases ran again with the change 1e-9. The ladder records the values at 1e-6, 1e-7 and 1e-8 in the same run. The data are in `solvers/results/t14_t16_converged.json`.
+
+| Case | Level | Vertices | Steps to 1e-9 | Kinetic energy (1e-6 / 1e-9) | Inlet pressure (1e-6 / 1e-9) | Drag (1e-6 / 1e-9) |
+|---|---|---|---|---|---|---|
+| `flow_step2d` | 3 | 16 337 | 1 460 | 1.488018 / 1.488020 | -0.034081 / -0.034082 | |
+| `flow_step3d` | 2 | 109 195 | 3 265 | 0.164910 / 0.164911 | 0.515963 / 0.515974 | |
+| `flow_sphere_duct` | 2 | 57 464 | 3 135 | 0.049322 / 0.049322 | 2.221756 / 2.221779 | 0.097315 / 0.097321 |
+
+- The stop at 1e-6 changes the functionals on the finest levels by 2e-5 or less (relative). It changes the drag of the sphere by 6e-5. The coarser levels agree to 5 digits or better.
+- The Richardson orders do not change: 1.98 and 2.44 (2-D step), 1.83 and 1.88 (3-D step), 1.38 and 1.46 (sphere). The inlet pressure of the sphere still changes sign between the last differences.
+- So the table of T14 holds. The kinetic energy, the inlet pressure and the drag are global values that the slow tail changes little. The lift of the cylinder is a small difference of forces, and the slow tail changes it by 1 % to 6 %.
+- The orders of 1.4 to 1.5 on the sphere are not an effect of the stop. The curved boundary can still be the cause. The hierarchy option `boundary: projected` was not used for the sphere runs.
+- Poiseuille (T11 and T12): runs with the change 1e-9 (600 steps at most) give errors of ux that differ by 2 % or less from the table above (for example 2.02e-2 against 2.05e-2 on level 0 in 2-D, 5.52e-2 against 5.52e-2 on level 1 in 3-D). The conclusions hold.
+
+## T16: smoke run of a 3-D channel with a subgrid model (S5)
+
+**Setup.** The case `flow_channel3d` is a `tetra` box 3 by 1 by 1.5, periodic in x and z, with walls at y = 0 and y = 1 (markers 3 and 4). It has 4 layers on each wall with the first height 0.006 on the finest level and growth 1.3. The hierarchy has 3 levels (1 003, 6 428 and 45 511 vertices). The viscosity is 1/3000, so the bulk Reynolds number is 3 000. The start is the laminar profile 6 y (1 - y) with a smooth perturbation of the three components, 20 % of the bulk velocity. The time step is 0.02. The run has 1 000 steps (20 time units).
+
+**Model.** `Flow` has the option `smag`. With `smag = cs > 0` each cell gets the Smagorinsky viscosity nut = (cs h)^2 |S|, where h is the cell measure to the power 1/3 and S the symmetric part of the velocity gradient (`smagorinsky_kernel`). The viscous term of nut has the form div(nut grad u) and enters the right side of the momentum step with the value of the start of the step (`eddy_scatter_kernel`). The matrix holds only the molecular viscosity. A proportional control keeps the bulk velocity at 1 (`bulk_control!`). The constant is 0.1.
+
+| Level | Vertices | `smag` | Seconds (A30) | Kinetic energy, min to max | Largest speed | Bulk velocity at the end | Largest nut at the end |
+|---|---|---|---|---|---|---|---|
+| 1 | 6 428 | 0 | 53 | 2.609 to 2.694 | 1.74 | 0.99998 | 0 |
+| 1 | 6 428 | 0.1 | 45 | 2.609 to 2.694 | 1.74 | 0.99992 | 3.4e-4 |
+| 2 | 45 511 | 0 | 99 | 2.480 to 2.714 | 1.71 | 0.99981 | 0 |
+| 2 | 45 511 | 0.1 | 95 | 2.513 to 2.713 | 1.71 | 0.99982 | 1.5e-4 |
+
+- All 4 runs complete. No value is NaN or infinite. The kinetic energy stays below the laminar value 2.70 plus 0.5 %. The bulk velocity stays within 2e-4 of the target after the first steps.
+- The perturbation decays: the largest speed falls from 1.70 to 1.73 at step 10 to 1.49 to 1.55 at step 1 000 (the laminar peak is 1.5). On level 2 the energy falls from 2.71 to 2.48 (`smag` 0) and to 2.51 (`smag` 0.1) and is still falling at the end. The run does not show transition, and the test does not look for it.
+- The eddy viscosity is of the size of the molecular viscosity (3.3e-4) on level 1 and half of it on level 2. The model changes the energy by 1.5 % or less in 20 time units.
+- The test on the CPU (level 0, 40 steps, `test_flow.jl` group T16) has 10 checks: the eddy viscosity of a shear is (cs h)^2 times the shear rate, the eddy term of a linear field sums to zero, the term is positive, and for both `smag` values the run has no NaN, bounded energy, bulk velocity within 1 % and (for the model) a positive eddy viscosity.
+
+**Limits.** The Smagorinsky viscosity has no damping at the wall. The wall layer has cells with a high aspect ratio, and h is the cube root of the cell volume, so nut is small there. The explicit treatment of nut limits dt: the ratio nut dt / h^2 is about cs^2 |S| dt, which is 0.01 or less in these runs. The viscous term has the Laplacian form, not the form with the transposed gradient. The runs do not test the model for accuracy. They test that the mesh and the solver run stably with it.
 
 ## Findings
 
@@ -376,6 +412,8 @@ The order is about 2 for the smooth functionals of the 2-D step. The orders on t
 11. **Curved refinement of obstacles (v0.0.60).** The hierarchy option `boundary: projected` moves the midpoint of each refined edge near a circle or a sphere to the mean radius of its two ends, with a weight that is 1 up to the layer thickness and falls to 0 over one radius. The writer compares the sign of every fine cell with the sign of the straight child, and stops when one flips. The default stays `frozen`, so the existing outputs do not change. The captured area of a circle approaches the exact value with order 2 (table in T13). The DFG case with the fine far field gave c_L = 0.0098 (5 levels, stopping change 1e-6). Finding 12 shows that this limit was too low because of the stopping rule (the converged limit is 0.0106). The 57-gon with the fixed polygon extrapolated to 0.0099 as well, so the polygon error of 57 vertices is small. The 24-gon of `flow_dfg5` gave 0.0149, and that was the offset.
 
 12. **The gap of c_L came from the stopping rule (found in v0.0.63, data in v0.0.64).** With the stopping change 1e-9 and dt = 0.1 the five levels of `flow_dfg_ep5` give c_L = 0.0720, 0.0315, 0.0167, 0.01225 and 0.01104. The limit is about 0.0106, inside the published range of 0.0104 to 0.0110. c_D (limit 5.579) is inside its range. The pressure difference (limit 0.1174 to 0.1177) is at the range. The stop at 1e-6 is early by 1.3 % to 3 % of c_L on levels 3 and 4, because the change of one step is not divided by dt and the tail is slow. SUPG changes c_L by 1.1 % on level 4. The pressure stabilization cannot be taken off, because the pressure then keeps drifting. The far field changes c_L by 5 % or less on level 4, with no direction. The steady state depends on dt on the coarse levels (2 % on level 0) and not on level 3. The fixed 24-gon still gives c_L = 0.0157 on level 4 with a limit near 0.0165, so the polygon offset of finding 11 holds at converged state. The older tables of T13 used the change 1e-6. Their trends hold, and their values on the fine levels are low.
+13. **Which tables the stopping change reaches (found in v0.0.65).** The stop at 1e-6 matters for c_L of the cylinder (1 % to 6 %). It does not matter for the global functionals of T14 (2e-5 or less, drag of the sphere 6e-5) or for the Poiseuille cases (2 % of the discretization error at most). T18 to T20 do not march in time. The tolerance ladder of `dfg_run` and `steady_case` shows the effect in one run.
+14. **Smoke run of the channel (S5, v0.0.65).** The channel `flow_channel3d` with layers runs 1 000 steps on the levels 1 and 2 with and without the Smagorinsky model. The energy is bounded, no value is NaN, the bulk velocity holds. A control that adds to the force in each step makes the bulk velocity swing with a period of about 10 steps and no decay. A proportional control does not.
 
 ## Reproduce
 
@@ -383,7 +421,7 @@ Sandbox (Julia 1.10.11):
 
 ```bash
 julia --project=. solvers/test_solvers.jl     # T01 to T09 and T17, 174 checks
-julia --project=. solvers/test_flow.jl        # T11 to T15, 37 checks, 10 to 15 minutes
+julia --project=. solvers/test_flow.jl        # T11 to T16, 47 checks, 10 to 15 minutes
 ```
 
 Cluster:

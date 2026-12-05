@@ -232,6 +232,40 @@ for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duc
         return out
     end, "t14_" * nm)
 end
+# T14 at converged state (v0.0.65). Same time step on every level. The march stops at the change 1e-9.
+# The ladder holds the functionals at the first step below 1e-6, 1e-7 and 1e-8.
+for (nm, maxLevel) in (("flow_step2d", 3), ("flow_step3d", 2), ("flow_sphere_duct", 2))
+    part!(() -> begin
+        r = t14_levels(gpu, nm, maxLevel; verbose = false, maxSteps = 30000, tol = 1e-9, ladder = [1e-6, 1e-7, 1e-8])
+        rows = [Dict{String,Any}("nv" => x.nv, "steps" => x.steps, "seconds" => x.seconds, "energy" => x.energy, "pin" => x.pin,
+                                 "drag" => x.drag, "change" => x.change,
+                                 "ladder" => [Dict{String,Any}(string(f) => getfield(g, f) for f in keys(g)) for g in x.ladder]) for x in r]
+        out = Dict{String,Any}("levels" => rows)
+        for key in (:energy, :pin, :drag)
+            j = [getfield(x, key) for x in r]
+            length(j) >= 3 && (out["richardson_order_" * string(key)] = richardson(j)[1]; out["richardson_ratio_" * string(key)] = richardson(j)[2])
+        end
+        return out
+    end, "t14c_" * nm)
+end
+# T16 smoke run: the 3-D channel with layers on the levels 1 and 2 (6 428 and 45 511 vertices), 1000 steps of dt = 0.02 with the
+# Smagorinsky constants 0 and 0.1. The history of every 10th step is in the result. The mesh levels are 0 to 2.
+for (lev, nm) in ((1, "t16_level1"), (2, "t16_level2"))
+    part!(() -> begin
+        meshes = getmeshes("flow_channel3d")
+        out = Dict{String,Any}("nv" => size(meshes[lev+1].pts, 1))
+        for smag in (0.0, 0.1)
+            r = channel_run(gpu, meshes[1:lev+1]; nsteps = 1000, smag = smag)
+            every = 10:10:length(r.energy)
+            out["smag_$smag"] = Dict{String,Any}("seconds" => r.seconds, "energy" => r.energy[every], "vmax" => r.vmax[every],
+                                                 "bulk" => r.bulk[every], "nutmax" => r.nutmax[every],
+                                                 "energy_min" => minimum(r.energy), "energy_max" => maximum(r.energy),
+                                                 "vmax_max" => maximum(r.vmax), "finite" => all(isfinite, r.energy) && all(isfinite, r.vmax),
+                                                 "volume" => r.volume)
+        end
+        return out
+    end, nm)
+end
 res["stage"] = "done"
 save()
 println(jsonval(res))

@@ -92,13 +92,29 @@ end
 
 # Run a steady case on the meshes. The inlet profile is inflow(x). The walls and obstacles hold zero velocity. Return the
 # flow, the history of the change, and the functionals: kinetic energy, mean pressure at the inlet, force on the obstacles.
-function steady_case(be, meshes; nu, dt, inlet, inflow, walls, outlet, obstacles = Int[], maxSteps = 1500, tol = 1e-6)
+# The list ladder holds larger changes. The result then has the functionals at the first step below each of them (field rungs).
+function steady_case(be, meshes; nu, dt, inlet, inflow, walls, outlet, obstacles = Int[], maxSteps = 1500, tol = 1e-6,
+                     ladder::Vector{Float64} = Float64[])
     F = Flow(be, meshes; nu = nu, dt = dt, velMarkers = vcat(inlet, walls, obstacles), outMarkers = outlet)
     set_velocity!(F, inlet, inflow)
     set_velocity!(F, vcat(walls, obstacles), x -> [0.0, 0.0, 0.0])
-    t = @elapsed hist = run_to_steady!(F; tol = tol, maxSteps = maxSteps)
-    force = isempty(obstacles) ? zeros(3) : boundary_reaction(F, obstacles)
-    return (F = F, hist = hist, seconds = t, energy = kinetic_energy(F), pin = facet_average(F, inlet, F.p), force = force)
+    values() = (energy = kinetic_energy(F), pin = facet_average(F, inlet, F.p),
+                force = isempty(obstacles) ? zeros(3) : boundary_reaction(F, obstacles))
+    rungs = NamedTuple[]
+    pending = sort(filter(>(tol), ladder); rev = true)
+    t0 = time()
+    hist = Float64[]
+    t = @elapsed for s in 1:maxSteps
+        st = step!(F)
+        push!(hist, st.change)
+        while !isempty(pending) && st.change < pending[1]
+            push!(rungs, merge((tol = pending[1], steps = s, seconds = time() - t0), values()))
+            popfirst!(pending)
+        end
+        st.change < tol && break
+    end
+    v = values()
+    return (F = F, hist = hist, seconds = t, energy = v.energy, pin = v.pin, force = v.force, rungs = rungs)
 end
 
 # Return the order estimated from three values of a functional on three levels, and the ratio of the two differences.
@@ -119,17 +135,44 @@ const T14_CASES = Dict(
                            inflow = x -> [16 * x[2] * x[3] * (0.5 - x[2]) * (0.5 - x[3]) / 0.5^4, 0.0, 0.0]))
 
 # Run the T14 case on the levels 0 to maxLevel and return one named tuple for each level.
-function t14_levels(be, name, maxLevel; verbose = true)
+function t14_levels(be, name, maxLevel; verbose = true, kw...)
     c = T14_CASES[name]
     meshes = getmeshes(name)
     out = []
     for k in 1:min(length(meshes), maxLevel + 1)
         r = steady_case(be, meshes[1:k]; nu = c.nu, dt = c.dt, inlet = c.inlet, inflow = c.inflow, walls = c.walls,
-                        outlet = c.outlet, obstacles = c.obstacles)
+                        outlet = c.outlet, obstacles = c.obstacles, kw...)
         verbose && @printf("  %-18s level %d  nv %6d  steps %4d  %5.0f s  kinetic energy %.6e  inlet pressure %.6e  drag %.6e  last change %.1e\n",
                            name, k - 1, size(meshes[k].pts, 1), length(r.hist), r.seconds, r.energy, r.pin, r.force[1], r.hist[end])
         push!(out, (nv = size(meshes[k].pts, 1), steps = length(r.hist), seconds = r.seconds, energy = r.energy, pin = r.pin,
-                    drag = r.force[1], change = r.hist[end]))
+                    drag = r.force[1], change = r.hist[end],
+                    ladder = [(tol = x.tol, steps = x.steps, energy = x.energy, pin = x.pin, drag = x.force[1]) for x in r.rungs]))
     end
     return out
+end
+
+# The smoke run of T16: a 3-D channel with walls at y = 0 and y = 1, periodic in x and z, the bulk velocity 1.
+# The start is the laminar profile 6 y (1 - y) with a smooth perturbation of the three components. A body force keeps the bulk velocity.
+# The subgrid model is the Smagorinsky model with the constant smag. Return the histories of the kinetic energy, the largest speed,
+# the bulk velocity and the largest eddy viscosity, and the end state.
+function channel_run(be, meshes; nu = 1 / 3000, dt = 0.02, nsteps = 100, smag = 0.1, amp = 0.2, verbose = false)
+    m = meshes[end]
+    lx, lz = m.boxLength[1], m.boxLength[3]
+    F = Flow(be, meshes; nu = nu, dt = dt, velMarkers = [3, 4], outMarkers = Int[], force = [12 * nu, 0.0, 0.0], smag = smag)
+    wall(y) = 4 * y * (1 - y)
+    set_initial!(F, x -> [6 * x[2] * (1 - x[2]) + amp * wall(x[2]) * sin(2pi * x[1] / lx) * cos(4pi * x[3] / lz),
+                          amp * wall(x[2])^2 * cos(2pi * x[1] / lx) * sin(2pi * x[3] / lz),
+                          amp * wall(x[2]) * sin(2pi * x[1] / lx) * sin(2pi * x[3] / lz)])
+    set_velocity!(F, [3, 4], x -> [0.0, 0.0, 0.0])
+    energy = Float64[]; vmax = Float64[]; bulk = Float64[]; nutmax = Float64[]
+    t = @elapsed for s in 1:nsteps
+        step!(F)
+        bulk_control!(F, 1, 1.0, 12 * nu)
+        push!(energy, kinetic_energy(F))
+        push!(vmax, maximum(maximum(abs.(be.host(velocity_component(F, k)))) for k in 1:3))
+        push!(bulk, bulk_velocity(F, 1))
+        push!(nutmax, smag > 0 ? maximum(be.host(F.nut)) : 0.0)
+        verbose && @printf("  step %4d  energy %.5f  max |u| %.4f  bulk %.5f  max nut %.2e\n", s, energy[end], vmax[end], bulk[end], nutmax[end])
+    end
+    return (F = F, energy = energy, vmax = vmax, bulk = bulk, nutmax = nutmax, seconds = t, volume = sum(m.cellVol))
 end

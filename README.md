@@ -554,8 +554,8 @@ The kernels follow the house style of STADE, so a CUDA port comes from `solvers/
 - A diffusion solver (vertex-centered P1, Chebyshev multigrid on the writer hierarchy as a conjugate gradient preconditioner).
 - A laminar flow solver (pressure correction, SUPG). `solvers/flow_design.md` describes it.
 
-`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 37 checks (T11 to T15).
-The cluster runs T13, T14, T18, T19 and T20. `solvers/results.md` lists the measured numbers. It also records the writer defects that the solvers found (finding 9, fixed in v0.0.58 to v0.0.62) and the cylinder benchmark: when the time march runs to a change of 1e-8 or less, c_D and c_L converge into the published ranges (finding 12). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
+`julia --project=. solvers/test_solvers.jl` runs 174 checks (T01 to T09 and T17). `julia --project=. solvers/test_flow.jl` runs 47 checks (T11 to T16).
+The cluster runs T13, T14, T16, T18, T19 and T20. T16 is a smoke run of a 3-D channel with layers and a Smagorinsky model (`solvers/cases/flow_channel3d.yaml`). `solvers/results.md` lists the measured numbers. It also records the writer defects that the solvers found (finding 9, fixed in v0.0.58 to v0.0.62) and the cylinder benchmark: when the time march runs to a change of 1e-8 or less, c_D and c_L converge into the published ranges (finding 12). `solvers/spike.md` and `solvers/flow_design.md` hold the design notes.
 
 ## Gallery
 

@@ -75,3 +75,10 @@ The vector kernels of S1 and S2 are reused.
 - **T15.** The plan asks for a mass balance up to the solver tolerance. A pressure-correction scheme gives a discrete velocity with a small divergence, so the net flux is not zero to 1e-8. T15 has two parts. The first part is an identity: the boundary flux of any P1 velocity field equals the integral of its divergence, to 1e-12. This checks the face areas, the normals and the markers. The second part is a measurement: the net flux of the solution, divided by the inlet flux, over the levels of a hierarchy.
 - **Time scheme.** The plan names the incremental pressure correction. The note keeps it. A fully coupled solver is out of scope.
 - **Reference values.** The benchmark values for T13 come from the paper of Schaefer and Turek. The run reads them from the primary source and does not take them from memory.
+
+## 9. Subgrid model (package S5)
+
+- **Model.** The Smagorinsky model adds an eddy viscosity nut = (cs h)^2 |S| to each cell. The velocity is P1, so S is constant in the cell. The length h is the cell measure to the power 1/dim. The kernel is `smagorinsky_kernel`.
+- **Viscous term.** The term div(nut grad u) is the Laplacian form. It enters the right side of the momentum step with the nut of the start of the step (`eddy_scatter_kernel`). The matrix, its diagonal and the Jacobi preconditioner keep only the molecular viscosity. This keeps the matrix symmetric and constant, so S4 needs no change. The explicit term limits the time step to about cs^2 |S| dt below 1.
+- **Bulk velocity.** `bulk_control!` sets the body force to base + relax (target - bulk) / dt. This is a proportional control. A control that adds to the force in each step is an integral, and it swings with a period of about 10 steps.
+- **Not done.** No damping at the wall, no dynamic constant, no transposed-gradient term. The runs of T16 are a smoke test, and the plan does not ask for turbulence statistics.

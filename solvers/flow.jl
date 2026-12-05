@@ -342,6 +342,98 @@ function facet_flux_kernel(fv, vdof, area, nrm, ux, uy, uz, nf, nfv, flux)
     return nothing
 end
 
+# smagorinsky_kernel(cells, vdof, cvn, vol, ux, uy, uz, nc, nloc, dim, cs, nut)
+#
+# Eddy viscosity of the Smagorinsky model in each cell: nut = (cs h)^2 |S|. The velocity is P1, so its gradient is constant in the cell.
+# The length h is the cell measure to the power 1/dim. The norm |S| is sqrt(2 S_ij S_ij) of the symmetric part S of the gradient.
+#
+# cells: vertex numbers of each cell, nc by nloc
+# vdof: dof of each vertex
+# cvn: area vectors of the faces opposite each vertex, nc by 3 * nloc
+# vol: measure of each cell
+# ux: first velocity component of each dof
+# uy: second velocity component of each dof
+# uz: third velocity component of each dof (zero in 2-D)
+# nc: number of cells
+# nloc: number of vertices of a cell
+# dim: dimension, 2 or 3
+# cs: Smagorinsky constant
+# nut: output, one entry for each cell
+function smagorinsky_kernel(cells, vdof, cvn, vol, ux, uy, uz, nc, nloc, dim, cs, nut)
+    for c = 1:nc
+        f = 1.0 / (dim * vol[c])
+        g11 = 0.0
+        g12 = 0.0
+        g13 = 0.0
+        g21 = 0.0
+        g22 = 0.0
+        g23 = 0.0
+        g31 = 0.0
+        g32 = 0.0
+        g33 = 0.0
+        # running sums over the vertices: g_ij = d u_i / d x_j, with grad phi_a = -f * (area vector of the opposite face)
+        for a = 1:nloc
+            va = cells[c, a]
+            d = vdof[va]
+            w1 = -f * cvn[c, 3 * (a - 1) + 1]
+            w2 = -f * cvn[c, 3 * (a - 1) + 2]
+            w3 = -f * cvn[c, 3 * (a - 1) + 3]
+            g11 += ux[d] * w1
+            g12 += ux[d] * w2
+            g13 += ux[d] * w3
+            g21 += uy[d] * w1
+            g22 += uy[d] * w2
+            g23 += uy[d] * w3
+            g31 += uz[d] * w1
+            g32 += uz[d] * w2
+            g33 += uz[d] * w3
+        end
+        s2 = 2.0 * (g11 * g11 + g22 * g22 + g33 * g33) + (g12 + g21) * (g12 + g21) + (g13 + g31) * (g13 + g31) + (g23 + g32) * (g23 + g32)
+        hd = exp(log(vol[c]) / dim)
+        nut[c] = cs * cs * hd * hd * sqrt(s2)
+    end
+    return nothing
+end
+
+# eddy_scatter_kernel(cells, vdof, cvn, vol, nut, x, nc, nloc, dim, y)
+#
+# Add the viscous term of the eddy viscosity of a dof vector x to y: y_a = sum over cells of |K| nut grad phi_a . grad x.
+# The gradient of x is constant in the cell.
+#
+# cells: vertex numbers of each cell, nc by nloc
+# vdof: dof of each vertex
+# cvn: area vectors of the faces opposite each vertex, nc by 3 * nloc
+# vol: measure of each cell
+# nut: eddy viscosity of each cell
+# x: input dof vector
+# nc: number of cells
+# nloc: number of vertices of a cell
+# dim: dimension, 2 or 3
+# y: output dof vector. The kernel adds to it.
+function eddy_scatter_kernel(cells, vdof, cvn, vol, nut, x, nc, nloc, dim, y)
+    # one thread for each cell and local vertex. The sums into a dof do not depend on the order.
+    for idx = 1:nc * nloc
+        c = div(idx - 1, nloc) + 1
+        a = mod(idx - 1, nloc) + 1
+        f = 1.0 / (dim * vol[c])
+        s = 0.0
+        # running sum over the vertices b of the cell: x_b (n_a . n_b), with n the area vectors
+        for b = 1:nloc
+            vb = cells[c, b]
+            dofb = vdof[vb]
+            dot = 0.0
+            for k = 1:3
+                dot += cvn[c, 3 * (a - 1) + k] * cvn[c, 3 * (b - 1) + k]
+            end
+            s += x[dofb] * dot
+        end
+        va = cells[c, a]
+        d = vdof[va]
+        y[d] = y[d] + vol[c] * nut[c] * f * f * s
+    end
+    return nothing
+end
+
 # end of computing kernels
 
 # ── The solver ───────────────────────────────────────────────────────────
@@ -371,6 +463,8 @@ mutable struct Flow
     work::Vector{Any}        # work vectors
     supg::Float64            # factor of the SUPG parameter of the convection (1 = standard, 0 = off)
     tauc::Any                # supg * tau, for each cell
+    smag::Float64            # Smagorinsky constant (0 = no subgrid model)
+    nut::Any                 # eddy viscosity of each cell
 end
 
 # Return the dofs of the level L that lie on the boundary facets with a marker in markers.
@@ -381,7 +475,7 @@ end
 # Make a flow problem. velMarkers are the markers where the velocity is fixed. outMarkers are the markers where the
 # pressure is fixed (the outlet). The multigrid of the pressure uses all the meshes of the hierarchy.
 function Flow(be::Backend, meshes::Vector; nu::Float64, dt::Float64, velMarkers::Vector{Int}, outMarkers::Vector{Int},
-              force::Vector{Float64} = [0.0, 0.0, 0.0], pstab::Float64 = 1.0, supg::Float64 = 1.0)
+              force::Vector{Float64} = [0.0, 0.0, 0.0], pstab::Float64 = 1.0, supg::Float64 = 1.0, smag::Float64 = 0.0)
     m = meshes[end]
     mgP = Multigrid(be, meshes, outMarkers; pin = isempty(outMarkers))
     Lv = Level(be, m)
@@ -391,7 +485,7 @@ function Flow(be::Backend, meshes::Vector; nu::Float64, dt::Float64, velMarkers:
     work = Any[newvec(Lv) for _ in 1:10]
     F = Flow(be, m.dim, nu, dt, force, Lv, mgP, newvec(Lv), newvec(Lv), newvec(Lv), newvec(mgP.levels[end]),
              be.alloc(Float64, Lv.nc, 3), be.alloc(Float64, Lv.nc), be.alloc(Float64, Lv.nc),
-             newvec(Lv), be.alloc(Float64, size(m.edges, 1)), newvec(Lv), newvec(Lv), newvec(Lv), pstab, work, supg, be.alloc(Float64, Lv.nc))
+             newvec(Lv), be.alloc(Float64, size(m.edges, 1)), newvec(Lv), newvec(Lv), newvec(Lv), pstab, work, supg, be.alloc(Float64, Lv.nc), smag, be.alloc(Float64, Lv.nc))
     # the matrix M / dt + nu K of the momentum step
     kcall(be, vec_axpy_kernel, 1.0 / dt, Lv.d_mdiag, F.dA, n)
     kcall(be, vec_axpy_kernel, nu, Lv.d_diag, F.dA, n)
@@ -438,6 +532,7 @@ function update_cells!(F::Flow)
     kcall(be, cell_tau_kernel, F.cvel, Lv.d_cvn, Lv.d_vol, Lv.nc, Lv.nloc, Lv.dim, F.nu, F.dt, F.tau)
     kcall(be, vec_zero_kernel, F.tauc, Lv.nc)
     kcall(be, vec_axpy_kernel, F.supg, F.tau, F.tauc, Lv.nc)
+    F.smag > 0.0 && kcall(be, smagorinsky_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.ux, F.uy, F.uz, Lv.nc, Lv.nloc, Lv.dim, F.smag, F.nut)
     # the diagonal of the momentum matrix, for the Jacobi preconditioner
     d = newvec(Lv)
     kcall(be, vec_copy_kernel, F.dA, d, Lv.nd)
@@ -523,6 +618,12 @@ function momentum_residual!(F::Flow, k::Int, r; full::Bool = false)
     kcall(be, vec_zero_kernel, t, n)
     apply!(Lv, u, t; masked = false)
     kcall(be, vec_axpy_kernel, -F.nu, t, r, n)
+    # eddy viscosity of the subgrid model, with the value of the start of the step (it is not in the matrix)
+    if F.smag > 0.0
+        kcall(be, vec_zero_kernel, t, n)
+        kcall(be, eddy_scatter_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.nut, u, Lv.nc, Lv.nloc, Lv.dim, t)
+        kcall(be, vec_axpy_kernel, -1.0, t, r, n)
+    end
     # convection
     kcall(be, vec_zero_kernel, t, n)
     kcall(be, conv_apply_kernel, Lv.d_cells, Lv.d_vdof, Lv.d_cvn, Lv.d_vol, F.cvel, full ? F.tau0 : F.tauc, u, 0.0, Lv.nc, Lv.nloc, Lv.dim, t)
@@ -606,6 +707,24 @@ function run_to_steady!(F::Flow; tol::Float64 = 1e-9, maxSteps::Int = 500, verbo
         st.change < tol && break
     end
     return hist
+end
+
+# Return the bulk velocity of component k: the integral of the velocity over the mesh divided by the volume.
+function bulk_velocity(F::Flow, k::Int)
+    Lv = F.Lv
+    be = F.be
+    ml = be.host(F.mlump)
+    u = be.host(velocity_component(F, k))
+    return sum(ml .* u) / sum(ml)
+end
+
+# Set the body force of component k to base + relax (target - bulk) / dt. This is a proportional control. A step with the force
+# changes the bulk velocity by dt times the force, so relax = 1 would remove the whole error in the next step. A control that adds
+# to the force in each step (an integral) makes the bulk velocity swing, because the force then is the second integral of the error.
+# Return the new force.
+function bulk_control!(F::Flow, k::Int, target::Float64, base::Float64; relax::Float64 = 0.5)
+    F.force[k] = base + relax * (target - bulk_velocity(F, k)) / F.dt
+    return F.force[k]
 end
 
 # Return the force of the fluid on the boundary at the markers, one number for each component.

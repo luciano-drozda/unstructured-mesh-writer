@@ -1,6 +1,6 @@
 # Flow tests of the mesh writer with the test flow solver (package S4 of solver_test_plan.md).
 # Usage: julia --project=. solvers/test_flow.jl [GROUP ...]
-# GROUP is one of: T11 T12 T13 T14 T15.
+# GROUP is one of: T11 T12 T13 T14 T15 T16.
 using Writer, Printf, Random
 const SOLVERS = @__DIR__
 const REPO = dirname(SOLVERS)
@@ -130,6 +130,38 @@ if want("T15")
         dv = divergence_integral(F)
         @printf("  %-22s boundary flux %.8f  integral of the divergence %.8f  difference %.1e\n", name, flux, dv, abs(flux - dv))
         check("T15 $name: flux equals the integral of the divergence", abs(flux - dv) <= 1e-12 * max(1.0, abs(dv)) * 10)
+    end
+end
+
+# ── T16: smoke run of a 3-D channel with a subgrid model ─────────────────
+# First the two kernels of the Smagorinsky model on a shear field. Then a short run on the finest level that fits the sandbox.
+if want("T16")
+    println("T16 smoke run of the 3-D channel with layers and the Smagorinsky model")
+    ms = getmeshes("flow_poiseuille3d_plain")
+    F = Flow(cpu, ms[1:1]; nu = 0.1, dt = 0.1, velMarkers = [3, 4], outMarkers = Int[], smag = 0.17)
+    L = F.Lv
+    a = 3.0
+    F.ux = [a * L.m.pts[L.rep[d], 2] for d in 1:L.nd]; F.uy = zeros(L.nd); F.uz = zeros(L.nd)
+    update_cells!(F)
+    vol = F.be.host(L.d_vol)
+    nut = F.be.host(F.nut)
+    want_nut = [(0.17 * cbrt(vol[c]))^2 * a for c in 1:L.nc]
+    check("T16 kernel: the eddy viscosity of a shear is (cs h)^2 times the shear rate", maximum(abs.(nut .- want_nut) ./ want_nut) < 1e-10)
+    x = [L.m.pts[L.rep[d], 1] + 2 * L.m.pts[L.rep[d], 2] for d in 1:L.nd]
+    y = zeros(L.nd)
+    kcall(F.be, eddy_scatter_kernel, L.d_cells, L.d_vdof, L.d_cvn, L.d_vol, F.nut, F.be.dev(x), L.nc, L.nloc, L.dim, y)
+    check("T16 kernel: the eddy term of a linear field sums to zero over the dofs", abs(sum(y)) < 1e-12 * sum(abs.(y)))
+    check("T16 kernel: the eddy term is positive on a field with a gradient", sum(x .* y) > 0)
+    mc = getmeshes("flow_channel3d")
+    for smag in (0.0, 0.1)
+        r = channel_run(cpu, mc[1:1]; nsteps = 40, smag = smag)
+        eLam = 0.5 * 1.2 * r.volume
+        @printf("  smag %.2f  level 0  40 steps  %3.0f s  energy %.4f to %.4f (laminar %.4f)  max |u| %.3f  bulk %.5f  max nut %.2e\n",
+                smag, r.seconds, minimum(r.energy), maximum(r.energy), eLam, maximum(r.vmax), r.bulk[end], r.nutmax[end])
+        check("T16 smag $smag: no value is NaN or infinite", all(isfinite, r.energy) && all(isfinite, r.vmax))
+        check("T16 smag $smag: the kinetic energy stays below twice the laminar value", maximum(r.energy) <= 2 * eLam)
+        check("T16 smag $smag: the bulk velocity is within 1 percent of the target", abs(r.bulk[end] - 1) < 1e-2)
+        smag > 0 && check("T16 smag $smag: the eddy viscosity is positive", r.nutmax[end] > 0)
     end
 end
 
