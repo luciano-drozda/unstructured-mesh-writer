@@ -3,7 +3,7 @@
 This file holds the measured numbers of the tests in `solver_test_plan.md`. The raw data of the cluster runs are in `solvers/results/`.
 
 - Date of the runs: 2026-12-03.
-- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.65 (Smagorinsky model, bulk control and the case `flow_channel3d`, see T16). `dfg_run` and `steady_case` have a tolerance ladder (finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
+- Writer versions: v0.0.62 (column order of the layer prisms by search, finding 9). The cylinder meshes of T13 are the same as with v0.0.60 (curved refinement, finding 11). The runs before this fix used v0.0.55 (the sphere fix), except the cylinder experiments of T13, which used v0.0.59. Solver code: v0.0.66 (cases `flow_sphere_duct4` and `flow_sphere_duct4p`). Before that v0.0.65 (Smagorinsky model, bulk control and the case `flow_channel3d`, see T16). `dfg_run` and `steady_case` have a tolerance ladder (finding 12). The dense coarse solve in the multigrid is from v0.0.57 (finding 4).
 - Sandbox: Julia 1.10.11, CPU. The tests T01 to T15 run there.
 - Cluster node: `krakenngpu01`, one NVIDIA A30 (23.6 GB), 32 CPU threads, 251 GB memory, Julia 1.11.9.
 - Test count: `test_solvers.jl` has 174 checks and `test_flow.jl` has 47 checks. All pass.
@@ -341,9 +341,9 @@ Richardson order from the last three levels. The drag of the 2-D step is not def
 | `flow_step3d` | 2 218 / 14 994 / 109 195 | kinetic energy | 0.14857, 0.16132, 0.16491 | 1.83 |
 | | | inlet pressure | 0.50484, 0.51359, 0.51596 | 1.88 |
 
-On the sphere, the inlet pressure changes sign between the last two differences (-0.116, then +0.0007). The Richardson ratio is meaningless there. The difference between the two finest levels is small (0.03 %), so the functional has converged.
+On the sphere, the inlet pressure changes sign between the last two differences (-0.116, then +0.0007). The Richardson ratio is meaningless there. The difference between the two finest levels was small (0.03 %) on three levels. A fourth level shows that the inlet pressure still changes (see "T14: the sphere on 4 levels").
 
-The order is about 2 for the smooth functionals of the 2-D step. The orders on the sphere are 1.4 and 1.5. The curved boundary can be the cause. This was not tested.
+The order is about 2 for the smooth functionals of the 2-D step. The orders on the sphere are 1.4 and 1.5 on three levels. They are 1.8 and 1.9 on the last three of four levels (see "T14: the sphere on 4 levels").
  
 ### T14 at converged state
 
@@ -358,8 +358,26 @@ The T14 runs stop at a change of 1e-6 with dt = 0.1. The c_L gap of T13 came fro
 - The stop at 1e-6 changes the functionals on the finest levels by 2e-5 or less (relative). It changes the drag of the sphere by 6e-5. The coarser levels agree to 5 digits or better.
 - The Richardson orders do not change: 1.98 and 2.44 (2-D step), 1.83 and 1.88 (3-D step), 1.38 and 1.46 (sphere). The inlet pressure of the sphere still changes sign between the last differences.
 - So the table of T14 holds. The kinetic energy, the inlet pressure and the drag are global values that the slow tail changes little. The lift of the cylinder is a small difference of forces, and the slow tail changes it by 1 % to 6 %.
-- The orders of 1.4 to 1.5 on the sphere are not an effect of the stop. The curved boundary can still be the cause. The hierarchy option `boundary: projected` was not used for the sphere runs.
+- The orders of 1.4 to 1.5 on the sphere are not an effect of the stop. They are not an effect of the curved boundary either. A fourth level gives 1.8 to 1.9 for both the fixed and the projected sphere (next subsection).
 - Poiseuille (T11 and T12): runs with the change 1e-9 (600 steps at most) give errors of ux that differ by 2 % or less from the table above (for example 2.02e-2 against 2.05e-2 on level 0 in 2-D, 5.52e-2 against 5.52e-2 on level 1 in 3-D). The conclusions hold.
+
+### T14: the sphere on 4 levels
+
+The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three levels. The orders on the last three of four levels tell whether the first levels were not yet in the asymptotic range, or whether the fixed polyhedral sphere is the cause. The cases `flow_sphere_duct4` (`boundary: frozen`) and `flow_sphere_duct4p` (`boundary: projected`) have 4 hierarchy levels with the first height 0.005 on the finest level. Levels 0 to 2 are the same meshes as in `flow_sphere_duct` (1 085, 7 695 and 57 464 vertices). Level 3 has 442 974 vertices. The march uses dt = 0.1 and stops at the change 1e-8. The data are in `solvers/results/t14_sphere4.json`.
+
+| Level | Vertices | Kinetic energy, frozen | Kinetic energy, projected | Drag, frozen | Drag, projected | Inlet pressure, frozen | Inlet pressure, projected |
+|---|---|---|---|---|---|---|---|
+| 0 | 1 085 | 0.039498 | 0.039498 | 0.101692 | 0.101692 | 2.33656 | 2.33656 |
+| 1 | 7 695 | 0.046598 | 0.046608 | 0.098485 | 0.100225 | 2.22105 | 2.23330 |
+| 2 | 57 464 | 0.049322 | 0.049337 | 0.097321 | 0.099569 | 2.22178 | 2.23767 |
+| 3 | 442 974 | 0.050097 | 0.050115 | 0.097005 | 0.099394 | 2.22618 | 2.24308 |
+| Steps on level 3 / seconds | | 6 162 / 9 451 | 5 011 / 7 526 | | | | |
+
+- **Orders.** On the levels 1 to 3 the order of the kinetic energy is 1.81 for both variants (ratio 3.51). The order of the drag is 1.88 (frozen, ratio 3.69) and 1.91 (projected, ratio 3.76). On the levels 0 to 2 they were 1.38 and 1.46 (frozen). So the low orders came from the coarse levels, which are not yet in the asymptotic range. The projected boundary does not change the order.
+- **Limits.** The Richardson limits of the kinetic energy are 0.05041 (frozen) and 0.05042 (projected), which differ by 0.04 %. The limits of the drag are 0.09689 (frozen) and 0.09933 (projected), which differ by 2.5 %.
+- **Why the drag differs.** The fixed sphere keeps the polyhedron of level 0 on all levels (96.6 % of the sphere volume). The runs on finer meshes then converge to the flow around that polyhedron, with a lower drag. The projected sphere approaches the round sphere (96.6, 99.1 and 99.8 % of the volume on the levels 0 to 2 of the sphere test case of the README). The finest level of the fixed sphere is 2.4 % below the finest level of the projected one in the drag, and the Richardson step does not remove this gap. This is the same effect as the lift of the cylinder in T13 (finding 11).
+- **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
+- **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
 ## T16: smoke run of a 3-D channel with a subgrid model (S5)
 
@@ -414,6 +432,7 @@ The T14 runs stop at a change of 1e-6 with dt = 0.1. The c_L gap of T13 came fro
 12. **The gap of c_L came from the stopping rule (found in v0.0.63, data in v0.0.64).** With the stopping change 1e-9 and dt = 0.1 the five levels of `flow_dfg_ep5` give c_L = 0.0720, 0.0315, 0.0167, 0.01225 and 0.01104. The limit is about 0.0106, inside the published range of 0.0104 to 0.0110. c_D (limit 5.579) is inside its range. The pressure difference (limit 0.1174 to 0.1177) is at the range. The stop at 1e-6 is early by 1.3 % to 3 % of c_L on levels 3 and 4, because the change of one step is not divided by dt and the tail is slow. SUPG changes c_L by 1.1 % on level 4. The pressure stabilization cannot be taken off, because the pressure then keeps drifting. The far field changes c_L by 5 % or less on level 4, with no direction. The steady state depends on dt on the coarse levels (2 % on level 0) and not on level 3. The fixed 24-gon still gives c_L = 0.0157 on level 4 with a limit near 0.0165, so the polygon offset of finding 11 holds at converged state. The older tables of T13 used the change 1e-6. Their trends hold, and their values on the fine levels are low.
 13. **Which tables the stopping change reaches (found in v0.0.65).** The stop at 1e-6 matters for c_L of the cylinder (1 % to 6 %). It does not matter for the global functionals of T14 (2e-5 or less, drag of the sphere 6e-5) or for the Poiseuille cases (2 % of the discretization error at most). T18 to T20 do not march in time. The tolerance ladder of `dfg_run` and `steady_case` shows the effect in one run.
 14. **Smoke run of the channel (S5, v0.0.65).** The channel `flow_channel3d` with layers runs 1 000 steps on the levels 1 and 2 with and without the Smagorinsky model. The energy is bounded, no value is NaN, the bulk velocity holds. A control that adds to the force in each step makes the bulk velocity swing with a period of about 10 steps and no decay. A proportional control does not.
+15. **The sphere on 4 levels (v0.0.66).** The orders of the kinetic energy and the drag are 1.8 to 1.9 on the last three of four levels, for the fixed and for the projected sphere. The orders of 1.4 to 1.5 on three levels came from the coarse levels. The fixed sphere converges to a drag that is 2.5 % below that of the projected sphere, because its polyhedron keeps 96.6 % of the volume. The mean pressure at the inlet does not converge on these four levels, and the cause is open.
 
 ## Reproduce
 

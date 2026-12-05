@@ -132,7 +132,12 @@ const T14_CASES = Dict(
     "flow_step3d" => (nu = 0.02, dt = 0.1, inlet = [1], outlet = [2], walls = [3, 4, 7, 8], obstacles = Int[],
                       inflow = x -> [4 * (x[2] - 0.5) * (1.0 - x[2]) / 0.25, 0.0, 0.0]),
     "flow_sphere_duct" => (nu = 0.02, dt = 0.1, inlet = [1], outlet = [2], walls = [3, 4, 5, 6], obstacles = [100],
-                           inflow = x -> [16 * x[2] * x[3] * (0.5 - x[2]) * (0.5 - x[3]) / 0.5^4, 0.0, 0.0]))
+                           inflow = x -> [16 * x[2] * x[3] * (0.5 - x[2]) * (0.5 - x[3]) / 0.5^4, 0.0, 0.0]),
+    # The same sphere with 4 levels. The case with p keeps the sphere round on the fine levels (hierarchy boundary: projected).
+    "flow_sphere_duct4" => (nu = 0.02, dt = 0.1, inlet = [1], outlet = [2], walls = [3, 4, 5, 6], obstacles = [100],
+                            inflow = x -> [16 * x[2] * x[3] * (0.5 - x[2]) * (0.5 - x[3]) / 0.5^4, 0.0, 0.0]),
+    "flow_sphere_duct4p" => (nu = 0.02, dt = 0.1, inlet = [1], outlet = [2], walls = [3, 4, 5, 6], obstacles = [100],
+                             inflow = x -> [16 * x[2] * x[3] * (0.5 - x[2]) * (0.5 - x[3]) / 0.5^4, 0.0, 0.0]))
 
 # Run the T14 case on the levels 0 to maxLevel and return one named tuple for each level.
 function t14_levels(be, name, maxLevel; verbose = true, kw...)

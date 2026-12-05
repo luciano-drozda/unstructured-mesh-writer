@@ -266,6 +266,22 @@ for (lev, nm) in ((1, "t16_level1"), (2, "t16_level2"))
         return out
     end, nm)
 end
+# The sphere on 4 levels, with the sphere fixed (frozen) and projected on the fine levels (v0.0.66). The change 1e-8 ends the march.
+for nm in ("flow_sphere_duct4", "flow_sphere_duct4p")
+    part!(() -> begin
+        r = t14_levels(gpu, nm, 3; verbose = false, maxSteps = 30000, tol = 1e-8, ladder = [1e-6, 1e-7])
+        rows = [Dict{String,Any}("nv" => x.nv, "steps" => x.steps, "seconds" => x.seconds, "energy" => x.energy, "pin" => x.pin,
+                                 "drag" => x.drag, "change" => x.change,
+                                 "ladder" => [Dict{String,Any}(string(f) => getfield(g, f) for f in keys(g)) for g in x.ladder]) for x in r]
+        out = Dict{String,Any}("levels" => rows)
+        for key in (:energy, :pin, :drag)
+            j = [getfield(x, key) for x in r]
+            length(j) >= 3 && (out["richardson_order_" * string(key)] = richardson(j)[1]; out["richardson_ratio_" * string(key)] = richardson(j)[2])
+            length(j) >= 4 && (out["richardson_order_first_" * string(key)] = richardson(j[1:3])[1])
+        end
+        return out
+    end, "t14s_" * nm)
+end
 res["stage"] = "done"
 save()
 println(jsonval(res))
