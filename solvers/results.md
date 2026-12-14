@@ -379,6 +379,18 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T22: a NACA 0012 airfoil in a channel (v0.0.67)
+
+The case `flow_naca` has a channel 2.2 by 0.41 and a NACA 0012 airfoil with the chord 0.2 at 5 degrees. The quarter chord is at (0.45, 0.205). The mesh has 3 levels (678, 2712 and 10848 cells) and no boundary layers, because `boundary_layers` do not work with a polygon body yet. The flow is the inflow of T13 with the viscosity 1e-3, so the Reynolds number of the chord is 40. The script is `airfoil_main.jl`. The raw data are in `results/t22_naca.json`. The run used the A30 of the node `krakenngpu06`, Julia 1.11.9 and Writer v0.0.67.
+
+| Level | Cells | CPU and GPU, relative difference after 20 steps | c_D (chord) | c_L (chord) |
+|---|---|---|---|---|
+| 0 | 678 | 6e-13 | 1.4185 | 0.5633 |
+| 1 | 2712 | 1e-14 | 1.4644 | 0.6450 |
+| 2 | 10848 | 3e-11 | 1.4683 | 0.6755 |
+
+The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficients from the GPU run agree with the CPU run in the sandbox to all digits shown. The march of 400 steps with dt = 1 stops with a change near 1e-5, so the coefficients are not at the steady state. The run is a smoke test of the polygon bodies and not a benchmark. c_D changes by 0.3 percent from level 1 to level 2. c_L changes by 5 percent.
+
 ## T16: smoke run of a 3-D channel with a subgrid model (S5)
 
 **Setup.** The case `flow_channel3d` is a `tetra` box 3 by 1 by 1.5, periodic in x and z, with walls at y = 0 and y = 1 (markers 3 and 4). It has 4 layers on each wall with the first height 0.006 on the finest level and growth 1.3. The hierarchy has 3 levels (1 003, 6 428 and 45 511 vertices). The viscosity is 1/3000, so the bulk Reynolds number is 3 000. The start is the laminar profile 6 y (1 - y) with a smooth perturbation of the three components, 20 % of the bulk velocity. The time step is 0.02. The run has 1 000 steps (20 time units).
@@ -433,6 +445,7 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 13. **Which tables the stopping change reaches (found in v0.0.65).** The stop at 1e-6 matters for c_L of the cylinder (1 % to 6 %). It does not matter for the global functionals of T14 (2e-5 or less, drag of the sphere 6e-5) or for the Poiseuille cases (2 % of the discretization error at most). T18 to T20 do not march in time. The tolerance ladder of `dfg_run` and `steady_case` shows the effect in one run.
 14. **Smoke run of the channel (S5, v0.0.65).** The channel `flow_channel3d` with layers runs 1 000 steps on the levels 1 and 2 with and without the Smagorinsky model. The energy is bounded, no value is NaN, the bulk velocity holds. A control that adds to the force in each step makes the bulk velocity swing with a period of about 10 steps and no decay. A proportional control does not.
 15. **The sphere on 4 levels (v0.0.66).** The orders of the kinetic energy and the drag are 1.8 to 1.9 on the last three of four levels, for the fixed and for the projected sphere. The orders of 1.4 to 1.5 on three levels came from the coarse levels. The fixed sphere converges to a drag that is 2.5 % below that of the projected sphere, because its polyhedron keeps 96.6 % of the volume. The mean pressure at the inlet does not converge on these four levels, and the cause is open.
+16. **Polygon bodies on the GPU (v0.0.67).** The flow solver runs on the meshes of a NACA 0012 airfoil with a hierarchy of 3 levels. The GPU and the CPU agree to 3e-11 (T22). The boundary layers on such a body are not available yet.
 
 ## Reproduce
 

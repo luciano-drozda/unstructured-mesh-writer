@@ -1,0 +1,14 @@
+mesh_type: triangle
+box_length: [2.2, 0.41]
+periodic: [false, false]
+obstacles:
+  - shape: naca4
+    code: "0012"
+    chord: 0.2
+    angle_of_attack: 5.0
+    center: [0.45, 0.205]
+mesh_options:
+  mesh_size: 0.12
+  mesh_size_obstacle: 0.02
+hierarchy:
+  levels: 3
