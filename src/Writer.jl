@@ -80,7 +80,11 @@ structured types.
 
 An obstacle record has the keys shape, center, and one more key.
     triangle: shape circle with radius, or shape rectangle with
-              half_extents (2 entries).
+              half_extents (2 entries). Three more shapes give a body
+              with a polygon outline: polygon with points (and an
+              optional transform), naca4 with code and chord, and
+              ellipse with radii. See the README, section "Bodies with
+              a polygon outline".
     tetra:    shape sphere with radius, or shape box with
               half_extents (3 entries).
 An obstacle that crosses or touches the box is an error. Two obstacles
@@ -246,7 +250,7 @@ _diff_modes() = ("adjoint", "tangent")
 _gpu_backends() = ("cuda", "amdgpu", "metal", "jacc")
 
 # The obstacle shapes that each dimension accepts.
-_obstacle_shapes_2d() = ("circle", "rectangle")
+_obstacle_shapes_2d() = ("circle", "rectangle", "polygon", "naca4", "ellipse")
 _obstacle_shapes_3d() = ("sphere", "box")
 
 # The vertex pairs of the edges of one triangle and of one tetrahedron,
@@ -1036,6 +1040,7 @@ end
 # ── 2-D Delaunay kernels ──────────────────────────────────────────────
 
 # size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy,
+#                      polyStart, polyX, polyY,
 #                      nObs, stepL, stepH, hMax, hObs, grading, h)
 #
 # Compute the target size at each query point. The target size is hObs
@@ -1045,11 +1050,15 @@ end
 # px: x coordinate of each query point
 # py: y coordinate of each query point
 # n: number of query points
-# obsKind: length-nObs array. 1 means circle. 2 means rectangle.
-# obsCx: x coordinate of each obstacle center
-# obsCy: y coordinate of each obstacle center
-# obsHx: radius of a circle, or half the x extent of a rectangle
-# obsHy: radius of a circle, or half the y extent of a rectangle
+# obsKind: length-nObs array. 1 means circle. 2 means rectangle. 3 means polygon.
+# obsCx: x coordinate of each obstacle center (a point inside a polygon)
+# obsCy: y coordinate of each obstacle center (a point inside a polygon)
+# obsHx: radius of a circle, or half the x extent of a rectangle (0 for a polygon)
+# obsHy: radius of a circle, or half the y extent of a rectangle (0 for a polygon)
+# polyStart: length nObs+1. Obstacle k has its polygon points in polyX and
+#   polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
@@ -1057,7 +1066,7 @@ end
 # hObs: target size on obstacle boundaries and on the step
 # grading: growth of the target size per unit of distance
 # h: length-n output array
-function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, hMax, hObs, grading, h)
+function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, hMax, hObs, grading, h)
     for i = 1:n
         x = px[i]
         y = py[i]
@@ -1073,6 +1082,19 @@ function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nO
                 ox = max(qx, 0.0)
                 oy = max(qy, 0.0)
                 dk = abs(sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0))
+            end
+            if obsKind[k] == 3
+                # Distance to the closed polygon: the minimum over its segments.
+                dk = 1.0e30
+                for sg = polyStart[k]:polyStart[k + 1] - 2
+                    ex = polyX[sg + 1] - polyX[sg]
+                    ey = polyY[sg + 1] - polyY[sg]
+                    t = ((x - polyX[sg]) * ex + (y - polyY[sg]) * ey) / max(ex * ex + ey * ey, 1.0e-300)
+                    t = max(0.0, min(1.0, t))
+                    fx = x - polyX[sg] - t * ex
+                    fy = y - polyY[sg] - t * ey
+                    dk = min(dk, sqrt(fx * fx + fy * fy))
+                end
             end
             d = min(d, dk)
         end
@@ -1322,12 +1344,16 @@ function segment_encroach_2d_kernel(segV, vx, vy, ids, tx, ty, nIds, flag)
     return nothing
 end
 
-# segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, ids, nIds, sx, sy)
+# segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx,
+#                               apexList, nApex, ids, nIds, sx, sy)
 #
 # Compute the split point of each listed segment. A straight segment
 # splits at its midpoint. A segment of a circle splits at its midpoint
 # moved onto the circle. The refined boundary then stays an inscribed
-# polygon.
+# polygon. A straight segment with an acute apex at one end splits at a
+# power of two from the apex. The power is the one nearest to half the
+# length. The two sides of an acute tip then get points on the same
+# concentric circles, and the refinement near the tip ends.
 #
 # segV: segment-to-vertex array with 2 columns
 # segCurve: for each segment, 0 if the segment is straight, or the
@@ -1337,11 +1363,13 @@ end
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of each circle
+# apexList: vertex numbers of the acute tips of the input
+# nApex: number of entries in apexList
 # ids: list of segment numbers
 # nIds: number of entries in ids
 # sx: output array for the x coordinate of the split point
 # sy: output array for the y coordinate of the split point
-function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, ids, nIds, sx, sy)
+function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, apexList, nApex, ids, nIds, sx, sy)
     for k = 1:nIds
         s = ids[k]
         a = segV[s, 1]
@@ -1362,12 +1390,42 @@ function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obs
             sx[k] = cx + dx * scale
             sy[k] = cy + dy * scale
         end
+        if curve == 0
+            # Find out whether an end of the segment is an acute tip. The loop carries a value.
+            apexSide = 0
+            for q = 1:nApex
+                if apexList[q] == a
+                    apexSide = 1
+                end
+                if apexList[q] == b
+                    apexSide = 2
+                end
+            end
+            if apexSide > 0
+                ox = vx[a]
+                oy = vy[a]
+                ex = vx[b] - vx[a]
+                ey = vy[b] - vy[a]
+                if apexSide == 2
+                    ox = vx[b]
+                    oy = vy[b]
+                    ex = vx[a] - vx[b]
+                    ey = vy[a] - vy[b]
+                end
+                len = sqrt(ex * ex + ey * ey)
+                # The power of two nearest to half the length, on a logarithmic scale.
+                d = exp(0.6931471805599453 * floor(log(0.5 * len) / 0.6931471805599453 + 0.5))
+                sx[k] = ox + ex * d / len
+                sy[k] = oy + ey * d / len
+            end
+        end
     end
     return nothing
 end
 
 # point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx,
-#                                obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+#                                obsCy, obsHx, obsHy, polyStart, polyX,
+#                                polyY, nObs, stepL, stepH, ptMk)
 #
 # Set the marker of each vertex from its coordinates. The markers are
 # 1 bottom, 2 right, 3 top, 4 left, 5 step floor and 6 step face.
@@ -1381,16 +1439,20 @@ end
 # Lx: box length along x
 # Ly: box length along y
 # tol: distance below which a vertex lies on a boundary
-# obsKind: 1 means circle. 2 means rectangle.
+# obsKind: 1 means circle. 2 means rectangle. 3 means polygon.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
+# polyStart: length nObs+1. The polygon of obstacle k has its points in
+#   polyX and polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
 # ptMk: length-n output array
-function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, ptMk)
     for v = 1:n
         x = pts[v, 1]
         y = pts[v, 2]
@@ -1404,6 +1466,19 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
             val = abs(sqrt(dx * dx + dy * dy) - obsHx[i])
             if obsKind[i] == 2
                 val = abs(max(abs(dx) - obsHx[i], abs(dy) - obsHy[i]))
+            end
+            if obsKind[i] == 3
+                # Distance to the closed polygon: the minimum over its segments.
+                val = 1.0e30
+                for sg = polyStart[i]:polyStart[i + 1] - 2
+                    ex = polyX[sg + 1] - polyX[sg]
+                    ey = polyY[sg + 1] - polyY[sg]
+                    t = ((x - polyX[sg]) * ex + (y - polyY[sg]) * ey) / max(ex * ex + ey * ey, 1.0e-300)
+                    t = max(0.0, min(1.0, t))
+                    fx = x - polyX[sg] - t * ex
+                    fy = y - polyY[sg] - t * ey
+                    val = min(val, sqrt(fx * fx + fy * fy))
+                end
             end
             if val < tol
                 mk = 9 + i
@@ -1437,7 +1512,8 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
 end
 
 # edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol,
-#                               obsKind, obsCx, obsCy, obsHx, obsHy, nObs,
+#                               obsKind, obsCx, obsCy, obsHx, obsHy,
+#                               polyStart, polyX, polyY, nObs,
 #                               stepL, stepH, edgeMk)
 #
 # Set the marker of each boundary edge. An edge gets the marker of an
@@ -1452,16 +1528,20 @@ end
 # Lx: box length along x
 # Ly: box length along y
 # tol: distance below which a vertex lies on a boundary
-# obsKind: 1 means circle. 2 means rectangle.
+# obsKind: 1 means circle. 2 means rectangle. 3 means polygon.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
+# polyStart: length nObs+1. The polygon of obstacle k has its points in
+#   polyX and polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
 # edgeMk: length-nEdges output array
-function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
+function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, edgeMk)
     for e = 1:nEdges
         u = edges[e, 1]
         w = edges[e, 2]
@@ -1483,6 +1563,24 @@ function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, o
                 if obsKind[i] == 2
                     valU = abs(max(abs(dxu) - obsHx[i], abs(dyu) - obsHy[i]))
                     valW = abs(max(abs(dxw) - obsHx[i], abs(dyw) - obsHy[i]))
+                end
+                if obsKind[i] == 3
+                    # Distance of both end vertices to the closed polygon.
+                    valU = 1.0e30
+                    valW = 1.0e30
+                    for sg = polyStart[i]:polyStart[i + 1] - 2
+                        ex = polyX[sg + 1] - polyX[sg]
+                        ey = polyY[sg + 1] - polyY[sg]
+                        den = max(ex * ex + ey * ey, 1.0e-300)
+                        tu = max(0.0, min(1.0, ((xu - polyX[sg]) * ex + (yu - polyY[sg]) * ey) / den))
+                        tw = max(0.0, min(1.0, ((xw - polyX[sg]) * ex + (yw - polyY[sg]) * ey) / den))
+                        fxu = xu - polyX[sg] - tu * ex
+                        fyu = yu - polyY[sg] - tu * ey
+                        fxw = xw - polyX[sg] - tw * ex
+                        fyw = yw - polyY[sg] - tw * ey
+                        valU = min(valU, sqrt(fxu * fxu + fyu * fyu))
+                        valW = min(valW, sqrt(fxw * fxw + fyw * fyw))
+                    end
                 end
                 # Both end vertices must lie on the obstacle.
                 if max(valU, valW) < tol
@@ -3608,6 +3706,10 @@ function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
         obsCy = Ref{Vector{Float64}}(Float64[]),
         obsHx = Ref{Vector{Float64}}(Float64[]),
         obsHy = Ref{Vector{Float64}}(Float64[]),
+        polyStart = Ref{Vector{Int}}(Int[1]),
+        polyX = Ref{Vector{Float64}}(Float64[]),
+        polyY = Ref{Vector{Float64}}(Float64[]),
+        apexList = Ref{Vector{Int}}(Int[]),
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
@@ -4022,16 +4124,45 @@ end
 function _bad_cells2!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccx, M.ccy, M.ccR)
     size_field_2d_kernel(M.ccx, M.ccy, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsHx[], M.obsHy[],
-                         M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+                         M.polyStart[], M.polyX[], M.polyY[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
     cell_quality_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
+    hasApex = !isempty(M.apexList[])
     for k in 1:n
         if M.ratio[k] > M.ratioBound[] || M.sizeRatio[k] > 1.0
+            # A cell at an acute tip can have a bad ratio that no refinement removes.
+            # It stays when only its ratio is bad and its shortest edge joins the two sides of the tip.
+            if hasApex && M.sizeRatio[k] <= 1.0 && _tip_cell2(M, M.wCell[k])
+                continue
+            end
             nBad += 1
             push && _qpush!(M.qB, M.wCell[k])
         end
     end
     return nBad
+end
+
+# Return true when the shortest edge of cell c joins two vertices at equal
+# distance from a tip. The angle at the tip must be below 60 degrees.
+# Refinement cannot improve such a cell.
+function _tip_cell2(M::NamedTuple, c::Int)
+    bestL = Inf; u = 0; w = 0
+    for (i, j) in ((1, 2), (2, 3), (3, 1))
+        a = M.cellV[][c, i]; b = M.cellV[][c, j]
+        len = hypot(M.vx[a] - M.vx[b], M.vy[a] - M.vy[b])
+        if len < bestL
+            bestL = len; u = a; w = b
+        end
+    end
+    for t in M.apexList[]
+        du = hypot(M.vx[u] - M.vx[t], M.vy[u] - M.vy[t])
+        dw = hypot(M.vx[w] - M.vx[t], M.vy[w] - M.vy[t])
+        (u == t || w == t) && continue
+        abs(du - dw) <= 1.0e-6 * max(du, dw) || continue
+        c1 = ((M.vx[u] - M.vx[t]) * (M.vx[w] - M.vx[t]) + (M.vy[u] - M.vy[t]) * (M.vy[w] - M.vy[t])) / (du * dw)
+        c1 > cos(pi / 3.0) && return true
+    end
+    return false
 end
 
 # ── Segments ─────────────────────────────────────────────────────────────
@@ -4128,7 +4259,7 @@ function _process_segment2!(M::NamedTuple, item::Int)
     # Compute the split point of segment s, and of its mate when it has one.
     _ws2!(M, 2)
     M.wSeg[1] = s
-    segment_split_point_2d_kernel(M.segV[], M.segCurve, M.vx, M.vy, M.obsCx[], M.obsCy[], M.obsHx[], M.wSeg, 1, M.wTx, M.wTy)
+    segment_split_point_2d_kernel(M.segV[], M.segCurve, M.vx, M.vy, M.obsCx[], M.obsCy[], M.obsHx[], M.apexList[], length(M.apexList[]), M.wSeg, 1, M.wTx, M.wTy)
     px = M.wTx[1]
     py = M.wTy[1]
     m = M.segMate[s]
@@ -4362,6 +4493,296 @@ function _resolve_mesh_options2(raw)
             minAngle = minAngle, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices))
 end
 
+# ── Polygon bodies in 2-D ───────────────────────────────────────────────
+#
+# A body of shape polygon, naca4 or ellipse is a closed polygon. The
+# driver builds its outline from the config. The outline runs
+# counterclockwise and does not repeat its first point. The mesher gets
+# the outline after a split of each edge into equal pieces that are not
+# longer than mesh_size_obstacle.
+
+_polygon_shapes_2d() = ("polygon", "naca4", "ellipse")
+
+# Return the twice signed area of the polygon with the points px and py.
+function _polygon_area2x(px::Vector{Float64}, py::Vector{Float64})
+    n = length(px)
+    a = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        a += px[i] * py[j] - px[j] * py[i]
+    end
+    return a
+end
+
+# Return true when the segments a-b and c-d have a point in common.
+function _segments_touch2(ax, ay, bx, by, cx, cy, dx, dy)
+    o(px, py, qx, qy, rx, ry) = (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    o1 = o(ax, ay, bx, by, cx, cy); o2 = o(ax, ay, bx, by, dx, dy)
+    o3 = o(cx, cy, dx, dy, ax, ay); o4 = o(cx, cy, dx, dy, bx, by)
+    scale = max(abs(ax) + abs(bx) + abs(cx) + abs(dx), 1.0e-300)
+    tiny = 1.0e-12 * scale * scale
+    if ((o1 > tiny && o2 < -tiny) || (o1 < -tiny && o2 > tiny)) && ((o3 > tiny && o4 < -tiny) || (o3 < -tiny && o4 > tiny))
+        return true
+    end
+    onseg(px, py, qx, qy, rx, ry) = min(px, qx) - 1.0e-12 * scale <= rx <= max(px, qx) + 1.0e-12 * scale &&
+                                    min(py, qy) - 1.0e-12 * scale <= ry <= max(py, qy) + 1.0e-12 * scale
+    (abs(o1) <= tiny && onseg(ax, ay, bx, by, cx, cy)) && return true
+    (abs(o2) <= tiny && onseg(ax, ay, bx, by, dx, dy)) && return true
+    (abs(o3) <= tiny && onseg(cx, cy, dx, dy, ax, ay)) && return true
+    (abs(o4) <= tiny && onseg(cx, cy, dx, dy, bx, by)) && return true
+    return false
+end
+
+# Return the outline of a NACA 4-digit airfoil with the chord 1, with the
+# leading edge at x = 0. The outline starts at the trailing edge. It goes
+# along the upper side to the leading edge, then along the lower side. nHalf is
+# the number of points on each side. A sharp edge closes the section at x = 1.
+# A blunt edge keeps a flat base. The points follow a cosine spacing.
+function _naca4_unit_outline(code::AbstractString, nHalf::Int, sharp::Bool)
+    mc = parse(Int, code[1:1]) / 100.0
+    pc = parse(Int, code[2:2]) / 10.0
+    tc = parse(Int, code[3:4]) / 100.0
+    a4 = sharp ? -0.1036 : -0.1015
+    xs = [0.5 * (1.0 - cos(pi * i / nHalf)) for i in 0:nHalf]
+    up = Tuple{Float64,Float64}[]
+    lo = Tuple{Float64,Float64}[]
+    for x in xs
+        yt = 5.0 * tc * (0.2969 * sqrt(x) - 0.1260 * x - 0.3516 * x^2 + 0.2843 * x^3 + a4 * x^4)
+        yc = 0.0
+        dyc = 0.0
+        if mc > 0 && pc > 0
+            if x < pc
+                yc = mc / pc^2 * (2.0 * pc * x - x^2)
+                dyc = 2.0 * mc / pc^2 * (pc - x)
+            else
+                yc = mc / (1.0 - pc)^2 * ((1.0 - 2.0 * pc) + 2.0 * pc * x - x^2)
+                dyc = 2.0 * mc / (1.0 - pc)^2 * (pc - x)
+            end
+        end
+        th = atan(dyc)
+        push!(up, (x - yt * sin(th), yc + yt * cos(th)))
+        push!(lo, (x + yt * sin(th), yc - yt * cos(th)))
+    end
+    # From the trailing edge to the leading edge on the upper side, then
+    # from the leading edge to the trailing edge on the lower side.
+    outline = vcat(reverse(up), lo[2:end])
+    if sharp
+        # The two trailing-edge points are the same point.
+        pop!(outline)
+    end
+    return outline
+end
+
+# Return the largest distance from the polygon to the exact curve of a
+# naca4 or ellipse body. The function measures the distance at the middle
+# of each polygon edge. The exact curve is a polyline with 20 times more
+# points. A polygon body has no exact curve, so the function returns 0.
+#
+# obs: the obstacle record from the config
+# idx: the obstacle number, for the error messages
+# px, py: the polygon of the body
+# hObs: the target size on the body
+function _curve_error2(obs, idx::Int, px::Vector{Float64}, py::Vector{Float64}, hObs::Float64)
+    obs["shape"] in ("naca4", "ellipse") || return 0.0
+    dx, dy = _obstacle_outline2(obs, idx, hObs / 20.0)
+    nd = length(dx)
+    n = length(px)
+    worst = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        mx = 0.5 * (px[i] + px[j]); my = 0.5 * (py[i] + py[j])
+        best = Inf
+        for k in 1:nd
+            l = k == nd ? 1 : k + 1
+            ex = dx[l] - dx[k]; ey = dy[l] - dy[k]
+            len2 = ex * ex + ey * ey
+            t = len2 > 0 ? clamp(((mx - dx[k]) * ex + (my - dy[k]) * ey) / len2, 0.0, 1.0) : 0.0
+            best = min(best, hypot(mx - dx[k] - t * ex, my - dy[k] - t * ey))
+        end
+        worst = max(worst, best)
+    end
+    return worst
+end
+
+# Return the outline (two vectors) of obstacle idx, for a body of shape
+# polygon, naca4 or ellipse. The points are in the box frame. The outline
+# runs counterclockwise. The function raises an error that names the
+# obstacle. The faults are a bad field, a polygon that is not simple, and a
+# polygon with no area. The size hObs sets the points of a curved shape.
+function _obstacle_outline2(obs, idx::Int, hObs::Float64)
+    shape = obs["shape"]
+    px = Float64[]; py = Float64[]
+    num(key) = begin
+        v = get(obs, key, nothing)
+        (v isa Real && isfinite(v)) || error("obstacle $idx: '$key' must be a number")
+        Float64(v)
+    end
+    if shape == "polygon"
+        pts = get(obs, "points", nothing)
+        (pts isa AbstractVector && length(pts) >= 3) || error("obstacle $idx: 'points' must be a list of at least 3 points")
+        for q in pts
+            (q isa AbstractVector && length(q) == 2 && all(v -> v isa Real && isfinite(v), q)) ||
+                error("obstacle $idx: each entry of 'points' must have 2 finite numbers")
+            push!(px, Float64(q[1])); push!(py, Float64(q[2]))
+        end
+        tr = get(obs, "transform", nothing)
+        if tr !== nothing
+            sc = Float64(get(tr, "scale", 1.0))
+            sc > 0 || error("obstacle $idx: transform 'scale' must be positive")
+            ang = deg2rad(Float64(get(tr, "rotate", 0.0)))
+            tx, ty = Float64.(get(tr, "translate", [0.0, 0.0]))
+            for i in eachindex(px)
+                x = sc * px[i]; y = sc * py[i]
+                px[i] = tx + cos(ang) * x - sin(ang) * y
+                py[i] = ty + sin(ang) * x + cos(ang) * y
+            end
+        end
+    else
+        c = get(obs, "center", nothing)
+        (c === nothing || length(c) != 2) && error("obstacle $idx: 'center' must have 2 entries")
+        cx, cy = Float64.(c)
+        if shape == "naca4"
+            code = get(obs, "code", nothing)
+            code isa Integer && (code = lpad(string(code), 4, '0'))
+            (code isa AbstractString && occursin(r"^[0-9]{4}$", code)) || error("obstacle $idx: 'code' must be 4 digits, for example \"0012\"")
+            chord = num("chord")
+            chord > 0 || error("obstacle $idx: 'chord' must be positive")
+            ang = deg2rad(Float64(get(obs, "angle_of_attack", 0.0)))
+            te = get(obs, "trailing_edge", "sharp")
+            te in ("sharp", "blunt") || error("obstacle $idx: 'trailing_edge' must be 'sharp' or 'blunt'")
+            nHalf = max(20, ceil(Int, 0.7 * chord / hObs))
+            out = _naca4_unit_outline(code, nHalf, te == "sharp")
+            for (x, y) in out
+                # The reference point is the quarter chord. A positive angle turns the nose up.
+                u = (x - 0.25) * chord; w = y * chord
+                push!(px, cx + cos(ang) * u + sin(ang) * w)
+                push!(py, cy - sin(ang) * u + cos(ang) * w)
+            end
+        else
+            r = get(obs, "radii", nothing)
+            (r isa AbstractVector && length(r) == 2 && all(v -> v isa Real && v > 0, r)) || error("obstacle $idx: 'radii' must have 2 positive entries")
+            a, b = Float64.(r)
+            ang = deg2rad(Float64(get(obs, "angle", 0.0)))
+            perim = pi * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b)))
+            n = max(16, ceil(Int, perim / hObs))
+            for i in 0:n - 1
+                th = 2.0 * pi * i / n
+                u = a * cos(th); w = b * sin(th)
+                push!(px, cx + cos(ang) * u - sin(ang) * w)
+                push!(py, cy + sin(ang) * u + cos(ang) * w)
+            end
+        end
+    end
+    # Drop a repeated closing point and consecutive duplicates.
+    scale = max(maximum(px) - minimum(px), maximum(py) - minimum(py), 1.0e-300)
+    keep = trues(length(px))
+    for i in eachindex(px)
+        j = i == length(px) ? 1 : i + 1
+        hypot(px[j] - px[i], py[j] - py[i]) <= 1.0e-12 * scale && (keep[i] = false)
+    end
+    px = px[keep]; py = py[keep]
+    length(px) >= 3 || error("obstacle $idx: the polygon has fewer than 3 different points")
+    # A simple polygon has no two edges in common point, except the neighbors at their shared end.
+    n = length(px)
+    for i in 1:n, j in (i + 1):n
+        (j == i + 1 || (i == 1 && j == n)) && continue
+        i2 = i == n ? 1 : i + 1; j2 = j == n ? 1 : j + 1
+        if _segments_touch2(px[i], py[i], px[i2], py[i2], px[j], py[j], px[j2], py[j2])
+            error("obstacle $idx: the polygon is not simple. The edges $i and $j touch or cross")
+        end
+    end
+    a2 = _polygon_area2x(px, py)
+    abs(a2) <= 1.0e-12 * scale^2 && error("obstacle $idx: the polygon has no area")
+    if a2 < 0
+        reverse!(px); reverse!(py)
+    end
+    return px, py
+end
+
+# Return the polygon with each edge split into pieces that are not
+# longer than h. The first point is repeated at the end. The caller gets
+# the vectors that the mesher takes as polyX and polyY of one obstacle.
+# An edge is split into equal pieces. A tip is a vertex with an interior
+# angle below 60 degrees. The two edges at a tip get pieces of one length,
+# measured from the tip. The mesher can fail when the pieces at a small
+# angle differ. The last piece of such an edge takes the remainder.
+function _presplit_polygon2(px::Vector{Float64}, py::Vector{Float64}, h::Float64)
+    n = length(px)
+    len = zeros(Float64, n)
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        len[i] = hypot(px[j] - px[i], py[j] - py[i])
+    end
+    # tipLen[v] is the common piece length at vertex v, or 0 when v is not a tip.
+    tipLen = zeros(Float64, n)
+    for v in 1:n
+        a = v == 1 ? n : v - 1
+        b = v == n ? 1 : v + 1
+        e1x = px[a] - px[v]; e1y = py[a] - py[v]
+        e2x = px[b] - px[v]; e2y = py[b] - py[v]
+        c = (e1x * e2x + e1y * e2y) / max(len[a] * len[v], 1.0e-300)
+        angle = acos(max(-1.0, min(1.0, c)))
+        # The interior angle is the smaller one for a convex vertex. A reflex vertex has an angle above 180 degrees.
+        cross = e2x * e1y - e2y * e1x
+        interior = cross > 0 ? angle : 2.0 * pi - angle
+        if interior < pi / 3.0
+            tipLen[v] = min(len[a] / ceil(Int, len[a] / h - 1.0e-9), len[v] / ceil(Int, len[v] / h - 1.0e-9))
+        end
+    end
+    ox = Float64[]; oy = Float64[]
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        L = len[i]
+        ts = Float64[]
+        if tipLen[i] > 0
+            s = tipLen[i]
+            m = max(1, floor(Int, L / s + 1.0e-9))
+            ts = [k * s / L for k in 0:m - 1]
+        elseif tipLen[j] > 0
+            s = tipLen[j]
+            m = max(1, floor(Int, L / s + 1.0e-9))
+            ts = vcat(0.0, [1.0 - k * s / L for k in m - 1:-1:1])
+        else
+            m = max(1, ceil(Int, L / h - 1.0e-9))
+            ts = [k / m for k in 0:m - 1]
+        end
+        for t in ts
+            push!(ox, px[i] + t * (px[j] - px[i]))
+            push!(oy, py[i] + t * (py[j] - py[i]))
+        end
+    end
+    push!(ox, ox[1]); push!(oy, oy[1])
+    return ox, oy
+end
+
+# Return a point inside the polygon. The point lies in the middle of the
+# longest part of a horizontal line that is inside the polygon.
+function _polygon_interior_point2(px::Vector{Float64}, py::Vector{Float64})
+    n = length(px)
+    ymin = minimum(py); ymax = maximum(py)
+    best = (0.0, 0.0); bestLen = -1.0
+    for f in (0.5, 0.37, 0.63, 0.23, 0.77, 0.11, 0.89)
+        y0 = ymin + f * (ymax - ymin)
+        xs = Float64[]
+        for i in 1:n
+            j = i == n ? 1 : i + 1
+            ya = py[i]; yb = py[j]
+            ((ya <= y0) != (yb <= y0)) || continue
+            push!(xs, px[i] + (y0 - ya) / (yb - ya) * (px[j] - px[i]))
+        end
+        sort!(xs)
+        for k in 1:2:length(xs) - 1
+            len = xs[k + 1] - xs[k]
+            if len > bestLen
+                bestLen = len
+                best = (0.5 * (xs[k] + xs[k + 1]), y0)
+            end
+        end
+    end
+    bestLen > 0 || error("internal error: no interior point found for a polygon")
+    return best
+end
+
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
@@ -4375,6 +4796,15 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
         if !(shape in _obstacle_shapes_2d())
             error("obstacle $idx: shape must be one of $(_obstacle_shapes_2d()) for a 2-D mesh, got '$shape'")
         end
+        local c, half
+        if shape in _polygon_shapes_2d()
+            px, py = _obstacle_outline2(obs, idx, hObs)
+            lo0 = [minimum(px), minimum(py)]; hi0 = [maximum(px), maximum(py)]
+            c = 0.5 .* (lo0 .+ hi0); half = 0.5 .* (hi0 .- lo0)
+            # The shortest edge of the outline shows a feature that is smaller than the mesh size.
+            minEdge = minimum(hypot(px[i == length(px) ? 1 : i + 1] - px[i], py[i == length(px) ? 1 : i + 1] - py[i]) for i in eachindex(px))
+            minEdge < 0.25 * hObs && _log(logBuf, "  [warn] obstacle $idx: the shortest edge of the polygon is smaller than a quarter of mesh_size_obstacle")
+        else
         c = get(obs, "center", nothing)
         (c === nothing || length(c) != 2) && error("obstacle $idx: 'center' must have 2 entries")
         c = Float64.(c)
@@ -4386,6 +4816,7 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             he = get(obs, "half_extents", nothing)
             (he === nothing || length(he) != 2 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 2 positive entries")
             half = Float64.(he)
+        end
         end
         for d in 1:2
             if c[d] - half[d] <= 0 || c[d] + half[d] >= box[d]
@@ -4420,7 +4851,14 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
 end
 
 # Build the record of one obstacle for the HDF5 file.
-function _obstacle_record2(obs, marker::Int)
+function _obstacle_record2(obs, marker::Int, hObs::Float64 = 0.0, idx::Int = 0)
+    if obs["shape"] in _polygon_shapes_2d()
+        px, py = _obstacle_outline2(obs, idx, hObs)
+        lo0 = (minimum(px), minimum(py)); hi0 = (maximum(px), maximum(py))
+        return (shape=obs["shape"], center=(0.5 * (lo0[1] + hi0[1]), 0.5 * (lo0[2] + hi0[2])),
+                half_extents=(0.5 * (hi0[1] - lo0[1]), 0.5 * (hi0[2] - lo0[2])), marker=marker, outline=(x=px, y=py),
+                curve_error=_curve_error2(obs, idx, px, py, hObs))
+    end
     center = Tuple(Float64.(obs["center"]))
     if obs["shape"] == "circle"
         return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
@@ -4459,7 +4897,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
                              obsHx::Vector{Float64}, obsHy::Vector{Float64},
                              hMax::Float64, hObs::Float64, grading::Float64,
                              minAngle::Float64, sweeps::Int, maxVertices::Int,
-                             stepL::Float64 = 0.0, stepH::Float64 = 0.0)
+                             stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                             polyStart::Vector{Int} = ones(Int, length(obsKind) + 1),
+                             polyX::Vector{Float64} = Float64[], polyY::Vector{Float64} = Float64[])
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (perX || perY) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -4482,6 +4922,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     for k in 1:nObs
         if obsKind[k] == 1
             nPer[k] = max(8, ceil(Int, 2.0 * pi * obsHx[k] / hObsUsed))
+        elseif obsKind[k] == 3
+            # The caller gives the polygon points already split. The first point is repeated at the end.
+            nPer[k] = polyStart[k + 1] - polyStart[k] - 1
         else
             mxs[k] = max(1, ceil(Int, 2.0 * obsHx[k] / hObsUsed))
             mys[k] = max(1, ceil(Int, 2.0 * obsHy[k] / hObsUsed))
@@ -4512,6 +4955,11 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     for k in 1:nObs
         if obsKind[k] == 1
             circle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], nPer[k], offset, bx, by)
+        elseif obsKind[k] == 3
+            for i in 1:nPer[k]
+                bx[offset + i] = polyX[polyStart[k] + i - 1]
+                by[offset + i] = polyY[polyStart[k] + i - 1]
+            end
         else
             rectangle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], obsHy[k], mxs[k], mys[k], offset, bx, by)
         end
@@ -4521,6 +4969,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     # ---- Start the mesher with the bounding triangle.
     M = _new_mesher2(max(1024, 8 * nBnd), max(2048, 16 * nBnd), max(256, 4 * nBnd), maxVertices)
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsHx[] = obsHx; M.obsHy[] = obsHy
+    M.polyStart[] = polyStart; M.polyX[] = polyX; M.polyY[] = polyY
     M.nObs[] = nObs
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading
     M.stepL[] = stepL; M.stepH[] = stepH
@@ -4567,14 +5016,31 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
         end
     end
     base = nBox
+    apex = Int[]
     for k in 1:nObs
         for i in 1:nPer[k]
             a = 3 + base + i
             b = 3 + base + (i == nPer[k] ? 1 : i + 1)
             _add_segment2!(M, a, b, obsKind[k] == 1 ? k : 0, 0)
+            if obsKind[k] == 3
+                # A vertex of a polygon with an interior angle below 60 degrees is an acute tip.
+                ia = i == 1 ? nPer[k] : i - 1
+                pa = (bx[base + ia], by[base + ia]); pv = (bx[base + i], by[base + i])
+                pb = (bx[base + (i == nPer[k] ? 1 : i + 1)], by[base + (i == nPer[k] ? 1 : i + 1)])
+                e1 = (pa[1] - pv[1], pa[2] - pv[2]); e2 = (pb[1] - pv[1], pb[2] - pv[2])
+                n1 = hypot(e1...); n2 = hypot(e2...)
+                if n1 > 0 && n2 > 0
+                    cosang = (e1[1] * e2[1] + e1[2] * e2[2]) / (n1 * n2)
+                    cr = e2[1] * e1[2] - e2[2] * e1[1]
+                    ang = acos(max(-1.0, min(1.0, cosang)))
+                    interior = cr > 0 ? ang : 2.0 * pi - ang
+                    interior < pi / 3.0 - 1.0e-9 && push!(apex, a)
+                end
+            end
         end
         base += nPer[k]
     end
+    M.apexList[] = apex
 
     # ---- Make every segment an edge of the mesh. Remove encroachment.
     for s in 1:M.nS[]
@@ -4633,7 +5099,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     end
     tol = 1.0e-9 * max(Lx, Ly)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, ptMk)
 
     # ---- Smooth the interior vertices with Jacobi sweeps. A sweep stays
     # only when no cell flips and the worst radius-edge ratio does not grow.
@@ -4673,7 +5139,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
 
     # ---- Edge markers.
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, edgeMk)
 
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = sweepsDone)
@@ -7482,9 +7948,9 @@ function _gridsplit_step(pts::Matrix{Float64}, cells0::Matrix{Int}, px::Vector{F
     noKind = zeros(Int, 0)
     noVal = zeros(Float64, 0)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, stepL, stepH, edgeMk)
 
     return _builder_result(pts2, cells, ptMk, edgeMk, edges, c2e, NamedTuple[],
                            cfg["box_length"], nothing, :given, (), (length = stepL, height = stepH))
@@ -7536,9 +8002,9 @@ function _build_equilateral(logBuf::IOBuffer, cfg::Dict)
     noKind = zeros(Int, 0)
     noVal = zeros(Float64, 0)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, edgeMk)
 
     return _builder_result(pts, cells0, ptMk, edgeMk, edges, c2e, NamedTuple[],
                            cfg["box_length"], nothing, :given, ())
@@ -8016,6 +8482,10 @@ end
 # the reduced domain. The layers fill the space between its boundary and
 # the walls. See the comment at the top of the section on boundary layers.
 function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
+    for (i, obs) in enumerate(cfg["obstacles"])
+        obs["shape"] in _polygon_shapes_2d() &&
+            error("obstacle $(i - 1): boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
+    end
     Lx, Ly = cfg["box_length"]
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
@@ -8156,9 +8626,9 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     stepL = step === nothing ? 0.0 : step.length
     stepH = step === nothing ? 0.0 : step.height
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, nObsT, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, ones(Int, nObsT + 1), Float64[], Float64[], nObsT, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, nObsT, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, ones(Int, nObsT + 1), Float64[], Float64[], nObsT, stepL, stepH, edgeMk)
     worst = _max_ratio2(pts2, cells)
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = infoR.sweepsDone)
@@ -8294,28 +8764,43 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     obsHx = zeros(Float64, nObs)
     obsHy = zeros(Float64, nObs)
     obstacleMeta = NamedTuple[]
+    polyStart = ones(Int, nObs + 1)
+    polyX = Float64[]
+    polyY = Float64[]
     for (i, obs) in enumerate(obstacles)
-        c = Float64.(obs["center"])
-        obsCx[i] = c[1]
-        obsCy[i] = c[2]
-        if obs["shape"] == "circle"
-            obsKind[i] = 1
-            obsHx[i] = Float64(obs["radius"])
-            obsHy[i] = Float64(obs["radius"])
+        if obs["shape"] in _polygon_shapes_2d()
+            # A polygon body: the mesher gets the outline with each edge split into pieces of at most hObs.
+            px, py = _obstacle_outline2(obs, i - 1, hObs)
+            sx, sy = _presplit_polygon2(px, py, hObs)
+            seed = _polygon_interior_point2(px, py)
+            obsKind[i] = 3
+            obsCx[i], obsCy[i] = seed
+            append!(polyX, sx); append!(polyY, sy)
         else
-            obsKind[i] = 2
-            he = Float64.(obs["half_extents"])
-            obsHx[i] = he[1]
-            obsHy[i] = he[2]
+            c = Float64.(obs["center"])
+            obsCx[i] = c[1]
+            obsCy[i] = c[2]
+            if obs["shape"] == "circle"
+                obsKind[i] = 1
+                obsHx[i] = Float64(obs["radius"])
+                obsHy[i] = Float64(obs["radius"])
+            else
+                obsKind[i] = 2
+                he = Float64.(obs["half_extents"])
+                obsHx[i] = he[1]
+                obsHy[i] = he[2]
+            end
         end
-        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1)))
+        polyStart[i + 1] = length(polyX) + 1
+        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), hObs, i - 1))
     end
 
     pts, cells, edges, c2e, ptMk, edgeMk, info = _triangulate_domain2(logBuf,
         Lx, Ly, per[1], per[2], obsKind, obsCx, obsCy, obsHx, obsHy,
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height,
+        polyStart, polyX, polyY)
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
@@ -9886,6 +10371,8 @@ function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64
     for obs in obstacles
         if obs.shape == "circle"
             exact += pi * obs.radius^2
+        elseif obs.shape in _polygon_shapes_2d()
+            exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))
         elseif obs.shape == "sphere"
             exact += 4.0 / 3.0 * pi * obs.radius^3
         else
@@ -10702,6 +11189,11 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                     attrs(og)["radius"] = obs.radius
                 else
                     attrs(og)["half_extents"] = collect(obs.half_extents)
+                end
+                if haskey(obs, :outline)
+                    attrs(og)["points_x"] = collect(Float64, obs.outline.x)
+                    attrs(og)["points_y"] = collect(Float64, obs.outline.y)
+                    attrs(og)["curve_error"] = obs.curve_error
                 end
             end
         end

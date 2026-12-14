@@ -1448,19 +1448,19 @@ let
     pts = [0.0 1.0; 0.5 1.0; 1.0 1.0; 1.0 0.5; 1.0 0.0; 2.0 0.0; 2.0 1.0; 2.0 2.0; 0.0 2.0; 0.5 0.5; 1.5 1.5]
     noKind = zeros(Int, 0); noVal = zeros(Float64, 0)
     mk = zeros(Int32, size(pts, 1))
-    WCore.point_markers_2d_domain_kernel(pts, size(pts, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, 0, 1.0, 1.0, mk)
+    WCore.point_markers_2d_domain_kernel(pts, size(pts, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 1.0, 1.0, mk)
     # The vertex (0,1) has the left marker, not the floor marker.
     # The vertex (1,1) is the reentrant corner. It has the floor marker.
     # The vertex (1,0) is on the bottom. The vertex (2,0) is a bottom corner.
     # The vertex (0,2) is on the top.
     check("step markers 2-D: the point rule", Int.(mk) == [4, 5, 5, 6, 1, 1, 2, 2, 3, 0, 0])
     mk0 = zeros(Int32, size(pts, 1))
-    WCore.point_markers_2d_domain_kernel(pts, size(pts, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, mk0)
+    WCore.point_markers_2d_domain_kernel(pts, size(pts, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, mk0)
     check("step markers 2-D: a length of 0 switches the step off", mk0[2] == 0 && mk0[4] == 0 && mk0[1] == 4)
     edges = [1 2; 2 3; 3 4; 4 5; 1 9; 5 6; 6 7; 10 11]
     isBnd = ones(Int, size(edges, 1))
     ek = zeros(Int32, size(edges, 1))
-    WCore.edge_markers_2d_domain_kernel(pts, edges, isBnd, size(edges, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, 0, 1.0, 1.0, ek)
+    WCore.edge_markers_2d_domain_kernel(pts, edges, isBnd, size(edges, 1), 2.0, 2.0, 1e-9, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 1.0, 1.0, ek)
     check("step markers 2-D: the edge rule", Int.(ek) == [5, 5, 6, 6, 4, 1, 2, 0])
 end
 # Grid-line lookup and renumbering.
@@ -1630,17 +1630,17 @@ let
     px = [0.5, 1.0, 1.4, 3.0, 5.0]; py = [0.2, 0.8, 1.0, 1.9, 0.3]
     h = zeros(5)
     noKind = zeros(Int, 0); noVal = zeros(Float64, 0)
-    WCore.size_field_2d_kernel(px, py, 5, noKind, noVal, noVal, noVal, noVal, 0, 1.5, 0.8, 0.5, 0.1, 0.3, h)
+    WCore.size_field_2d_kernel(px, py, 5, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 1.5, 0.8, 0.5, 0.1, 0.3, h)
     # The distances to the block [0, 1.5] x [0, 0.8] are 0, 0 and 0.2.
     # The last two points are at 1.5 and 3.5 from the face.
     check("size field: the distance to the step block", abs(h[1] - 0.1) < 1e-12 && abs(h[2] - 0.1) < 1e-12 &&
           abs(h[3] - (0.1 + 0.3 * 0.2)) < 1e-12 && abs(h[4] - 0.5) < 1e-12 && abs(h[5] - 0.5) < 1e-12)
     h0 = zeros(5)
-    WCore.size_field_2d_kernel(px, py, 5, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, 0.5, 0.1, 0.3, h0)
+    WCore.size_field_2d_kernel(px, py, 5, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, 0.5, 0.1, 0.3, h0)
     check("size field: a length of 0 switches the step off", all(h0 .== 0.5))
     # A point above the block corner uses the distance to the corner.
     h1 = zeros(1)
-    WCore.size_field_2d_kernel([2.1], [1.4], 1, noKind, noVal, noVal, noVal, noVal, 0, 1.5, 0.8, 0.5, 0.1, 0.1, h1)
+    WCore.size_field_2d_kernel([2.1], [1.4], 1, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 1.5, 0.8, 0.5, 0.1, 0.1, h1)
     check("size field: the distance to the corner of the block", abs(h1[1] - (0.1 + 0.1 * hypot(0.6, 0.6))) < 1e-12)
 end
 # The obstacle check knows the step.
@@ -4309,6 +4309,106 @@ let
     msgP = errmsg(() -> W._check_projected_children([1.0, -1.0], [1.0, 1.0], 2))
     check("projected: the guard names the cell and the cure", msgP !== nothing && occursin("fine cell 2", msgP) && occursin("frozen", msgP))
     check("projected: the guard accepts cells that keep their sign", errmsg(() -> W._check_projected_children([1.0, 2.0], [1.5, 2.5], 3)) === nothing)
+end
+
+println("Polygon bodies (2-D)")
+let
+    polyDir = joinpath(dir, "polygons")
+    mkpath(polyDir)
+    hdr = "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [false, false]\n"
+    opt = "mesh_options:\n  mesh_size: 0.2\n  mesh_size_obstacle: 0.03\n  grading: 0.3\n"
+    # Run a config and return (total area, number of cells, edge markers, the obstacle attributes).
+    function runPoly(name, body)
+        yf = joinpath(polyDir, name * ".yaml")
+        write(yf, hdr * "obstacles:\n" * body * opt)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(polyDir, name * ".h5"), "r") do f
+            ek = HDF5.read(f["boundary/edge_markers"])
+            vol = HDF5.read(f["cell_vol"])
+            oa = Dict(String(k) => HDF5.read_attribute(f["obstacles/obstacle_0"], k) for k in keys(HDF5.attributes(f["obstacles/obstacle_0"])))
+            (area = sum(vol), nCells = length(vol), minVol = minimum(vol), edgeMk = ek, obs = oa, minAngle = HDF5.read_attribute(f, "min_angle_deg"))
+        end
+    end
+    # An L-shaped polygon (not convex): the area is exact.
+    rL = runPoly("lshape", "  - shape: polygon\n    points: [[1,0.5],[2.2,0.5],[2.2,0.8],[1.4,0.8],[1.4,1.5],[1,1.5]]\n")
+    check("polygon: L-shape, the domain area is the box area minus the exact area", abs(rL.area - (8.0 - 0.64)) < 1e-9)
+    check("polygon: L-shape, every cell has a positive area", rL.minVol > 0)
+    check("polygon: L-shape, the boundary edges of the body have the marker 10", count(==(10), rL.edgeMk) > 100)
+    check("polygon: L-shape, the minimum angle is at least 20 degrees", rL.minAngle >= 20.0)
+    check("polygon: L-shape, the record keeps the outline", haskey(rL.obs, "points_x") && length(rL.obs["points_x"]) == 6)
+    # The same polygon in clockwise order gives the same area.
+    rLc = runPoly("lshape_cw", "  - shape: polygon\n    points: [[1,1.5],[1.4,1.5],[1.4,0.8],[2.2,0.8],[2.2,0.5],[1,0.5]]\n")
+    check("polygon: clockwise order gives the same area", abs(rLc.area - rL.area) < 1e-12)
+    # A transform: a unit square, scaled by 0.5 and turned by 30 degrees. The area is 0.25.
+    rT = runPoly("square_t", "  - shape: polygon\n    points: [[0,0],[1,0],[1,1],[0,1]]\n    transform: {scale: 0.5, rotate: 30, translate: [2.0, 1.0]}\n")
+    check("polygon: transform, the area is 0.25", abs(rT.area - (8.0 - 0.25)) < 1e-9)
+    # An ellipse: the polygon is inscribed. The captured area is a little below the exact area.
+    rE = runPoly("ellipse", "  - shape: ellipse\n    radii: [0.6, 0.25]\n    angle: 20\n    center: [1.5, 1.0]\n")
+    exactE = pi * 0.6 * 0.25
+    check("polygon: ellipse, the captured area is below the exact area and within 1 percent", 0.99 * exactE < 8.0 - rE.area < exactE)
+    check("polygon: ellipse, the file keeps the largest distance to the exact curve", haskey(rE.obs, "curve_error") && 0 < rE.obs["curve_error"] < 2e-3)
+    check("polygon: L-shape has a curve error of 0", rL.obs["curve_error"] == 0.0)
+    ellObs = Dict("shape" => "ellipse", "radii" => [0.6, 0.25], "center" => [1.5, 1.0], "angle" => 20.0)
+    errH = Float64[]
+    for h in (0.06, 0.03, 0.015)
+        px, py = W._obstacle_outline2(ellObs, 0, h)
+        push!(errH, W._curve_error2(ellObs, 0, px, py, h))
+    end
+    check("polygon: ellipse, the distance to the curve falls by about 4 when the size is halved", errH[1] / errH[2] > 3 && errH[2] / errH[3] > 3)
+    # A NACA airfoil, sharp and blunt. The sharp area is near 0.0822 for the code 0012.
+    rN = runPoly("naca0012", "  - shape: naca4\n    code: \"0012\"\n    chord: 1.0\n    angle_of_attack: 5.0\n    center: [1.5, 1.0]\n")
+    check("polygon: naca4 0012, the area of the airfoil is near 0.082", 0.080 < 8.0 - rN.area < 0.083)
+    check("polygon: naca4 0012, the minimum angle is at least 20 degrees", rN.minAngle >= 20.0)
+    rB = runPoly("naca4412b", "  - shape: naca4\n    code: \"4412\"\n    chord: 1.0\n    trailing_edge: blunt\n    center: [1.5, 1.0]\n")
+    check("polygon: naca4 4412 with a blunt trailing edge meshes with positive cells", rB.minVol > 0 && rB.nCells > 500)
+    # The angle of attack turns the airfoil about the quarter chord. The area does not change.
+    rN0 = runPoly("naca0012_0", "  - shape: naca4\n    code: \"0012\"\n    chord: 1.0\n    center: [1.5, 1.0]\n")
+    check("polygon: naca4, the angle of attack does not change the area", abs(rN0.area - rN.area) < 2e-3)
+    # Two bodies, a circle and a polygon: the markers are 10 and 11.
+    yf = joinpath(polyDir, "mixed.yaml")
+    write(yf, hdr * "obstacles:\n  - shape: circle\n    center: [0.8, 1.0]\n    radius: 0.2\n  - shape: polygon\n    points: [[0,0],[1,0],[1,1],[0,1]]\n    transform: {scale: 0.5, translate: [2.0, 0.75]}\n" * opt)
+    redirect_stdout(devnull) do
+        genmain(yf)
+    end
+    mk = HDF5.h5open(joinpath(polyDir, "mixed.h5"), "r") do f
+        HDF5.read(f["boundary/edge_markers"])
+    end
+    check("polygon: a circle and a polygon get the markers 10 and 11", count(==(10), mk) > 30 && count(==(11), mk) > 60 && count(m -> m >= 12, mk) == 0)
+    # A sharp wedge needs the tip rule.
+    for (name, tipY) in (("wedge20", 0.176), ("wedge10", 0.0875))
+        rW = runPoly(name, "  - shape: polygon\n    points: [[1,1],[2,$(1 + tipY)],[2,$(1 - tipY)]]\n")
+        check("polygon: $name meshes with a minimum angle of 20 degrees or more", rW.minAngle >= 20.0 && rW.minVol > 0)
+    end
+    # Errors.
+    errBow = errmsg(() -> W._obstacle_outline2(Dict("shape" => "polygon", "points" => [[1.0, 0.5], [2.0, 1.5], [2.0, 0.5], [1.0, 1.5]]), 3, 0.03))
+    check("polygon: a bow-tie is not simple and the message names the obstacle", errBow !== nothing && occursin("obstacle 3", errBow) && occursin("not simple", errBow))
+    errFlat = errmsg(() -> W._obstacle_outline2(Dict("shape" => "polygon", "points" => [[0.0, 0.0], [1.0, 0.0], [2.0, 0.0]]), 0, 0.03))
+    check("polygon: a polygon with no area is an error", errFlat !== nothing && occursin("no area", errFlat))
+    errFew = errmsg(() -> W._obstacle_outline2(Dict("shape" => "polygon", "points" => [[0.0, 0.0], [1.0, 0.0]]), 0, 0.03))
+    check("polygon: fewer than 3 points is an error", errFew !== nothing && occursin("at least 3", errFew))
+    errCode = errmsg(() -> W._obstacle_outline2(Dict("shape" => "naca4", "code" => "12", "chord" => 1.0, "center" => [1.0, 1.0]), 0, 0.03))
+    check("polygon: a NACA code with 2 digits is an error", errCode !== nothing && occursin("4 digits", errCode))
+    errRad = errmsg(() -> W._obstacle_outline2(Dict("shape" => "ellipse", "radii" => [0.3, -0.1], "center" => [1.0, 1.0]), 0, 0.03))
+    check("polygon: a negative radius is an error", errRad !== nothing && occursin("radii", errRad))
+    yEdge = joinpath(polyDir, "touch.yaml")
+    write(yEdge, hdr * "obstacles:\n  - shape: polygon\n    points: [[0,0.5],[1,0.5],[1,1.5]]\n" * opt)
+    errTouch = errmsg(() -> redirect_stdout(() -> genmain(yEdge), devnull))
+    check("polygon: a polygon that touches the box is an error", errTouch !== nothing && occursin("touches the box", errTouch))
+    yLay = joinpath(polyDir, "layers.yaml")
+    write(yLay, hdr * "obstacles:\n  - shape: naca4\n    code: \"0012\"\n    chord: 1.0\n    center: [1.5, 1.0]\n" * opt *
+               "boundary_layers:\n  - walls: [10]\n    first_height: 0.004\n    growth: 1.3\n    layers: 3\n")
+    errLay = errmsg(() -> redirect_stdout(() -> genmain(yLay), devnull))
+    check("polygon: boundary_layers on a polygon body stop with a clear error", errLay !== nothing && occursin("boundary_layers", errLay))
+    # Kernel checks: the distance to a polygon, from the size field.
+    sx = [2.0, 3.0, 3.0, 2.0, 2.0]; sy = [2.0, 2.0, 3.0, 3.0, 2.0]
+    hq = zeros(3)
+    WCore.size_field_2d_kernel([2.5, 4.0, 2.5], [2.5, 2.5, 1.0], 3, [3], [2.5], [2.5], [0.0], [0.0], [1, 6], sx, sy, 1, 0.0, 0.0, 10.0, 0.1, 1.0, hq)
+    check("size field: the distance to the square is 0.5 at its center, 1 to the right, 1 below", isapprox(hq, [0.6, 1.1, 1.1]; atol = 1e-12))
+    ptMk = zeros(Int32, 3)
+    WCore.point_markers_2d_domain_kernel([2.5 2.0; 3.0 2.7; 2.5 2.5], 3, 5.0, 5.0, 1e-9, [3], [2.5], [2.5], [0.0], [0.0], [1, 6], sx, sy, 1, 0.0, 0.0, ptMk)
+    check("point markers: the points on the polygon boundary get 10, the inner point 0", ptMk == Int32[10, 10, 0])
 end
 
 println()

@@ -539,11 +539,43 @@ STADE is not in the General registry. The Manifest holds its source: `https://gi
 The Manifest was made with Julia 1.10.11. Run `julia --project=. -e 'import Pkg; Pkg.instantiate()'` once in this folder. It installs the exact versions.
 In a clean Julia folder this took about 3 minutes. It needs a network. Without `--project=.`, Julia uses your global environment instead.
 
+### Bodies with a polygon outline (2-D)
+
+A `triangle` obstacle can have a polygon outline. The writer meshes the outline with straight boundary segments. All three shapes give the marker 10 + i, like a circle.
+
+```yaml
+obstacles:
+  - shape: polygon
+    points: [[1.0, 0.5], [2.2, 0.5], [2.2, 0.8], [1.4, 0.8], [1.4, 1.5], [1.0, 1.5]]
+  - shape: naca4
+    code: "4412"
+    chord: 1.0
+    angle_of_attack: 5.0      # degrees, turns the airfoil about the quarter chord
+    trailing_edge: sharp      # or blunt
+    center: [3.0, 1.0]        # the quarter-chord point
+  - shape: ellipse
+    radii: [0.5, 0.2]
+    angle: 20.0
+    center: [1.0, 1.4]
+```
+
+| Shape | Keys |
+|---|---|
+| `polygon` | `points`: at least 3 corners, in any order of rotation. `transform` (optional): `scale`, `rotate` in degrees, `translate`. The writer applies the scale, the rotation and the translation in this order. |
+| `naca4` | `code`: 4 digits. `chord`, `center`. `angle_of_attack` (default 0), `trailing_edge` (`sharp` by default). The outline follows the closed form of the thickness with the cosine spacing. The spacing follows the size `mesh_size_obstacle`. |
+| `ellipse` | `radii` (2 entries), `center`, `angle` (default 0). The polygon is inscribed in the ellipse. |
+
+The writer checks each outline. The polygon must be simple, with no crossing or touching edges. It must have an area. It must not touch the box or another body. A corner closer than 0.25 times `mesh_size_obstacle` to its neighbour gives a `[warn]` line. The writer writes the outline in the group of the obstacle, as the attributes `points_x` and `points_y`. For `naca4` and `ellipse` the attribute `curve_error` gives the largest distance from the polygon to the exact curve, measured at the middle of each edge. It falls by about 4 when `mesh_size_obstacle` is halved.
+
+A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
+
+`boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4124 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4233 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
