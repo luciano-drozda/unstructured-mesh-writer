@@ -571,11 +571,39 @@ A corner with an interior angle below 60 degrees is a tip. The writer splits the
 
 `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
 
+### Cylinders and ellipsoids (3-D)
+
+A `tetra` obstacle can be a cylinder or an ellipsoid. Both get the marker 100 + i, like a sphere.
+
+```yaml
+obstacles:
+  - shape: cylinder
+    center: [1.5, 1.5, 1.5]
+    radius: 0.5
+    length: 1.2          # the full length
+    axis: z              # x, y or z. The default is z.
+  - shape: ellipsoid
+    center: [3.0, 1.5, 1.5]
+    radii: [0.7, 0.5, 0.4]
+```
+
+The surface of each body is a set of flat triangles with the vertices on the exact surface. The mesh therefore holds a little less than the exact volume of the body. For a cylinder the side is a band of triangles and each cap is one flat facet. For an ellipsoid the surface is a scaled icosphere. The writer moves its vertices so that the triangles have similar edges.
+
+The obstacle group in the HDF5 file has `half_extents`, the half sizes of the bounding box. A cylinder also has the attributes `axis` (1, 2 or 3), `cylinder_radius` and `half_length`.
+
+Limits:
+
+- The axis of a cylinder is one of the 3 coordinate axes.
+- The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
+- Both bodies must lie inside the box. A body on a wall is not available yet.
+- `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+- A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
+
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4233 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4264 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

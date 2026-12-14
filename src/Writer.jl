@@ -86,7 +86,10 @@ An obstacle record has the keys shape, center, and one more key.
               ellipse with radii. See the README, section "Bodies with
               a polygon outline".
     tetra:    shape sphere with radius, or shape box with
-              half_extents (3 entries).
+              half_extents (3 entries). Two more shapes: cylinder
+              with radius, length and axis (x, y or z), and ellipsoid
+              with radii (3 entries). See the README, section "Cylinders
+              and ellipsoids (3-D)".
 An obstacle that crosses or touches the box is an error. Two obstacles
 with overlapping bounding boxes are an error.
 
@@ -251,7 +254,7 @@ _gpu_backends() = ("cuda", "amdgpu", "metal", "jacc")
 
 # The obstacle shapes that each dimension accepts.
 _obstacle_shapes_2d() = ("circle", "rectangle", "polygon", "naca4", "ellipse")
-_obstacle_shapes_3d() = ("sphere", "box")
+_obstacle_shapes_3d() = ("sphere", "box", "cylinder", "ellipsoid")
 
 # The vertex pairs of the edges of one triangle and of one tetrahedron,
 # as local vertex numbers.
@@ -1628,13 +1631,13 @@ end
 # py: y coordinate of each query point
 # pz: z coordinate of each query point
 # n: number of query points
-# obsKind: length-nObs array. 1 means sphere. 2 means box.
+# obsKind: length-nObs array. 1 means sphere. 2 means box. 3 means cylinder. 4 means ellipsoid.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsCz: z coordinate of each obstacle center
-# obsHx: radius of a sphere, or half the x extent of a box
-# obsHy: radius of a sphere, or half the y extent of a box
-# obsHz: radius of a sphere, or half the z extent of a box
+# obsHx: radius of a sphere, half the x extent of a box, radius of a cylinder, or x radius of an ellipsoid
+# obsHy: radius of a sphere, half the y extent of a box, half length of a cylinder, or y radius of an ellipsoid
+# obsHz: radius of a sphere or half the z extent of a box. For a cylinder it is the axis (1, 2 or 3). For an ellipsoid it is the z radius.
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
@@ -1662,6 +1665,39 @@ function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx
                 oy = max(qy, 0.0)
                 oz = max(qz, 0.0)
                 dk = abs(sqrt(ox * ox + oy * oy + oz * oz) + min(max(max(qx, qy), qz), 0.0))
+            end
+            # Cylinder: the offsets along the axis (da) and across it (d1, d2).
+            if obsKind[k] == 3
+                da = dz
+                d1 = dx
+                d2 = dy
+                if obsHz[k] == 1.0
+                    da = dx
+                    d1 = dy
+                    d2 = dz
+                end
+                if obsHz[k] == 2.0
+                    da = dy
+                    d1 = dx
+                    d2 = dz
+                end
+                qr = sqrt(d1 * d1 + d2 * d2) - obsHx[k]
+                ql = abs(da) - obsHy[k]
+                oq = max(qr, 0.0)
+                ol = max(ql, 0.0)
+                dk = abs(sqrt(oq * oq + ol * ol) + min(max(qr, ql), 0.0))
+            end
+            # Ellipsoid: the distance to first order, with f = |p / radii| - 1 divided by the length of its gradient.
+            if obsKind[k] == 4
+                ex = dx / obsHx[k]
+                ey = dy / obsHy[k]
+                ez = dz / obsHz[k]
+                rho = max(sqrt(ex * ex + ey * ey + ez * ez), 1.0e-12)
+                gx = ex / obsHx[k] / rho
+                gy = ey / obsHy[k] / rho
+                gz = ez / obsHz[k] / rho
+                gl = max(sqrt(gx * gx + gy * gy + gz * gz), 1.0e-12)
+                dk = abs(rho - 1.0) / gl
             end
             d = min(d, dk)
         end
@@ -6412,6 +6448,221 @@ function _build_sphere_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float6
     return nothing
 end
 
+# Add the triangle (a, b, c) of vertex numbers as its own facet with the
+# given label. The facet drops the axis along which its normal is the
+# largest.
+function _add_triangle_facet3!(M::NamedTuple, a::Int, b::Int, c::Int, label::Int)
+    ux = M.vx[b] - M.vx[a]; uy = M.vy[b] - M.vy[a]; uz = M.vz[b] - M.vz[a]
+    wx = M.vx[c] - M.vx[a]; wy = M.vy[c] - M.vy[a]; wz = M.vz[c] - M.vz[a]
+    nx = abs(uy * wz - uz * wy); ny = abs(uz * wx - ux * wz); nz = abs(ux * wy - uy * wx)
+    drop = (nx >= ny && nx >= nz) ? 1 : (ny >= nz ? 2 : 3)
+    fid = _add_facet3!(M, label, drop)
+    _facet_build3!(M, fid, [(a, b, c)])
+    return nothing
+end
+
+# Return the vertex positions of an ellipsoid with the semi-axes ax, ay and
+# az, from the direction vectors and the triangles of an icosphere. A scaled
+# icosphere has small angles. The function treats each edge as a spring
+# with the mean length, and puts each vertex back on the surface after a
+# step. The function returns the positions and the smallest angle of the
+# triangles in degrees. A triangle that turns over gives the angle 0.
+function _relax_ellipsoid3(dirs::Matrix{Float64}, tris::Vector{NTuple{3,Int}}, ax::Float64, ay::Float64, az::Float64)
+    n = size(dirs, 1)
+    px = ax .* dirs[:, 1]; py = ay .* dirs[:, 2]; pz = az .* dirs[:, 3]
+    edgeA = Int[]; edgeB = Int[]
+    seen = Set{Tuple{Int,Int}}()
+    for (a, b, c) in tris, (i, j) in ((a, b), (b, c), (c, a))
+        key = i < j ? (i, j) : (j, i)
+        key in seen && continue
+        push!(seen, key)
+        push!(edgeA, key[1]); push!(edgeB, key[2])
+    end
+    nE = length(edgeA)
+    len = zeros(Float64, nE)
+    fx = zeros(Float64, n); fy = zeros(Float64, n); fz = zeros(Float64, n)
+    for _ in 1:300
+        total = 0.0
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            len[e] = sqrt((px[j] - px[i])^2 + (py[j] - py[i])^2 + (pz[j] - pz[i])^2)
+            total += len[e]
+        end
+        mean = total / nE
+        fill!(fx, 0.0); fill!(fy, 0.0); fill!(fz, 0.0)
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            f = (len[e] - mean) / len[e]
+            dx = f * (px[j] - px[i]); dy = f * (py[j] - py[i]); dz = f * (pz[j] - pz[i])
+            fx[i] += dx; fy[i] += dy; fz[i] += dz
+            fx[j] -= dx; fy[j] -= dy; fz[j] -= dz
+        end
+        for k in 1:n
+            qx = px[k] + 0.3 * fx[k]; qy = py[k] + 0.3 * fy[k]; qz = pz[k] + 0.3 * fz[k]
+            r = sqrt((qx / ax)^2 + (qy / ay)^2 + (qz / az)^2)
+            px[k] = qx / r; py[k] = qy / r; pz[k] = qz / r
+        end
+    end
+    for (a, b, c) in tris
+        nx = (py[b] - py[a]) * (pz[c] - pz[a]) - (pz[b] - pz[a]) * (py[c] - py[a])
+        ny = (pz[b] - pz[a]) * (px[c] - px[a]) - (px[b] - px[a]) * (pz[c] - pz[a])
+        nz = (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a])
+        nx * (px[a] + px[b] + px[c]) + ny * (py[a] + py[b] + py[c]) + nz * (pz[a] + pz[b] + pz[c]) > 0 ||
+            return nothing, 0.0
+    end
+    # The mesher needs triangles without small angles. A triangle with an angle below 45 degrees
+    # can start a refinement that does not end near its corner.
+    minCos = -1.0; maxCos = 0.0
+    for (a, b, c) in tris, (i, j, k) in ((a, b, c), (b, c, a), (c, a, b))
+        ux = px[j] - px[i]; uy = py[j] - py[i]; uz = pz[j] - pz[i]
+        wx = px[k] - px[i]; wy = py[k] - py[i]; wz = pz[k] - pz[i]
+        cosA = (ux * wx + uy * wy + uz * wz) / (sqrt(ux * ux + uy * uy + uz * uz) * sqrt(wx * wx + wy * wy + wz * wz))
+        maxCos = max(maxCos, cosA)
+    end
+    pos = zeros(Float64, n, 3)
+    pos[:, 1] = px; pos[:, 2] = py; pos[:, 3] = pz
+    return pos, rad2deg(acos(maxCos))
+end
+
+# Build the vertices, the facets, and the segments of an ellipsoid with
+# the semi-axes ax, ay and az along the axes x, y and z. The surface is
+# an icosphere that the writer scales along the axes and relaxes. Each
+# triangle is one facet with the given label. The mesher needs triangles
+# without an angle below 45 degrees, because a smaller angle can start a
+# refinement that does not end near its corner. The function takes the
+# next subdivision level, up to 5, when the angle is smaller.
+function _build_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64,
+                                ax::Float64, ay::Float64, az::Float64, level::Int, label::Int)
+    dirs, tris = _icosphere3(level)
+    pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
+    while minAngle < 45.0 && level < 5
+        level += 1
+        dirs, tris = _icosphere3(level)
+        pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
+    end
+    minAngle >= 45.0 ||
+        error("the ellipsoid is too stretched for the writer. " *
+              (minAngle == 0.0 ? "A triangle of its surface turns over." : "The smallest angle of a surface triangle is $(round(minAngle, digits = 1)) degrees and the limit is 45.") *
+              " Use radii that differ by a factor of 1.7 or less.")
+    n = size(dirs, 1)
+    # The jitter is 0.2 percent of the mean edge, and the same for every run.
+    jitter = 0.002 * 1.0515 / 2^level * max(ax, ay, az)
+    u = _uniform_stream(1000 + label, 3 * n)
+    ids = zeros(Int, n)
+    for k in 1:n
+        # Move the point along each axis by the jitter, then put it back on the surface.
+        qx = pos[k, 1] + jitter * (2.0 * u[k] - 1.0)
+        qy = pos[k, 2] + jitter * (2.0 * u[n + k] - 1.0)
+        qz = pos[k, 3] + jitter * (2.0 * u[2n + k] - 1.0)
+        len = sqrt((qx / ax)^2 + (qy / ay)^2 + (qz / az)^2)
+        qx, qy, qz = _quantize_point3(M, cx + qx / len, cy + qy / len, cz + qz / len)
+        ids[k] = _add_vertex3!(M, qx, qy, qz, label, 0)
+    end
+    for (a, b, c) in tris
+        _add_triangle_facet3!(M, ids[a], ids[b], ids[c], label)
+    end
+    return nothing
+end
+
+# Return the triangles of the band between two rings of vertices. The
+# rings ring a and ring b have the angles angA and angB, in increasing
+# order, and the vertex numbers idsA and idsB. The function advances
+# along the ring with the next smaller angle, so the band has no
+# crossing edge for any two counts of vertices.
+function _ring_band3(angA::Vector{Float64}, idsA::Vector{Int}, angB::Vector{Float64}, idsB::Vector{Int})
+    na = length(angA); nb = length(angB)
+    tris = NTuple{3,Int}[]
+    ia = 0; ib = 0
+    while ia < na || ib < nb
+        # The angle of the next vertex of a ring is the angle in the list, plus 2 pi after a wrap.
+        tA = ia < na ? angA[(ia + 1) % na + 1] + (ia + 1 >= na ? 2.0 * pi : 0.0) : Inf
+        tB = ib < nb ? angB[(ib + 1) % nb + 1] + (ib + 1 >= nb ? 2.0 * pi : 0.0) : Inf
+        if ia < na && (ib >= nb || tA <= tB)
+            push!(tris, (idsA[ia % na + 1], idsA[(ia + 1) % na + 1], idsB[ib % nb + 1]))
+            ia += 1
+        else
+            push!(tris, (idsB[ib % nb + 1], idsB[(ib + 1) % nb + 1], idsA[ia % na + 1]))
+            ib += 1
+        end
+    end
+    return tris
+end
+
+# Build the vertices, the facets, and the segments of a cylinder. The
+# axis of the cylinder is along the axis number axis (1, 2 or 3). R is
+# the radius and HL is the half length. h is the target edge length.
+# The side is a band of triangles. Each ring turns by half a step from
+# the ring before it, so no 2 triangles are coplanar. Each side triangle
+# is one facet. Each cap is one facet with rings of vertices at the
+# radii R m / M. All the facets have the given label.
+function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int,
+                               R::Float64, HL::Float64, h::Float64, label::Int)
+    c = (cx, cy, cz)
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    n = max(8, ceil(Int, 2.0 * pi * R / h))
+    nz = max(1, ceil(Int, 2.0 * HL / h))
+    nr = max(1, round(Int, R / h))
+    dTheta = 2.0 * pi / n
+    dz = 2.0 * HL / nz
+    # The jitter is 0.2 percent of a step. It is the same on every machine.
+    u = _uniform_stream(2000 + label, 2 * n * (nz + 1) + 4 * n * (nr + 1))
+    ucur = 0
+    nextU() = (ucur += 1; u[ucur])
+    function addPoint(theta::Float64, rad::Float64, s::Float64)
+        p = [c[1], c[2], c[3]]
+        p[axis] += s
+        p[a1] += rad * cos(theta)
+        p[a2] += rad * sin(theta)
+        qx, qy, qz = _quantize_point3(M, p[1], p[2], p[3])
+        return _add_vertex3!(M, qx, qy, qz, label, 0)
+    end
+    # Rings of the side. The rings 0 and nz are the rims of the caps.
+    sideAng = Vector{Vector{Float64}}(); sideIds = Vector{Vector{Int}}()
+    for k in 0:nz
+        s = -HL + k * dz
+        if k > 0 && k < nz
+            s += 0.002 * dz * (2.0 * nextU() - 1.0)
+        end
+        ang = Float64[(j + 0.5 * (k % 2)) * dTheta + 0.002 * dTheta * (2.0 * nextU() - 1.0) for j in 0:n - 1]
+        push!(sideAng, ang)
+        push!(sideIds, Int[addPoint(ang[j + 1], R, s) for j in 0:n - 1])
+    end
+    for k in 1:nz
+        for (a, b, cc) in _ring_band3(sideAng[k], sideIds[k], sideAng[k + 1], sideIds[k + 1])
+            _add_triangle_facet3!(M, a, b, cc, label)
+        end
+    end
+    # The caps. Each cap has a center vertex, nr - 1 inner rings, and the rim.
+    for (kRim, sgn) in ((1, -1.0), (nz + 1, 1.0))
+        s = sgn * HL
+        centerId = addPoint(0.0, 0.0, s)
+        tris = NTuple{3,Int}[]
+        prevAng = Float64[]; prevIds = [centerId]
+        for m in 1:nr
+            if m == nr
+                ang = sideAng[kRim]; ids = sideIds[kRim]
+            else
+                nm = max(6, round(Int, n * m / nr))
+                ang = Float64[(j + 0.5 * (m % 2)) * 2.0 * pi / nm + 0.002 * 2.0 * pi / nm * (2.0 * nextU() - 1.0) for j in 0:nm - 1]
+                ids = Int[addPoint(ang[j + 1], R * m / nr, s) for j in 0:nm - 1]
+            end
+            if m == 1
+                # The first ring joins the center vertex.
+                for j in 1:length(ids)
+                    push!(tris, (centerId, ids[j], ids[j % length(ids) + 1]))
+                end
+            else
+                append!(tris, _ring_band3(prevAng, prevIds, ang, ids))
+            end
+            prevAng = ang; prevIds = ids
+        end
+        fid = _add_facet3!(M, label, axis)
+        _facet_build3!(M, fid, tris)
+    end
+    return nothing
+end
+
 # Link the opposite faces and the box edges of the outer boundary that
 # mirror each other. A plain box has the outer facets 1 to 6. Each
 # periodic axis links the two faces that are normal to it. A box with a
@@ -7019,6 +7270,15 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             r = get(obs, "radius", nothing)
             (r === nothing || r <= 0) && error("obstacle $idx: 'radius' must be a positive number")
             half = fill(Float64(r), 3)
+        elseif shape == "cylinder"
+            half = _cylinder_data3(obs, idx).half
+        elseif shape == "ellipsoid"
+            ra = get(obs, "radii", nothing)
+            (ra isa AbstractVector && length(ra) == 3 && all(x -> x isa Real && x > 0, ra)) ||
+                error("obstacle $idx: 'radii' must have 3 positive entries")
+            half = Float64.(ra)
+            maximum(half) / minimum(half) <= 3.0 ||
+                error("obstacle $idx: the largest radius is more than 3 times the smallest radius. The writer does not mesh such a thin ellipsoid.")
         else
             he = get(obs, "half_extents", nothing)
             (he === nothing || length(he) != 3 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 3 positive entries")
@@ -7057,11 +7317,32 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
     end
 end
 
+# Check the keys of a cylinder and return its data. The key axis is
+# x, y or z. The default is z. The key length is the full length.
+function _cylinder_data3(obs, idx::Int)
+    r = get(obs, "radius", nothing)
+    (r isa Real && r > 0) || error("obstacle $idx: 'radius' must be a positive number")
+    len = get(obs, "length", nothing)
+    (len isa Real && len > 0) || error("obstacle $idx: 'length' of a cylinder must be a positive number")
+    ax = get(obs, "axis", "z")
+    ax in ("x", "y", "z") || error("obstacle $idx: 'axis' must be one of x, y, z, got $(repr(ax))")
+    axis = ax == "x" ? 1 : (ax == "y" ? 2 : 3)
+    half = fill(Float64(r), 3)
+    half[axis] = 0.5 * Float64(len)
+    return (radius = Float64(r), halfLength = 0.5 * Float64(len), axis = axis, half = half)
+end
+
 # Build the record of one obstacle for the HDF5 file.
 function _obstacle_record3(obs, marker::Int)
     center = Tuple(Float64.(obs["center"]))
     if obs["shape"] == "sphere"
         return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
+    elseif obs["shape"] == "cylinder"
+        cd = _cylinder_data3(obs, marker - 100)
+        return (shape=obs["shape"], center=center, half_extents=Tuple(cd.half), radius=cd.radius,
+                half_length=cd.halfLength, axis=cd.axis, marker=marker)
+    elseif obs["shape"] == "ellipsoid"
+        return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker)
     else
         return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker)
     end
@@ -7425,7 +7706,9 @@ end
 #
 # L: box lengths. per: periodic flags.
 # obsKind, obsCx, ..., obsHz: flat obstacle arrays. Kind 1 is a sphere.
-#   Kind 2 is a box.
+#   Kind 2 is a box. Kind 3 is a cylinder, with the radius in obsHx, the
+#   half length in obsHy and the axis number in obsHz. Kind 4 is an
+#   ellipsoid with the semi-axes in obsHx, obsHy and obsHz.
 # hMax, hObs, grading, ratioBound, sweeps, maxVertices: the mesh options
 # minDihedral: goal for the smallest dihedral angle, in degrees. The flip
 #   pass runs when it is above 0.
@@ -7473,6 +7756,11 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
         if obsKind[i] == 1
             level = _sphere_level3(obsHx[i], hObsUsed)
             _build_sphere_plc3!(M, obsCx[i], obsCy[i], obsCz[i], obsHx[i], level, label)
+        elseif obsKind[i] == 3
+            _build_cylinder_plc3!(M, obsCx[i], obsCy[i], obsCz[i], Int(obsHz[i]), obsHx[i], obsHy[i], hObsUsed, label)
+        elseif obsKind[i] == 4
+            level = _sphere_level3(max(obsHx[i], obsHy[i], obsHz[i]), hObsUsed)
+            _build_ellipsoid_plc3!(M, obsCx[i], obsCy[i], obsCz[i], obsHx[i], obsHy[i], obsHz[i], level, label)
         else
             nn = (max(1, ceil(Int, 2.0 * obsHx[i] / hObsUsed)), max(1, ceil(Int, 2.0 * obsHy[i] / hObsUsed)),
                   max(1, ceil(Int, 2.0 * obsHz[i] / hObsUsed)))
@@ -9610,6 +9898,10 @@ end
 # boundary and the walls. See the comment at the top of the section on
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
+    for obs in cfg["obstacles"]
+        obs["shape"] in ("cylinder", "ellipsoid") &&
+            error("boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
+    end
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
     opts = cfg["mesh_options"]
@@ -9848,6 +10140,14 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
         if obs["shape"] == "sphere"
             obsKind[i] = 1
             obsHx[i] = Float64(obs["radius"]); obsHy[i] = obsHx[i]; obsHz[i] = obsHx[i]
+        elseif obs["shape"] == "cylinder"
+            cd = _cylinder_data3(obs, i - 1)
+            obsKind[i] = 3
+            obsHx[i] = cd.radius; obsHy[i] = cd.halfLength; obsHz[i] = Float64(cd.axis)
+        elseif obs["shape"] == "ellipsoid"
+            obsKind[i] = 4
+            ra = Float64.(obs["radii"])
+            obsHx[i] = ra[1]; obsHy[i] = ra[2]; obsHz[i] = ra[3]
         else
             obsKind[i] = 2
             he = Float64.(obs["half_extents"])
@@ -10375,6 +10675,10 @@ function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64
             exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))
         elseif obs.shape == "sphere"
             exact += 4.0 / 3.0 * pi * obs.radius^3
+        elseif obs.shape == "cylinder"
+            exact += pi * obs.radius^2 * 2.0 * obs.half_length
+        elseif obs.shape == "ellipsoid"
+            exact += 4.0 / 3.0 * pi * prod(obs.half_extents)
         else
             exact += 2.0^dim * prod(obs.half_extents)
         end
@@ -11189,6 +11493,11 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                     attrs(og)["radius"] = obs.radius
                 else
                     attrs(og)["half_extents"] = collect(obs.half_extents)
+                end
+                if obs.shape == "cylinder"
+                    attrs(og)["axis"] = obs.axis
+                    attrs(og)["cylinder_radius"] = obs.radius
+                    attrs(og)["half_length"] = obs.half_length
                 end
                 if haskey(obs, :outline)
                     attrs(og)["points_x"] = collect(Float64, obs.outline.x)

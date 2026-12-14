@@ -4411,6 +4411,93 @@ let
     check("point markers: the points on the polygon boundary get 10, the inner point 0", ptMk == Int32[10, 10, 0])
 end
 
+println("Cylinder and ellipsoid bodies (3-D)")
+let
+    bodyDir = joinpath(dir, "bodies3d")
+    mkpath(bodyDir)
+    hdr3 = "mesh_type: tetra\nbox_length: [4.0, 3.0, 3.0]\nperiodic: [false, false, false]\n"
+    opt3 = "mesh_options:\n  mesh_size: 0.8\n  mesh_size_obstacle: 0.2\n"
+    # Run a config and return the volume of the mesh, the face markers and the obstacle attributes.
+    function runBody(name, body)
+        yf = joinpath(bodyDir, name * ".yaml")
+        write(yf, hdr3 * "obstacles:\n" * body * opt3)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(bodyDir, name * ".h5"), "r") do f
+            vol = HDF5.read(f["cell_vol"])
+            mk = HDF5.read(f["boundary/face_markers"])
+            og = f["obstacles/obstacle_0"]
+            oa = Dict(String(k) => HDF5.read_attribute(og, k) for k in keys(HDF5.attributes(og)))
+            (volume = sum(vol), minVol = minimum(vol), nCells = length(vol), nBody = count(==(100), mk), nOther = count(m -> m > 6, mk) - count(==(100), mk), obs = oa)
+        end
+    end
+    exactCyl = pi * 0.5^2 * 1.2
+    rCz = runBody("cyl_z", "  - shape: cylinder\n    center: [1.5, 1.5, 1.5]\n    radius: 0.5\n    length: 1.2\n    axis: z\n")
+    check("cylinder: every cell has a positive volume", rCz.minVol > 0)
+    check("cylinder: the body takes between 97 and 100 percent of its exact volume", 0.97 * exactCyl < 36.0 - rCz.volume <= exactCyl)
+    check("cylinder: the boundary faces of the body have the marker 100 and there is no other marker above 6", rCz.nBody > 100 && rCz.nOther == 0)
+    check("cylinder: the file keeps the axis, the radius and the half length", rCz.obs["axis"] == 3 && rCz.obs["cylinder_radius"] == 0.5 && rCz.obs["half_length"] == 0.6)
+    check("cylinder: the file keeps the bounding box as half_extents", rCz.obs["half_extents"] == [0.5, 0.5, 0.6])
+    rCx = runBody("cyl_x", "  - shape: cylinder\n    center: [2.0, 1.5, 1.5]\n    radius: 0.4\n    length: 1.5\n    axis: x\n")
+    check("cylinder: an axis along x gives a mesh with the volume of the cylinder", 0.97 * pi * 0.4^2 * 1.5 < 36.0 - rCx.volume <= pi * 0.4^2 * 1.5 && rCx.minVol > 0)
+    check("cylinder: the axis x is stored as 1", rCx.obs["axis"] == 1)
+    rEl = runBody("ell", "  - shape: ellipsoid\n    center: [2.0, 1.5, 1.5]\n    radii: [0.7, 0.5, 0.4]\n")
+    exactEl = 4.0 / 3.0 * pi * 0.7 * 0.5 * 0.4
+    check("ellipsoid: every cell has a positive volume", rEl.minVol > 0)
+    check("ellipsoid: the body takes between 97 and 100 percent of its exact volume", 0.97 * exactEl < 36.0 - rEl.volume <= exactEl)
+    check("ellipsoid: the boundary faces of the body have the marker 100", rEl.nBody > 100 && rEl.nOther == 0)
+    check("ellipsoid: the file keeps the radii as half_extents", rEl.obs["half_extents"] == [0.7, 0.5, 0.4])
+    # Kernel check: the size field. h = hObs + grading * distance, below hMax.
+    function sizeAt(kind, hx, hy, hz, pt)
+        out = zeros(1)
+        WCore.size_field_3d_kernel([pt[1]], [pt[2]], [pt[3]], 1, [kind], [0.0], [0.0], [0.0], [hx], [hy], [hz], 1, 0.0, 0.0, 100.0, 0.0, 1.0, out)
+        return out[1]
+    end
+    check("size field: a cylinder along z, 1 away across the axis", isapprox(sizeAt(3, 1.0, 1.0, 3.0, (2.0, 0.0, 0.0)), 1.0; atol = 1e-12))
+    check("size field: a cylinder along z, 2 away from a cap", isapprox(sizeAt(3, 1.0, 1.0, 3.0, (0.0, 0.0, 3.0)), 2.0; atol = 1e-12))
+    check("size field: a cylinder along z, near the rim", isapprox(sizeAt(3, 1.0, 1.0, 3.0, (2.0, 0.0, 2.0)), sqrt(2.0); atol = 1e-12))
+    check("size field: a cylinder along x, 2 away from a cap", isapprox(sizeAt(3, 1.0, 1.0, 1.0, (3.0, 0.0, 0.0)), 2.0; atol = 1e-12))
+    check("size field: a cylinder along y, 2 across the axis", isapprox(sizeAt(3, 1.0, 1.0, 2.0, (0.0, 0.5, 3.0)), 2.0; atol = 1e-12))
+    check("size field: an ellipsoid, 2 away on the long axis", isapprox(sizeAt(4, 2.0, 1.0, 1.0, (4.0, 0.0, 0.0)), 2.0; atol = 1e-12))
+    check("size field: an ellipsoid, 2 away on a short axis", isapprox(sizeAt(4, 2.0, 1.0, 1.0, (0.0, 3.0, 0.0)), 2.0; atol = 1e-12))
+    check("size field: an ellipsoid, 0 on its surface", abs(sizeAt(4, 2.0, 1.0, 1.0, (0.0, 0.0, 1.0))) < 1e-12)
+    # Builders.
+    dirs, tris = W._icosphere3(3)
+    pos, minAngle = W._relax_ellipsoid3(dirs, tris, 0.7, 0.5, 0.4)
+    check("ellipsoid: the relaxed surface keeps the points on the ellipsoid", maximum(abs.((pos[:, 1] ./ 0.7) .^ 2 .+ (pos[:, 2] ./ 0.5) .^ 2 .+ (pos[:, 3] ./ 0.4) .^ 2 .- 1.0)) < 1e-12)
+    check("ellipsoid: the relaxed surface of radii 0.7, 0.5, 0.4 has an angle of 45 degrees or more", minAngle >= 45.0)
+    plain = copy(dirs); plain[:, 1] .*= 0.7; plain[:, 2] .*= 0.5; plain[:, 3] .*= 0.4
+    check("ellipsoid: the relaxation raises the smallest angle of the plain scaled icosphere", minAngle > 40.0)
+    bandTris = W._ring_band3([0.0, 1.0, 2.0, 3.0, 4.0, 5.0], [1, 2, 3, 4, 5, 6], [0.5, 2.5, 4.5], [7, 8, 9])
+    check("ring band: 2 rings of 6 and 3 vertices give 9 triangles that use all the vertices", length(bandTris) == 9 && Set(v for t in bandTris for v in t) == Set(1:9))
+    # Errors.
+    function bodyError(name, body)
+        yf = joinpath(bodyDir, name * ".yaml")
+        write(yf, hdr3 * "obstacles:\n" * body * opt3)
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    e1 = bodyError("bad_axis", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n    length: 1.0\n    axis: w\n")
+    check("cylinder: a wrong axis is an error", e1 !== nothing && occursin("axis", e1))
+    e2 = bodyError("no_length", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n")
+    check("cylinder: a missing length is an error", e2 !== nothing && occursin("length", e2))
+    e3 = bodyError("neg_r", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: -0.4\n    length: 1.0\n")
+    check("cylinder: a negative radius is an error", e3 !== nothing && occursin("radius", e3))
+    e4 = bodyError("touch", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n    length: 3.0\n    axis: z\n")
+    check("cylinder: a cylinder that touches the box is an error", e4 !== nothing && occursin("crosses or touches the box", e4))
+    e5 = bodyError("radii2", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.5, 0.4]\n")
+    check("ellipsoid: 2 radii are an error", e5 !== nothing && occursin("radii", e5))
+    e6 = bodyError("thin", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.9, 0.2, 0.2]\n")
+    check("ellipsoid: radii with a ratio above 3 are an error", e6 !== nothing && occursin("3 times", e6))
+    e7 = bodyError("stretched", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.8, 0.5, 0.4]\n")
+    check("ellipsoid: a surface with an angle below 45 degrees is an error with the limit", e7 !== nothing && occursin("too stretched", e7))
+    yLay3 = joinpath(bodyDir, "layers3.yaml")
+    write(yLay3, hdr3 * "obstacles:\n  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n    length: 1.0\n" * opt3 *
+                 "boundary_layers:\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 2\n")
+    e8 = errmsg(() -> redirect_stdout(() -> genmain(yLay3), devnull))
+    check("cylinder: boundary_layers on a cylinder stop with a clear error", e8 !== nothing && occursin("boundary_layers", e8) && occursin("cylinder", e8))
+end
+
 println()
 println("passed: $nPass   failed: $nFail")
 exit(nFail == 0 ? 0 : 1)
