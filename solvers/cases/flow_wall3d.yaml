@@ -1,0 +1,12 @@
+mesh_type: tetra
+box_length: [4.0, 2.0, 2.0]
+periodic: [false, false, false]
+obstacles:
+  - shape: box
+    center: [1.2, 1.0, 0.3]
+    half_extents: [0.3, 0.3, 0.3]
+mesh_options:
+  mesh_size: 0.6
+  mesh_size_obstacle: 0.2
+hierarchy:
+  levels: 2

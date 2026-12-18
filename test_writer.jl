@@ -4535,6 +4535,105 @@ let
     check("wall: the contact finder gives nothing for a body inside the box", isempty(W._wall_contacts2(Dict("shape" => "circle", "center" => [2.0, 1.0], "radius" => 0.5), 0, 0.1, (6.0, 3.0))))
 end
 
+println("Bodies on a wall (3-D)")
+let
+    wall3Dir = joinpath(dir, "walls3")
+    mkpath(wall3Dir)
+    hdr(L, per = "[false, false, false]") = "mesh_type: tetra\nbox_length: [$(L[1]), $(L[2]), $(L[3])]\nperiodic: $per\n"
+    opt(h = 0.5, ho = 0.2) = "mesh_options:\n  mesh_size: $h\n  mesh_size_obstacle: $ho\n"
+    box3(c, h) = "  - shape: box\n    center: $c\n    half_extents: $h\n"
+    # Run a config. Return the volume, the boundary faces with their markers, and the area of each marker.
+    function runWall3(name, body; L = (4.0, 3.0, 2.0), per = "[false, false, false]", h = 0.5, ho = 0.2)
+        yf = joinpath(wall3Dir, name * ".yaml")
+        write(yf, hdr(L, per) * "obstacles:\n" * body * opt(h, ho))
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(wall3Dir, name * ".h5"), "r") do f
+            pts = HDF5.read(f["points"]); cells = HDF5.read(f["cell_to_vertex"]) .+ 1
+            vol = HDF5.read(f["cell_vol"]); pm = HDF5.read(f["boundary/point_markers"])
+            fv = HDF5.read(f["boundary/face_vertices"]); fmk = HDF5.read(f["boundary/face_markers"])
+            base = minimum(fv) == 0 ? 1 : 0
+            area = Dict{Int,Float64}()
+            for i in axes(fv, 2)
+                a = pts[:, fv[1, i] + base]; b = pts[:, fv[2, i] + base]; c = pts[:, fv[3, i] + base]
+                u = b - a; w = c - a
+                cr = (u[2] * w[3] - u[3] * w[2], u[3] * w[1] - u[1] * w[3], u[1] * w[2] - u[2] * w[1])
+                area[Int(fmk[i])] = get(area, Int(fmk[i]), 0.0) + 0.5 * sqrt(cr[1]^2 + cr[2]^2 + cr[3]^2)
+            end
+            cnt = Dict{NTuple{3,Int},Int}()
+            for c in 1:size(cells, 2)
+                v = cells[:, c]
+                for (a, b, d) in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+                    k = Tuple(sort([v[a], v[b], v[d]]))
+                    cnt[k] = get(cnt, k, 0) + 1
+                end
+            end
+            nBnd = count(==(1), values(cnt))
+            oa = Dict(String(k) => HDF5.read_attribute(f["obstacles/obstacle_0"], k) for k in keys(HDF5.attributes(f["obstacles/obstacle_0"])))
+            (volume = sum(vol), minVol = minimum(vol), nCells = length(vol), nFaces = size(fv, 2), nBnd = nBnd,
+             over2 = count(>(2), values(cnt)), area = area, allMarked = all(!=(0), fmk), obs = oa,
+             markers = sort(unique(fmk)), ptMk = pm, pts = pts)
+        end
+    end
+    # A cube on the floor.
+    rC = runWall3("cube", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]"))
+    check("wall3: a cube on the floor, the volume is the box minus the cube", abs(rC.volume - (24.0 - 0.512)) < 1e-9)
+    check("wall3: a cube on the floor, every cell has a positive volume", rC.minVol > 0)
+    check("wall3: a cube on the floor, the boundary has no face that is shared by 3 cells and the face list is complete", rC.over2 == 0 && rC.nFaces == rC.nBnd)
+    check("wall3: a cube on the floor, every boundary face has a marker", rC.allMarked && rC.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3: a cube on the floor, the floor has the hole of the footprint", abs(rC.area[5] - (12.0 - 0.64)) < 1e-9)
+    check("wall3: a cube on the floor, the 5 free faces have the marker 100", abs(rC.area[100] - 5 * 0.64) < 1e-9)
+    check("wall3: the record has the number of the face", rC.obs["wall"] == 5)
+    # The other faces, with periodic directions along the wall.
+    rR = runWall3("right", box3("[3.6, 1.5, 1.0]", "[0.4, 0.4, 0.5]"); per = "[false, true, true]", h = 0.6, ho = 0.25)
+    check("wall3: a box on the xmax face in a box periodic along y and z, the volume is exact", abs(rR.volume - (24.0 - 0.8 * 0.8 * 1.0)) < 1e-9 && rR.minVol > 0 && rR.allMarked && rR.over2 == 0)
+    check("wall3: a box on the xmax face, the face has the hole and the record has the number 2", abs(rR.area[2] - (6.0 - 0.8)) < 1e-9 && rR.obs["wall"] == 2)
+    rT = runWall3("top", box3("[2.0, 1.5, 1.6]", "[0.5, 0.5, 0.4]"); per = "[true, true, false]", h = 0.6, ho = 0.25)
+    check("wall3: a box on the zmax face in a box periodic along x and y, the volume is exact", abs(rT.volume - (24.0 - 0.8)) < 1e-9 && rT.minVol > 0 && rT.allMarked && rT.obs["wall"] == 6)
+    # Two bodies on the floor and a sphere, periodic along x and y.
+    two = box3("[1.2, 1.5, 0.35]", "[0.35, 0.5, 0.35]") * box3("[3.4, 1.0, 0.3]", "[0.3, 0.3, 0.3]") * "  - shape: sphere\n    center: [2.3, 1.5, 1.2]\n    radius: 0.4\n"
+    rP = runWall3("two", two; L = (5.0, 3.0, 2.0), per = "[true, true, false]", h = 0.7, ho = 0.25)
+    check("wall3: two boxes on the floor and a sphere in a box periodic along x and y, the volume is below the box minus the boxes", 29.294 - 0.268 < rP.volume < 29.294 && rP.minVol > 0 && rP.allMarked && rP.over2 == 0)
+    check("wall3: two boxes on the floor, the floor has two holes", abs(rP.area[5] - (15.0 - 0.7 - 0.36)) < 1e-9)
+    # Hierarchy of a cube on the floor: the floor points stay on the floor and every face has a marker.
+    yh = joinpath(wall3Dir, "hier.yaml")
+    write(yh, hdr((4.0, 2.0, 2.0)) * "obstacles:\n" * box3("[1.2, 1.0, 0.4]", "[0.4, 0.4, 0.4]") * opt(0.8, 0.3) * "hierarchy:\n  levels: 2\n  boundary: frozen\n")
+    redirect_stdout(devnull) do
+        genmain(yh)
+    end
+    for lev in 0:1
+        HDF5.h5open(joinpath(wall3Dir, "hier_L$lev.h5"), "r") do f
+            vol = HDF5.read(f["cell_vol"]); pm = HDF5.read(f["boundary/point_markers"]); pts = HDF5.read(f["points"])
+            fmk = HDF5.read(f["boundary/face_markers"])
+            check("wall3: hierarchy level $lev, the volume is the box minus the cube", abs(sum(vol) - (16.0 - 0.512)) < 1e-9)
+            check("wall3: hierarchy level $lev, the floor points stay on z = 0 and every face has a marker", all(abs(pts[3, i]) < 1e-12 for i in eachindex(pm) if pm[i] == 5) && all(!=(0), fmk) && 100 in fmk)
+        end
+    end
+    # Errors.
+    function wallErr3(name, body; per = "[false, false, false]", extra = "")
+        yf = joinpath(wall3Dir, name * ".yaml")
+        write(yf, hdr((4.0, 3.0, 2.0), per) * extra * "obstacles:\n" * body * opt())
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    e1 = wallErr3("e_edge", box3("[0.4, 1.5, 0.4]", "[0.4, 0.4, 0.4]"))
+    check("wall3: a box on an edge of the box is an error", e1 !== nothing && occursin("more than one face", e1))
+    e2 = wallErr3("e_two", box3("[2.0, 1.5, 1.0]", "[0.4, 0.4, 1.0]"))
+    check("wall3: a box that joins two faces is an error", e2 !== nothing && occursin("more than one face", e2))
+    e3 = wallErr3("e_cross", box3("[1.5, 1.5, 0.2]", "[0.4, 0.4, 0.4]"))
+    check("wall3: a box that crosses a face is an error", e3 !== nothing && occursin("crosses or touches", e3))
+    e4 = wallErr3("e_per", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]"); per = "[false, false, true]")
+    check("wall3: a body on a periodic face is an error", e4 !== nothing && occursin("periodic", e4))
+    e5 = wallErr3("e_sphere", "  - shape: sphere\n    center: [1.5, 1.5, 0.4]\n    radius: 0.4\n")
+    check("wall3: a sphere that touches a face is an error", e5 !== nothing && occursin("crosses or touches", e5))
+    e6 = wallErr3("e_step", box3("[3.0, 1.5, 0.4]", "[0.4, 0.4, 0.4]"); extra = "step:\n  length: 1.0\n  height: 0.5\n")
+    check("wall3: a body on a wall in a box with a step is an error", e6 !== nothing && occursin("step", e6))
+    e7 = wallErr3("e_layers", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
+    check("wall3: boundary_layers on a body on a wall stop with a clear error", e7 !== nothing && occursin("on a wall", e7))
+    check("wall3: the contact finder gives the face of a flush box", W._wall_contacts3(Dict("shape" => "box", "center" => [1.5, 1.5, 0.4], "half_extents" => [0.4, 0.4, 0.4]), (4.0, 3.0, 2.0)) == [5])
+    check("wall3: the contact finder gives nothing for a sphere", isempty(W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.5, 0.4], "radius" => 0.4), (4.0, 3.0, 2.0))))
+end
+
 println("Cylinder and ellipsoid bodies (3-D)")
 let
     bodyDir = joinpath(dir, "bodies3d")

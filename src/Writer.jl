@@ -93,8 +93,8 @@ An obstacle record has the keys shape, center, and one more key.
 An obstacle that crosses the box is an error. Two obstacles with
 overlapping bounding boxes are an error. In a triangle mesh, a body can
 stand on one side of the box (see the README, section "Bodies on a wall
-(2-D)"). A body that touches two sides, or only one point of a side, is
-an error.
+(2-D)"). A box in a tetra mesh can stand on one face of the box. A body
+that touches two sides, or only one point of a side, is an error.
 
 The key step makes a backward-facing step. It has the keys length (xs)
 and height (h). The step is the block [0, xs] x [0, h] of the box. In 3-D
@@ -6332,6 +6332,33 @@ end
 #   2, s   the walk reached a boundary edge of segment s
 #   3, v   the point equals a vertex v
 function _facet_locate3(M::NamedTuple, f::Int, pu::Float64, pw::Float64, start::Int, hintA::Int, hintB::Int)
+    code, id = _facet_walk3(M, f, pu, pw, start, hintA, hintB)
+    code == 2 || return code, id
+    # A facet with a hole is not convex. The walk can stop at the edge of the hole although the point
+    # lies in the facet. Search all subfacets of the facet for the point.
+    for k in 1:M.nSF[]
+        (M.sfAlive[k] == 1 && M.sfFac[k] == f) || continue
+        inside = true
+        for i in 1:3
+            if _o2f3(M, f, M.sfV[][k, i], M.sfV[][k, i % 3 + 1], pu, pw) < 0
+                inside = false
+                break
+            end
+        end
+        inside || continue
+        for i in 1:3
+            v = M.sfV[][k, i]
+            if _proj_u3(M, f, M.vx[v], M.vy[v], M.vz[v]) == pu && _proj_w3(M, f, M.vx[v], M.vy[v], M.vz[v]) == pw
+                return 3, v
+            end
+        end
+        return 1, k
+    end
+    return code, id
+end
+
+# The walk of _facet_locate3 without the search of the whole facet.
+function _facet_walk3(M::NamedTuple, f::Int, pu::Float64, pw::Float64, start::Int, hintA::Int, hintB::Int)
     k = start
     steps = 0
     limit = 10 * M.nSF[] + 1000
@@ -6644,6 +6671,128 @@ function _build_step_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
             push!(tris, (vid(ib, jc), vid(ib + 1, jc), vid(ib + 1, jc + 1)))
             push!(tris, (vid(ib, jc), vid(ib + 1, jc + 1), vid(ib, jc + 1)))
         end
+        _facet_build3!(M, fid, tris)
+    end
+    return nothing
+end
+
+# Build the lattice of a box with bodies on its faces. Each axis has breakpoints at the two ends
+# of the box and at the two faces of every body on a wall. Between two breakpoints the cells have
+# the same width. The width is a multiple of qLat. A piece that lies in the extent of a body has cells
+# of about hObs. The other pieces have cells of about hMax. Return the coordinate arrays X, Y, Z
+# and a list with the lattice indices of each body on a wall.
+function _wall_lattice3(qLat::Float64, L::NTuple{3,Float64}, hMax::Float64, hObs::Float64,
+                        obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
+                        obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64}, touch::Vector{Int})
+    ctr = (obsCx, obsCy, obsCz)
+    hlf = (obsHx, obsHy, obsHz)
+    wallIds = [k for k in eachindex(touch) if touch[k] != 0]
+    tol = 1.0e-9 * maximum(L)
+    coords = Vector{Vector{Float64}}()
+    breakVal = Vector{Vector{Float64}}()
+    breakIdx = Vector{Vector{Int}}()
+    for a in 1:3
+        brk = Float64[0.0, L[a]]
+        for k in wallIds
+            push!(brk, ctr[a][k] - hlf[a][k]); push!(brk, ctr[a][k] + hlf[a][k])
+        end
+        sort!(brk)
+        uniq = Float64[brk[1]]
+        for v in brk[2:end]
+            v - uniq[end] > tol && push!(uniq, v)
+        end
+        xs = Float64[0.0]
+        idxOf = Int[0]
+        for q in 1:length(uniq) - 1
+            len = uniq[q + 1] - uniq[q]
+            mid = 0.5 * (uniq[q] + uniq[q + 1])
+            fine = any(k -> ctr[a][k] - hlf[a][k] < mid < ctr[a][k] + hlf[a][k], wallIds)
+            h = fine ? hObs : hMax
+            n = max(1, ceil(Int, len / h - 1.0e-9))
+            d = round(len / n / qLat) * qLat
+            for m in 1:n
+                push!(xs, xs[end] + d)
+            end
+            push!(idxOf, length(xs) - 1)
+        end
+        push!(coords, xs)
+        push!(breakVal, uniq)
+        push!(breakIdx, idxOf)
+    end
+    X = coords[1]; Y = coords[2]; Z = coords[3]
+    brkAll = ((breakVal[1], breakIdx[1]), (breakVal[2], breakIdx[2]), (breakVal[3], breakIdx[3]))
+    boxes = NamedTuple[]
+    for k in wallIds
+        lo = zeros(Int, 3); hi = zeros(Int, 3)
+        for a in 1:3
+            vals, idx = brkAll[a]
+            lo[a] = idx[argmin(abs.(vals .- (ctr[a][k] - hlf[a][k])))]
+            hi[a] = idx[argmin(abs.(vals .- (ctr[a][k] + hlf[a][k])))]
+        end
+        push!(boxes, (lo = (lo[1], lo[2], lo[3]), hi = (hi[1], hi[2], hi[3]), label = 100 + (k - 1), face = touch[k]))
+    end
+    return X, Y, Z, boxes
+end
+
+# Build the vertices, the facets and the segments of a box with bodies on its faces. The lattice
+# has the coordinates X, Y and Z. The outer facets 1 to 6 are the faces of the box in the order
+# xmin, xmax, ymin, ymax, zmin, zmax. A face that carries a body has a hole at the footprint. Each
+# body has the 5 facets that are not on the box. Both sides of the footprint edge use the same vertices.
+# A vertex gets the lowest label of the facets that it lies on. The function does not insert the
+# vertices into the 3-D triangulation.
+function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}, Z::Vector{Float64}, boxes)
+    nn = (length(X) - 1, length(Y) - 1, length(Z) - 1)
+    ax = (X, Y, Z)
+    # One facet has the normal axis a, the lattice index ia and the label. It also has the ranges of
+    # the two other axes. The list holes has the cells to skip, each as (ib0, ib1, ic0, ic1).
+    facets = NamedTuple[]
+    for a in 1:3, side in 0:1
+        b, c = _plane_axes(a)
+        holes = NTuple{4,Int}[]
+        for bx in boxes
+            bx.face == 2 * (a - 1) + side + 1 && push!(holes, (bx.lo[b], bx.hi[b], bx.lo[c], bx.hi[c]))
+        end
+        push!(facets, (a = a, ia = side * nn[a], label = 2 * (a - 1) + side + 1, holes = holes,
+                       b0 = 0, b1 = nn[b], c0 = 0, c1 = nn[c]))
+    end
+    for bx in boxes
+        for a in 1:3, side in 0:1
+            bx.face == 2 * (a - 1) + side + 1 && continue
+            b, c = _plane_axes(a)
+            push!(facets, (a = a, ia = side == 0 ? bx.lo[a] : bx.hi[a], label = bx.label, holes = NTuple{4,Int}[],
+                           b0 = bx.lo[b], b1 = bx.hi[b], c0 = bx.lo[c], c1 = bx.hi[c]))
+        end
+    end
+    function lattice_index(a::Int, ia::Int, ib::Int, ic::Int)
+        b, c = _plane_axes(a)
+        idx = [0, 0, 0]
+        idx[a] = ia; idx[b] = ib; idx[c] = ic
+        return (idx[1], idx[2], idx[3])
+    end
+    inHole(f, ib, ic) = any(h -> h[1] <= ib < h[2] && h[3] <= ic < h[4], f.holes)
+    # The triangles of each facet, as lattice keys. The label of a vertex is the lowest label of its facets.
+    label = Dict{NTuple{3,Int},Int}()
+    triKeys = Vector{Vector{NTuple{3,NTuple{3,Int}}}}()
+    for f in facets
+        keys3 = NTuple{3,NTuple{3,Int}}[]
+        k(ib, ic) = lattice_index(f.a, f.ia, ib, ic)
+        for jc in f.c0:f.c1 - 1, ib in f.b0:f.b1 - 1
+            inHole(f, ib, jc) && continue
+            push!(keys3, (k(ib, jc), k(ib + 1, jc), k(ib + 1, jc + 1)))
+            push!(keys3, (k(ib, jc), k(ib + 1, jc + 1), k(ib, jc + 1)))
+        end
+        for t in keys3, key in t
+            label[key] = min(get(label, key, typemax(Int)), f.label)
+        end
+        push!(triKeys, keys3)
+    end
+    lattice = Dict{NTuple{3,Int},Int}()
+    for key in sort(collect(keys(label)))
+        lattice[key] = _add_vertex3!(M, X[key[1] + 1], Y[key[2] + 1], Z[key[3] + 1], label[key], 0)
+    end
+    for (fi, f) in enumerate(facets)
+        fid = _add_facet3!(M, f.label, f.a)
+        tris = NTuple{3,Int}[(lattice[t[1]], lattice[t[2]], lattice[t[3]]) for t in triKeys[fi]]
         _facet_build3!(M, fid, tris)
     end
     return nothing
@@ -7559,8 +7708,27 @@ end
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
-function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing)
-    isempty(obstacles) && return
+# Return the number of the box face that a 3-D body touches, or an empty list. The faces are 1 and 2
+# for x, 3 and 4 for y, 5 and 6 for z, low then high. Only a box body can touch a face in 3-D. The
+# face of the body must lie on the face of the box.
+function _wall_contacts3(obs, box::Tuple)
+    get(obs, "shape", nothing) == "box" || return Int[]
+    c = get(obs, "center", nothing); he = get(obs, "half_extents", nothing)
+    (c === nothing || he === nothing || length(c) != 3 || length(he) != 3) && return Int[]
+    tol = 1.0e-9 * maximum(box)
+    faces = Int[]
+    for d in 1:3
+        abs(c[d] - he[d]) <= tol && push!(faces, 2 * d - 1)
+        abs(c[d] + he[d] - box[d]) <= tol && push!(faces, 2 * d)
+    end
+    return faces
+end
+
+# Check the bodies of a 3-D mesh. Return a Vector with the box face that each body touches (0 for none).
+# per tells which box directions are periodic.
+function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing, per = (false, false, false))
+    touch = zeros(Int, length(obstacles))
+    isempty(obstacles) && return touch
     lo = Vector{Vector{Float64}}()
     hi = Vector{Vector{Float64}}()
     for (i, obs) in enumerate(obstacles)
@@ -7590,12 +7758,27 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             (he === nothing || length(he) != 3 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 3 positive entries")
             half = Float64.(he)
         end
+        faces = _wall_contacts3(obs, box)
+        length(faces) > 1 && error("obstacle $idx: touches more than one face of the box (faces $(join(faces, ", "))). A body may touch one face only")
+        dContact = 0
+        if length(faces) == 1
+            step === nothing || error("obstacle $idx: a body on a wall does not work in a box with a step yet")
+            dContact = div(faces[1] + 1, 2)
+            per[dContact] && error("obstacle $idx: touches the box face $(faces[1]), which is periodic")
+            touch[i] = faces[1]
+        end
         for d in 1:3
+            d == dContact && continue
             if c[d] - half[d] <= 0 || c[d] + half[d] >= box[d]
                 error("obstacle $idx: crosses or touches the box boundary along axis $(_dirs()[d])")
             end
             gap = min(c[d] - half[d], box[d] - c[d] - half[d])
             gap < hObs && _log(logBuf, "  [warn] obstacle $idx: the gap to the box along axis $(_dirs()[d]) is smaller than mesh_size_obstacle")
+        end
+        if dContact != 0
+            # The body ends on the face. Its other end must stay inside the box.
+            (c[dContact] - half[dContact] < -1.0e-9 * maximum(box) || c[dContact] + half[dContact] > box[dContact] + 1.0e-9 * maximum(box)) &&
+                error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dContact])")
         end
         push!(lo, c .- half)
         push!(hi, c .+ half)
@@ -7621,6 +7804,7 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             end
         end
     end
+    return touch
 end
 
 # Check the keys of a cylinder and return its data. The key axis is
@@ -7639,8 +7823,10 @@ function _cylinder_data3(obs, idx::Int)
 end
 
 # Build the record of one obstacle for the HDF5 file.
-function _obstacle_record3(obs, marker::Int)
+function _obstacle_record3(obs, marker::Int, wall::Int = 0)
     center = Tuple(Float64.(obs["center"]))
+    # A body on a wall has the extra field wall, the number of the box face. Other bodies have no such field.
+    extra = wall == 0 ? NamedTuple() : (wall=wall,)
     if obs["shape"] == "sphere"
         return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
     elseif obs["shape"] == "cylinder"
@@ -7650,7 +7836,7 @@ function _obstacle_record3(obs, marker::Int)
     elseif obs["shape"] == "ellipsoid"
         return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker)
     else
-        return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker), extra)
     end
 end
 
@@ -8025,10 +8211,13 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
                               obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
-                              stepL::Float64 = 0.0, stepH::Float64 = 0.0)
+                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                              touch::Vector{Int} = zeros(Int, length(obsKind)))
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
+    hasWall = any(!=(0), touch)
+    hasStep && hasWall && error("internal error: a body on a wall does not work with a step")
     hObsUsed = (nObs == 0 && !hasStep) ? hMax : hObs
     M = _new_mesher3(4096, 16384, 1024, 1024, maxVertices)
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsCz[] = obsCz
@@ -8053,12 +8242,20 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
         stepOut = (length = X[ix0 + 1], height = Y[jy0 + 1])
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_step_plc3!(M, X, Y, Z, ix0, jy0)
+    elseif hasWall
+        # Bodies on a wall: the lattice has lines on the faces of the bodies.
+        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz, touch)
+        Lq = (X[end], Y[end], Z[end])
+        c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
+        _build_wall_plc3!(M, X, Y, Z, boxes)
     else
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_box_plc3!(M, (0.0, 0.0, 0.0), dBox, nBox, (1, 2, 3, 4, 5, 6))
     end
     for i in 1:nObs
         label = 100 + (i - 1)
+        # A body on a wall is part of the lattice of the box.
+        touch[i] != 0 && continue
         if obsKind[i] == 1
             level = _sphere_level3(obsHx[i], hObsUsed)
             _build_sphere_plc3!(M, obsCx[i], obsCy[i], obsCz[i], obsHx[i], level, label)
@@ -10206,9 +10403,11 @@ end
 # boundary and the walls. See the comment at the top of the section on
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
-    for obs in cfg["obstacles"]
+    for (i, obs) in enumerate(cfg["obstacles"])
         obs["shape"] in ("cylinder", "ellipsoid") &&
             error("boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
+        isempty(_wall_contacts3(obs, cfg["box_length"])) ||
+            error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
@@ -10435,7 +10634,7 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
     opts = cfg["mesh_options"]
     step = cfg["step"]
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : opts.meshSizeObstacle
-    _validate_obstacles3(logBuf, obstacles, L, hObs, step)
+    touch = _validate_obstacles3(logBuf, obstacles, L, hObs, step, per)
 
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
@@ -10461,14 +10660,14 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
             he = Float64.(obs["half_extents"])
             obsHx[i] = he[1]; obsHy[i] = he[2]; obsHz[i] = he[3]
         end
-        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1)))
+        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1), touch[i]))
     end
 
     pts, cells, edges, c2e, ptMk, info = _triangulate_domain3(logBuf,
         L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch)
     _log(logBuf, "  tetra: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  dihedral angles: smallest $(round(info.minDihedralDeg, digits = 2)), largest $(round(info.maxDihedralDeg, digits = 2)) degrees")
     _log(logBuf, "  cells with a dihedral angle below $(info.goalDeg) degrees: $(info.nBelowStart) before the flips, $(info.nBelowGoal) at the end ($(info.flipsDone) flips)")
@@ -10752,7 +10951,7 @@ end
 # marker of the obstacle. A face on a box side has the number of the
 # side, and the lowest number wins. The function returns 0 when no rule
 # applies.
-function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing)
+function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing, wallBodies = ())
     ma = Int(ptMk[a])
     if ma >= 100 && ma == ptMk[b] && ma == ptMk[c]
         return ma
@@ -10779,7 +10978,31 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
         onFloor && return floorMk
         onFace && return faceMk
     end
+    # A face of a body on a wall. Its vertices on the wall have the marker of the box side, so the
+    # test uses the faces of the body. The box sides above have priority.
+    for wb in wallBodies
+        for d in 1:3, plane in (wb.lo[d], wb.hi[d])
+            onPlane = true
+            for v in (a, b, c)
+                onPlane = onPlane && abs(pts[v, d] - plane) < tol
+                for e in 1:3
+                    onPlane = onPlane && pts[v, e] >= wb.lo[e] - tol && pts[v, e] <= wb.hi[e] + tol
+                end
+            end
+            onPlane && return wb.marker
+        end
+    end
     return 0
+end
+
+# Return the boxes of the bodies on a wall, with their markers. The list is empty for a mesh with no such body.
+function _wall_bodies3(obstacles)
+    out = NamedTuple[]
+    for obs in obstacles
+        hasproperty(obs, :wall) || continue
+        push!(out, (lo = collect(obs.center) .- collect(obs.half_extents), hi = collect(obs.center) .+ collect(obs.half_extents), marker = obs.marker))
+    end
+    return out
 end
 
 # Find the boundary faces of a mesh of tetrahedra. A boundary face belongs
@@ -10871,12 +11094,12 @@ end
 
 # Return the marker of each boundary face, and the number of faces that
 # have no marker. The rule is the rule of _boundary_face_marker3.
-function _boundary_face_markers3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, faceVerts::Matrix{Int}, step = nothing)
+function _boundary_face_markers3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, faceVerts::Matrix{Int}, step = nothing, wallBodies = ())
     nB = size(faceVerts, 1)
     faceMk = zeros(Int32, nB)
     nNone = 0
     for i in 1:nB
-        mk = _boundary_face_marker3(pts, ptMk, box, faceVerts[i, 1], faceVerts[i, 2], faceVerts[i, 3], step)
+        mk = _boundary_face_marker3(pts, ptMk, box, faceVerts[i, 1], faceVerts[i, 2], faceVerts[i, 3], step, wallBodies)
         faceMk[i] = Int32(mk)
         mk == 0 && (nNone += 1)
     end
@@ -10945,10 +11168,11 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     ptMkF[1:nV] = ptMk
     nNoMarker = 0
     firstBad = zeros(Float64, 3, 3)
+    wallBodies = _wall_bodies3(res.obstacles)
     for c in 1:nC, f in 1:4
         nbr[c, f] == 0 || continue
         fv = _face3(f)
-        mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step)
+        mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step, wallBodies)
         if mk == 0
             nNoMarker += 1
             nNoMarker == 1 && (firstBad = [pts[cells[c, fv[r]], d] for r in 1:3, d in 1:3])
@@ -12087,7 +12311,7 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
     if dim == 3
         _log(logBuf, "Finding the boundary faces …")
         faceVerts, faceCell = _boundary_faces3(cells, pts3d)
-        faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step)
+        faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step, _wall_bodies3(res.obstacles))
         nNoMarker > 0 && _log(logBuf, "  [warn] $nNoMarker boundary faces have no marker")
         _log(logBuf, "  $(length(faceCell)) boundary faces")
         faceVertsOut = faceVerts .- 1

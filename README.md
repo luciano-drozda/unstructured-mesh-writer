@@ -571,9 +571,9 @@ A corner with an interior angle below 60 degrees is a tip. The writer splits the
 
 `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
 
-### Bodies on a wall (2-D)
+### Bodies on a wall (2-D and 3-D)
 
-A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. The writer sees the contact from the shape.
+A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
 
 | Shape | Contact |
 |---|---|
@@ -603,6 +603,19 @@ Some rules:
 - `boundary_layers` and a step do not work with a body on a wall yet. The writer stops with an error.
 - `naca4` and `ellipse` bodies cannot touch the side, because their outline has no flat edge.
 
+**3-D.** A `box` body stands on a face of the box when one face of the body lies on the face of the box, for example a cube on a floor.
+
+```yaml
+mesh_type: tetra
+box_length: [4.0, 3.0, 2.0]
+obstacles:
+  - shape: box
+    center: [1.5, 1.5, 0.4]      # the bottom of the cube is on z = 0
+    half_extents: [0.4, 0.4, 0.4]
+```
+
+The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only, no periodic face, no step, no `boundary_layers`. The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
+
 ### Cylinders and ellipsoids (3-D)
 
 A `tetra` obstacle can be a cylinder or an ellipsoid. Both get the marker 100 + i, like a sphere.
@@ -627,7 +640,7 @@ Limits:
 
 - The axis of a cylinder is one of the 3 coordinate axes.
 - The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
-- Both bodies must lie inside the box. A body on a wall is not available yet.
+- Both bodies must lie inside the box. A cylinder or an ellipsoid on a wall is not available yet.
 - `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
 - A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
 
@@ -635,7 +648,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4298 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4323 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
