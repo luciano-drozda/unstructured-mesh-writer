@@ -379,6 +379,29 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T25: a cube on the floor of a 3-D channel (v0.0.72)
+
+The case `flow_wall3d` has a channel 4 by 2 by 2. A cube of side 0.6 stands on the floor at (1.2, 1). The mesh has 2 levels (4941 and 39528 cells). The job ran on one A30 (Slurm job 2135099, node `krakenngpu01`).
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps |
+|---|---|---|
+| 0 | 4941 | 4e-14 (p), 2e-14 (ux, uy, uz) |
+| 1 | 39528 | 2e-14 (p), 1e-15 (ux, uy, uz) |
+
+The numbers of iterations are the same on both backends. The march of 60 steps on the finest level gives the kinetic energy 0.722908, the largest speed 0.5418 and the change 2.0e-4 in the last step. The CPU run in the sandbox gives the same kinetic energy to 13 digits.
+
+## T24: a block and a half disk on the floor of a 2-D channel (v0.0.71)
+
+The case `flow_wall2d` has a channel 4 by 1. A rectangle (half extents 0.2 and 0.2) stands on the floor at x = 1.2. A half disk (radius 0.3) stands on the floor at x = 2.6. The mesh has 3 levels (769, 3076 and 12304 cells) with `boundary: projected`. The job ran on one A30 (Slurm job 2135098, node `krakenngpu01`).
+
+| Level | Cells | CPU and GPU, largest relative difference after 20 steps |
+|---|---|---|
+| 0 | 769 | 6e-13 (p), 8e-14 (ux, uy) |
+| 1 | 3076 | 4e-15 (p), 7e-16 (ux, uy) |
+| 2 | 12304 | 2e-12 (p), 6e-12 (ux), 4e-12 (uy) |
+
+The march of 60 steps on the finest level gives the kinetic energy 0.246906, the largest speed 0.7003 and the change 1.2e-4 in the last step. The CPU run in the sandbox gives the same kinetic energy to the digits shown. The numbers of iterations are the same on both backends, except one count of the momentum solve on level 2 (86 and 87).
+
 ## T23: a cylinder and an ellipsoid in a 3-D channel (v0.0.69)
 
 The case `flow_bodies3d` has a channel 4 by 2 by 2. A cylinder (radius 0.35, length 0.9, axis z) is at (1.2, 1, 1). An ellipsoid (radii 0.6, 0.45, 0.4) is at (2.7, 1, 1). The mesh has 2 levels (9570 and 76560 cells) and no boundary layers. The inflow at the marker 1 is a plug of speed 0.3. The walls and the bodies have no slip, and the viscosity is 1e-2. The script is `bodies3d_main.jl`. The raw data are in `results/t23_bodies3d.json`. The run used the A30 of the node `krakenngpu01`, Julia 1.11.9 and Writer v0.0.69. The job took 130 seconds.
@@ -458,6 +481,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 15. **The sphere on 4 levels (v0.0.66).** The orders of the kinetic energy and the drag are 1.8 to 1.9 on the last three of four levels, for the fixed and for the projected sphere. The orders of 1.4 to 1.5 on three levels came from the coarse levels. The fixed sphere converges to a drag that is 2.5 % below that of the projected sphere, because its polyhedron keeps 96.6 % of the volume. The mean pressure at the inlet does not converge on these four levels, and the cause is open.
 16. **Polygon bodies on the GPU (v0.0.67).** The flow solver runs on the meshes of a NACA 0012 airfoil with a hierarchy of 3 levels. The GPU and the CPU agree to 3e-11 (T22). The boundary layers on such a body are not available yet.
 17. **3-D cylinder and ellipsoid on the GPU (v0.0.69).** The flow solver runs on the tetrahedral meshes of a cylinder and an ellipsoid with a hierarchy of 2 levels. The GPU and the CPU agree to 8e-13 or better (T23). The boundary layers on these bodies are not available yet.
+18. **Bodies on a wall in 2-D on the GPU (v0.0.71).** The flow solver runs on the meshes of a block and a half disk on the floor, with a hierarchy of 3 levels and projected boundary points. The GPU and the CPU agree to 6e-12 or better (T24).
+19. **A cube on the floor in 3-D on the GPU (v0.0.72).** The flow solver runs on the tetrahedral meshes of a cube on the floor, with a hierarchy of 2 levels. The GPU and the CPU agree to 4e-14 or better (T25).
 
 ## Reproduce
 
