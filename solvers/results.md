@@ -379,6 +379,17 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T23: a cylinder and an ellipsoid in a 3-D channel (v0.0.69)
+
+The case `flow_bodies3d` has a channel 4 by 2 by 2. A cylinder (radius 0.35, length 0.9, axis z) is at (1.2, 1, 1). An ellipsoid (radii 0.6, 0.45, 0.4) is at (2.7, 1, 1). The mesh has 2 levels (9570 and 76560 cells) and no boundary layers. The inflow at the marker 1 is a plug of speed 0.3. The walls and the bodies have no slip, and the viscosity is 1e-2. The script is `bodies3d_main.jl`. The raw data are in `results/t23_bodies3d.json`. The run used the A30 of the node `krakenngpu01`, Julia 1.11.9 and Writer v0.0.69. The job took 130 seconds.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps |
+|---|---|---|
+| 0 | 9570 | 8e-13 (p), 2e-13 (ux, uy, uz) |
+| 1 | 76560 | 4e-15 (p), 1e-15 (ux, uy, uz) |
+
+The numbers of iterations are the same on both backends. The march of 60 steps on the finest level gives the kinetic energy 0.708916, the largest speed 0.5190 and the change 1.1e-5 in the last step. The GPU run and the CPU run in the sandbox agree to 15 digits for the kinetic energy. The march takes 3.7 seconds on the GPU and 92 seconds on the CPU of the sandbox.
+
 ## T22: a NACA 0012 airfoil in a channel (v0.0.67)
 
 The case `flow_naca` has a channel 2.2 by 0.41 and a NACA 0012 airfoil with the chord 0.2 at 5 degrees. The quarter chord is at (0.45, 0.205). The mesh has 3 levels (678, 2712 and 10848 cells) and no boundary layers, because `boundary_layers` do not work with a polygon body yet. The flow is the inflow of T13 with the viscosity 1e-3, so the Reynolds number of the chord is 40. The script is `airfoil_main.jl`. The raw data are in `results/t22_naca.json`. The run used the A30 of the node `krakenngpu06`, Julia 1.11.9 and Writer v0.0.67.
@@ -446,6 +457,7 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 14. **Smoke run of the channel (S5, v0.0.65).** The channel `flow_channel3d` with layers runs 1 000 steps on the levels 1 and 2 with and without the Smagorinsky model. The energy is bounded, no value is NaN, the bulk velocity holds. A control that adds to the force in each step makes the bulk velocity swing with a period of about 10 steps and no decay. A proportional control does not.
 15. **The sphere on 4 levels (v0.0.66).** The orders of the kinetic energy and the drag are 1.8 to 1.9 on the last three of four levels, for the fixed and for the projected sphere. The orders of 1.4 to 1.5 on three levels came from the coarse levels. The fixed sphere converges to a drag that is 2.5 % below that of the projected sphere, because its polyhedron keeps 96.6 % of the volume. The mean pressure at the inlet does not converge on these four levels, and the cause is open.
 16. **Polygon bodies on the GPU (v0.0.67).** The flow solver runs on the meshes of a NACA 0012 airfoil with a hierarchy of 3 levels. The GPU and the CPU agree to 3e-11 (T22). The boundary layers on such a body are not available yet.
+17. **3-D cylinder and ellipsoid on the GPU (v0.0.69).** The flow solver runs on the tetrahedral meshes of a cylinder and an ellipsoid with a hierarchy of 2 levels. The GPU and the CPU agree to 8e-13 or better (T23). The boundary layers on these bodies are not available yet.
 
 ## Reproduce
 
