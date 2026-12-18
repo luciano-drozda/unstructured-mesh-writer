@@ -4411,6 +4411,130 @@ let
     check("point markers: the points on the polygon boundary get 10, the inner point 0", ptMk == Int32[10, 10, 0])
 end
 
+println("Bodies on a wall (2-D)")
+let
+    wallDir = joinpath(dir, "walls")
+    mkpath(wallDir)
+    hdr(L, per = "[false, false]") = "mesh_type: triangle\nbox_length: [$(L[1]), $(L[2])]\nperiodic: $per\n"
+    opt = "mesh_options:\n  mesh_size: 0.3\n  mesh_size_obstacle: 0.1\n"
+    # Run a config. Return the area, the cells, and the boundary figures that a closed domain needs.
+    function runWall(name, body; L = (6.0, 3.0), per = "[false, false]", extra = "")
+        yf = joinpath(wallDir, name * ".yaml")
+        write(yf, hdr(L, per) * extra * "obstacles:\n" * body * opt)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(wallDir, name * ".h5"), "r") do f
+            cells = HDF5.read(f["cell_to_vertex"]) .+ 1
+            em = HDF5.read(f["boundary/edge_markers"])
+            pm = HDF5.read(f["boundary/point_markers"])
+            vol = HDF5.read(f["cell_vol"])
+            cnt = Dict{Tuple{Int,Int},Int}()
+            for c in 1:size(cells, 2), (i, j) in ((1, 2), (2, 3), (3, 1))
+                a, b = cells[i, c], cells[j, c]
+                k = (min(a, b), max(a, b))
+                cnt[k] = get(cnt, k, 0) + 1
+            end
+            bnd = [k for (k, v) in cnt if v == 1]
+            deg = Dict{Int,Int}()
+            for (a, b) in bnd
+                deg[a] = get(deg, a, 0) + 1
+                deg[b] = get(deg, b, 0) + 1
+            end
+            oa = Dict(String(k) => HDF5.read_attribute(f["obstacles/obstacle_0"], k) for k in keys(HDF5.attributes(f["obstacles/obstacle_0"])))
+            (area = sum(vol), minVol = minimum(vol), nCells = length(vol), edgeMk = em, nBnd = length(bnd),
+             closed = all(==(2), values(deg)), allMarked = count(!=(0), em) == length(bnd),
+             ptMk = pm, minAngle = HDF5.read_attribute(f, "min_angle_deg"), obs = oa)
+        end
+    end
+    rect = "  - shape: rectangle\n    center: [2.0, 0.4]\n    half_extents: [0.5, 0.4]\n"
+    rF = runWall("floor_rect", rect)
+    check("wall: a rectangle on the floor, the area is the box minus the body", abs(rF.area - (18.0 - 0.8)) < 1e-9)
+    check("wall: a rectangle on the floor, the boundary is one closed loop with a marker on each edge", rF.closed && rF.allMarked && rF.minVol > 0)
+    check("wall: a rectangle on the floor, the box sides and the body have markers", all(m -> count(==(m), rF.edgeMk) > 0, (1, 2, 3, 4, 10)))
+    check("wall: the record has the number of the side", rF.obs["wall"] == 1)
+    check("wall: no edge has a marker that is not a side or the body", all(m -> m in (0, 1, 2, 3, 4, 10), rF.edgeMk))
+    check("wall: the minimum angle is at least 20 degrees", rF.minAngle >= 20.0)
+    # A half disk on the floor.
+    rH = runWall("floor_disk", "  - shape: circle\n    center: [2.0, 0.0]\n    radius: 0.6\n")
+    exactH = 18.0 - 0.5 * pi * 0.36
+    check("wall: a half disk on the floor, the area is within 0.1 percent of the exact area", abs(rH.area - exactH) < 1e-3 * exactH)
+    check("wall: a half disk, a closed boundary with a marker on each edge", rH.closed && rH.allMarked && rH.minVol > 0)
+    check("wall: a half disk, the wall points keep the marker 1", count(==(1), rH.ptMk) > 20)
+    # Each side of the box.
+    rR = runWall("right_poly", "  - shape: polygon\n    points: [[6.0,0.5],[5.0,0.5],[5.4,1.5],[6.0,1.5]]\n")
+    check("wall: a polygon on the right side, the area is exact", abs(rR.area - (18.0 - 0.8)) < 1e-9 && rR.closed && rR.allMarked)
+    check("wall: the polygon on the right side has the side number 2", rR.obs["wall"] == 2)
+    rT = runWall("top_disk", "  - shape: circle\n    center: [3.0, 3.0]\n    radius: 0.5\n")
+    check("wall: a half disk on the top, a closed boundary", rT.closed && rT.allMarked && rT.obs["wall"] == 3 && rT.minVol > 0)
+    rL = runWall("left_rect", "  - shape: rectangle\n    center: [0.4, 1.5]\n    half_extents: [0.4, 0.5]\n")
+    check("wall: a rectangle on the left side, the area is exact", abs(rL.area - (18.0 - 0.8)) < 1e-9 && rL.closed && rL.obs["wall"] == 4)
+    # Two bodies on one side, with a periodic direction along the wall.
+    two = rect * "  - shape: circle\n    center: [5.0, 0.0]\n    radius: 0.7\n"
+    rP = runWall("two_per", two; L = (8.0, 3.0), per = "[true, false]")
+    check("wall: two bodies on the floor in a box periodic along x, the area is exact", abs(rP.area - (24.0 - 0.8 - 0.5 * pi * 0.49)) < 2e-2 && rP.closed && rP.allMarked)
+    check("wall: two bodies, the markers 10 and 11 both appear", count(==(10), rP.edgeMk) > 0 && count(==(11), rP.edgeMk) > 0)
+    # A wall body in a box that is periodic across: the sides at the ends stay paired.
+    rQ = runWall("top_per", "  - shape: circle\n    center: [0.0, 1.5]\n    radius: 0.6\n  - shape: rectangle\n    center: [5.5, 1.0]\n    half_extents: [0.5, 0.3]\n"; per = "[false, true]")
+    check("wall: bodies on the left and right sides in a box periodic along y", abs(rQ.area - (18.0 - 0.6 - 0.5 * pi * 0.36)) < 2e-2 && rQ.closed && rQ.allMarked)
+    # A body with an obtuse corner on the wall: the domain has an acute corner at the wall.
+    rO = runWall("para", "  - shape: polygon\n    points: [[1.0,0.0],[3.0,0.0],[3.8,0.3],[1.8,0.3]]\n")
+    check("wall: an acute corner of the domain (20 degrees) meshes and keeps the area", abs(rO.area - (18.0 - 0.6)) < 1e-9 && rO.closed && rO.minVol > 0 && rO.minAngle >= 18.0)
+    rW = runWall("wedge", "  - shape: polygon\n    points: [[1.0,0.0],[3.0,0.0],[2.0,1.0]]\n")
+    check("wall: a triangle on the floor", abs(rW.area - (18.0 - 1.0)) < 1e-9 && rW.closed && rW.minVol > 0)
+    # The file of a mesh without a wall body has no wall attribute.
+    rN = runWall("no_wall", "  - shape: rectangle\n    center: [2.0, 1.0]\n    half_extents: [0.5, 0.4]\n")
+    check("wall: a body inside the box has no wall attribute", !haskey(rN.obs, "wall"))
+    # Hierarchies with a wall body: the wall points stay on the wall and the arc points reach the circle.
+    for bd in ("frozen", "projected")
+        yh = joinpath(wallDir, "h_$bd.yaml")
+        write(yh, hdr((6.0, 3.0)) * "obstacles:\n  - shape: circle\n    center: [2.0, 0.0]\n    radius: 0.6\n  - shape: rectangle\n    center: [4.5, 0.4]\n    half_extents: [0.5, 0.4]\n" *
+                  "mesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nhierarchy:\n  levels: 2\n  boundary: $bd\n")
+        redirect_stdout(devnull) do
+            genmain(yh)
+        end
+        HDF5.h5open(joinpath(wallDir, "h_$(bd)_L1.h5"), "r") do f
+            pts = HDF5.read(f["points"]); pm = HDF5.read(f["boundary/point_markers"])
+            wallPts = [i for i in eachindex(pm) if pm[i] == 1]
+            arc = [i for i in eachindex(pm) if pm[i] == 10]
+            devArc = maximum(abs(hypot(pts[1, i] - 2.0, pts[2, i]) - 0.6) for i in arc)
+            check("wall: hierarchy $bd, the points of the floor stay on y = 0", all(abs(pts[2, i]) < 1e-12 for i in wallPts))
+            if bd == "projected"
+                check("wall: hierarchy projected, the points of the half disk are on the circle", devArc < 1e-12)
+            else
+                check("wall: hierarchy frozen, the points of the half disk are not moved onto the circle", devArc > 1e-4)
+            end
+        end
+    end
+    # Errors.
+    function wallErr(name, body; per = "[false, false]", extra = "")
+        yf = joinpath(wallDir, name * ".yaml")
+        write(yf, hdr((6.0, 3.0), per) * extra * "obstacles:\n" * body * opt)
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    e1 = wallErr("e_corner", "  - shape: rectangle\n    center: [0.5, 0.5]\n    half_extents: [0.5, 0.5]\n")
+    check("wall: a body in a corner is an error", e1 !== nothing && occursin("more than one side", e1))
+    e2 = wallErr("e_two", "  - shape: rectangle\n    center: [3.0, 1.5]\n    half_extents: [0.5, 1.5]\n")
+    check("wall: a body that joins two sides is an error", e2 !== nothing && occursin("more than one side", e2))
+    e3 = wallErr("e_cross", "  - shape: rectangle\n    center: [2.0, 0.2]\n    half_extents: [0.5, 0.4]\n")
+    check("wall: a body that crosses a side is an error", e3 !== nothing && occursin("crosses or touches", e3))
+    e4 = wallErr("e_tangent", "  - shape: circle\n    center: [2.0, 0.6]\n    radius: 0.6\n")
+    check("wall: a circle that only touches a side is an error", e4 !== nothing && occursin("crosses or touches", e4))
+    e5 = wallErr("e_point", "  - shape: polygon\n    points: [[2,0],[3,1],[1,1]]\n")
+    check("wall: a polygon that touches a side at one point is an error", e5 !== nothing && occursin("at a point", e5))
+    e6 = wallErr("e_per", rect; per = "[false, true]")
+    check("wall: a body on a periodic side is an error", e6 !== nothing && occursin("periodic", e6))
+    e7 = wallErr("e_near", "  - shape: rectangle\n    center: [0.52, 0.4]\n    half_extents: [0.5, 0.4]\n")
+    check("wall: a body too close to a corner is an error", e7 !== nothing && occursin("too close to a corner", e7))
+    e8 = wallErr("e_step", "  - shape: rectangle\n    center: [4.0, 0.4]\n    half_extents: [0.5, 0.4]\n"; extra = "step:\n  length: 1.0\n  height: 0.5\n")
+    check("wall: a body on a wall in a box with a step is an error", e8 !== nothing && occursin("step", e8))
+    e9 = wallErr("e_layers", rect * "boundary_layers:\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.2\n    layers: 3\n")
+    check("wall: boundary_layers on a body on a wall stop with a clear error", e9 !== nothing && occursin("on a wall", e9))
+    # Kernel level: the contact finder and the ring builder.
+    check("wall: the contact finder gives the side of a flush rectangle", W._wall_contacts2(Dict("shape" => "rectangle", "center" => [2.0, 0.4], "half_extents" => [0.5, 0.4]), 0, 0.1, (6.0, 3.0)) == [1])
+    check("wall: the contact finder gives nothing for a body inside the box", isempty(W._wall_contacts2(Dict("shape" => "circle", "center" => [2.0, 1.0], "radius" => 0.5), 0, 0.1, (6.0, 3.0))))
+end
+
 println("Cylinder and ellipsoid bodies (3-D)")
 let
     bodyDir = joinpath(dir, "bodies3d")

@@ -565,11 +565,43 @@ obstacles:
 | `naca4` | `code`: 4 digits. `chord`, `center`. `angle_of_attack` (default 0), `trailing_edge` (`sharp` by default). The outline follows the closed form of the thickness with the cosine spacing. The spacing follows the size `mesh_size_obstacle`. |
 | `ellipse` | `radii` (2 entries), `center`, `angle` (default 0). The polygon is inscribed in the ellipse. |
 
-The writer checks each outline. The polygon must be simple, with no crossing or touching edges. It must have an area. It must not touch the box or another body. A corner closer than 0.25 times `mesh_size_obstacle` to its neighbour gives a `[warn]` line. The writer writes the outline in the group of the obstacle, as the attributes `points_x` and `points_y`. For `naca4` and `ellipse` the attribute `curve_error` gives the largest distance from the polygon to the exact curve, measured at the middle of each edge. It falls by about 4 when `mesh_size_obstacle` is halved.
+The writer checks each outline. The polygon must be simple, with no crossing or touching edges. It must have an area. It must not touch another body. It can stand on one side of the box (see the next section). A corner closer than 0.25 times `mesh_size_obstacle` to its neighbour gives a `[warn]` line. The writer writes the outline in the group of the obstacle, as the attributes `points_x` and `points_y`. For `naca4` and `ellipse` the attribute `curve_error` gives the largest distance from the polygon to the exact curve, measured at the middle of each edge. It falls by about 4 when `mesh_size_obstacle` is halved.
 
 A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
 
 `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+
+### Bodies on a wall (2-D)
+
+A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. The writer sees the contact from the shape.
+
+| Shape | Contact |
+|---|---|
+| `rectangle` | One side of the rectangle lies on a side of the box. |
+| `polygon` | One edge lies on a side of the box. The points on the side must be one run of edges. A polygon that touches the side at one point is an error. |
+| `circle` | The center lies on a side of the box. The body is a half disk. The radius stays the radius of the circle. |
+
+```yaml
+obstacles:
+  - shape: rectangle
+    center: [2.0, 0.4]       # the bottom of the rectangle is on y = 0
+    half_extents: [0.5, 0.4]
+  - shape: circle
+    center: [5.0, 0.0]       # a half disk on the floor
+    radius: 0.7
+```
+
+The mesh has no cell under the footprint. The boundary of the domain runs along the side, over the body and down to the side again. The edges of the body have the marker 10 + i. The edges of the side have the marker of the side. A vertex on the side and on the body has the lower marker, which is the marker of the side. The group of the obstacle has the attribute `wall`, the number of the side (1 bottom, 2 right, 3 top, 4 left). A body that is not on a wall has no such attribute. The captured area in the log is the area of the half disk for a circle.
+
+Some rules:
+
+- A body can touch one side only. A body in a corner, a body that joins two sides, and a body that crosses a side are errors.
+- The body must stay at least `0.5 * mesh_size_obstacle` from a corner of the box and from another body on the same side.
+- The side that carries the body cannot be periodic. The other direction can be periodic, and the bodies on a side keep the periodic pairs of the sides.
+- If the body has an obtuse corner on the wall, the domain has an acute corner there. The mesher refines it in rings. A corner of 20 degrees meshes, as the tests show.
+- Hierarchies work. With `boundary: projected` the points of a half disk go to the circle, and the points on the side stay on the side.
+- `boundary_layers` and a step do not work with a body on a wall yet. The writer stops with an error.
+- `naca4` and `ellipse` bodies cannot touch the side, because their outline has no flat edge.
 
 ### Cylinders and ellipsoids (3-D)
 
@@ -603,7 +635,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4264 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4298 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

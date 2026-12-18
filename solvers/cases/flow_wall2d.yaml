@@ -1,0 +1,16 @@
+mesh_type: triangle
+box_length: [4.0, 1.0]
+periodic: [false, false]
+obstacles:
+  - shape: rectangle
+    center: [1.2, 0.2]
+    half_extents: [0.2, 0.2]
+  - shape: circle
+    center: [2.6, 0.0]
+    radius: 0.3
+mesh_options:
+  mesh_size: 0.2
+  mesh_size_obstacle: 0.05
+hierarchy:
+  levels: 3
+  boundary: projected
