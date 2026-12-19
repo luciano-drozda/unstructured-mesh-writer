@@ -4698,13 +4698,13 @@ let
     opt(h = 0.5, ho = 0.2) = "mesh_options:\n  mesh_size: $h\n  mesh_size_obstacle: $ho\n"
     box3(c, h) = "  - shape: box\n    center: $c\n    half_extents: $h\n"
     # Run a config. Return the volume, the boundary faces with their markers, and the area of each marker.
-    function runWall3(name, body; L = (4.0, 3.0, 2.0), per = "[false, false, false]", h = 0.5, ho = 0.2)
+    function runWall3(name, body; L = (4.0, 3.0, 2.0), per = "[false, false, false]", h = 0.5, ho = 0.2, extra = "", out = name)
         yf = joinpath(wall3Dir, name * ".yaml")
-        write(yf, hdr(L, per) * "obstacles:\n" * body * opt(h, ho))
+        write(yf, hdr(L, per) * "obstacles:\n" * body * opt(h, ho) * extra)
         redirect_stdout(devnull) do
             genmain(yf)
         end
-        return HDF5.h5open(joinpath(wall3Dir, name * ".h5"), "r") do f
+        return HDF5.h5open(joinpath(wall3Dir, out * ".h5"), "r") do f
             pts = HDF5.read(f["points"]); cells = HDF5.read(f["cell_to_vertex"]) .+ 1
             vol = HDF5.read(f["cell_vol"]); pm = HDF5.read(f["boundary/point_markers"])
             fv = HDF5.read(f["boundary/face_vertices"]); fmk = HDF5.read(f["boundary/face_markers"])
@@ -4787,6 +4787,37 @@ let
     check("wall3: boundary_layers on a body on a wall stop with a clear error", e7 !== nothing && occursin("on a wall", e7))
     check("wall3: the contact finder gives the face of a flush box", W._wall_contacts3(Dict("shape" => "box", "center" => [1.5, 1.5, 0.4], "half_extents" => [0.4, 0.4, 0.4]), (4.0, 3.0, 2.0)) == [5])
     check("wall3: the contact finder gives nothing for a sphere", isempty(W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.5, 0.4], "radius" => 0.4), (4.0, 3.0, 2.0))))
+    # A cylinder that stands on the floor: the footprint is round.
+    cyl3(c, r, len, ax) = "  - shape: cylinder\n    center: $c\n    radius: $r\n    length: $len\n    axis: $ax\n"
+    rY = runWall3("cyl", cyl3("[1.5, 1.0, 0.4]", 0.35, 0.8, "z"); L = (3.0, 2.0, 1.5), h = 0.35, ho = 0.12)
+    check("wall3: a cylinder on the floor, the volume is the box minus the cylinder within 0.2 percent", abs(rY.volume - (9.0 - pi * 0.35^2 * 0.8)) < 2e-3 * 9.0)
+    check("wall3: a cylinder on the floor, every cell has a positive volume and the boundary is closed", rY.minVol > 0 && rY.over2 == 0 && rY.nFaces == rY.nBnd)
+    check("wall3: a cylinder on the floor, every boundary face has a marker", rY.allMarked && rY.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3: a cylinder on the floor, the floor has a round hole", abs(rY.area[5] - (6.0 - pi * 0.35^2)) < 0.02)
+    check("wall3: a cylinder on the floor, the side and the top have the marker 100", abs(rY.area[100] - (2.0 * pi * 0.35 * 0.8 + pi * 0.35^2)) < 0.03 * 2.2)
+    check("wall3: a cylinder on the floor, the record has the number of the face", rY.obs["wall"] == 5)
+    # A cylinder along y on the face ymax and a cylinder along z on the floor, with a box, periodic along x.
+    mix = cyl3("[1.0, 1.6, 0.8]", 0.3, 0.8, "y") * cyl3("[2.2, 0.5, 0.5]", 0.25, 1.0, "z") * box3("[2.2, 1.5, 0.3]", "[0.3, 0.3, 0.3]")
+    rM3 = runWall3("mix", mix; L = (3.0, 2.0, 1.5), per = "[true, false, false]", h = 0.4, ho = 0.13)
+    check("wall3: 2 cylinders and a box on 2 faces in a box periodic along x, the volume is within 0.3 percent", abs(rM3.volume - (9.0 - 0.2262 - 0.1963 - 0.216)) < 3e-3 * 9.0)
+    check("wall3: 2 cylinders and a box on 2 faces, a closed boundary with a marker on each face", rM3.minVol > 0 && rM3.over2 == 0 && rM3.nFaces == rM3.nBnd && rM3.allMarked && rM3.markers == Int32[1, 2, 3, 4, 5, 6, 100, 101, 102])
+    # The hierarchy keeps the body.
+    hy = "hierarchy:\n  levels: 2\n  boundary: frozen\n"
+    rH0 = runWall3("hiercyl", cyl3("[1.5, 1.0, 0.4]", 0.35, 0.8, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.2, extra = hy, out = "hiercyl_L0")
+    rH1 = runWall3("hiercyl", cyl3("[1.5, 1.0, 0.4]", 0.35, 0.8, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.2, extra = hy, out = "hiercyl_L1")
+    check("wall3: both levels of a hierarchy with a cylinder on the floor are closed with a marker on each face", rH0.over2 == 0 && rH1.over2 == 0 && rH0.allMarked && rH1.allMarked && rH0.nFaces == rH0.nBnd && rH1.nFaces == rH1.nBnd)
+    check("wall3: the 2 levels have the same boundary area of the floor", abs(rH0.area[5] - rH1.area[5]) < 1e-9)
+    # Errors: a cylinder that lies along the floor, and one with the collar outside the box.
+    function cylErr(name, body)
+        yf = joinpath(wall3Dir, name * ".yaml")
+        write(yf, hdr((3.0, 2.0, 1.5)) * "obstacles:\n" * body * opt(0.35, 0.12))
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    eL = cylErr("e_lie", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.8, "y"))
+    check("wall3: a cylinder that lies on the floor is an error", eL !== nothing && occursin("touches the box boundary", eL))
+    eC = cylErr("e_col", cyl3("[0.4, 1.0, 0.4]", 0.35, 0.8, "z"))
+    check("wall3: a cylinder on the floor with the collar outside the box is an error", eC !== nothing && occursin("crosses or touches the box boundary", eC))
+
 end
 
 println("Cylinder and ellipsoid bodies (3-D)")
@@ -4862,7 +4893,7 @@ let
     e3 = bodyError("neg_r", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: -0.4\n    length: 1.0\n")
     check("cylinder: a negative radius is an error", e3 !== nothing && occursin("radius", e3))
     e4 = bodyError("touch", "  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n    length: 3.0\n    axis: z\n")
-    check("cylinder: a cylinder that touches the box is an error", e4 !== nothing && occursin("crosses or touches the box", e4))
+    check("cylinder: a cylinder that spans the box from face to face is an error", e4 !== nothing && occursin("touches more than one face", e4))
     e5 = bodyError("radii2", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.5, 0.4]\n")
     check("ellipsoid: 2 radii are an error", e5 !== nothing && occursin("radii", e5))
     e6 = bodyError("thin", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.9, 0.2, 0.2]\n")

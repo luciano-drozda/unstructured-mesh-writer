@@ -579,7 +579,7 @@ The writer stops with an error when the offset line crosses itself, for example 
 
 ### Bodies on a wall (2-D and 3-D)
 
-A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
+A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box` or `cylinder` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
 
 | Shape | Contact |
 |---|---|
@@ -622,6 +622,19 @@ obstacles:
 
 The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only, no periodic face, no step, no `boundary_layers`. The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
 
+A `cylinder` stands on a face of the box when one end of the cylinder lies on the face and its axis is normal to the face. The footprint is a disk.
+
+```yaml
+obstacles:
+  - shape: cylinder
+    center: [1.5, 1.0, 0.4]      # the bottom end is on z = 0
+    radius: 0.35
+    length: 0.8
+    axis: z
+```
+
+The face of the box has a round hole. The lattice has a square around the footprint. The square is larger than the disk by one cell of size `mesh_size_obstacle`, so the body needs a gap of that size to the other sides of the box and to the other bodies. The writer fills the ring between the square and the rim with triangles. The side and the top of the cylinder have the marker 100 + i. A vertex of the rim has the marker of the face. A cylinder that lies along a face is not a contact and is an error. A sphere or an ellipsoid cannot stand on a face yet. Hierarchies work with `boundary: frozen`. `boundary_layers` stop with an error.
+
 ### Layers on a body on a wall (2-D)
 
 A circle or a rectangle on a side of the box can have layers. A polygon, `naca4` or `ellipse` body on a wall can stand in a layered box, but it cannot have layers. The writer stops with an error that names the shape.
@@ -662,7 +675,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4361 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4373 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

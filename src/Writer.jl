@@ -6407,7 +6407,13 @@ function _facet_locate3(M::NamedTuple, f::Int, pu::Float64, pw::Float64, start::
         (M.sfAlive[k] == 1 && M.sfFac[k] == f) || continue
         inside = true
         for i in 1:3
-            if _o2f3(M, f, M.sfV[][k, i], M.sfV[][k, i % 3 + 1], pu, pw) < 0
+            u = M.sfV[][k, i]
+            w = M.sfV[][k, i % 3 + 1]
+            if _o2f3(M, f, u, w, pu, pw) < 0
+                # The point of a segment split lies on its segment, which can be an edge of the subfacet.
+                if (u == hintA && w == hintB) || (u == hintB && w == hintA) || _near_line3(M, f, u, w, pu, pw)
+                    continue
+                end
                 inside = false
                 break
             end
@@ -6796,7 +6802,7 @@ function _wall_lattice3(qLat::Float64, L::NTuple{3,Float64}, hMax::Float64, hObs
             lo[a] = idx[argmin(abs.(vals .- (ctr[a][k] - hlf[a][k])))]
             hi[a] = idx[argmin(abs.(vals .- (ctr[a][k] + hlf[a][k])))]
         end
-        push!(boxes, (lo = (lo[1], lo[2], lo[3]), hi = (hi[1], hi[2], hi[3]), label = 100 + (k - 1), face = touch[k]))
+        push!(boxes, (lo = (lo[1], lo[2], lo[3]), hi = (hi[1], hi[2], hi[3]), label = 100 + (k - 1), face = touch[k], body = k))
     end
     return X, Y, Z, boxes
 end
@@ -6807,7 +6813,8 @@ end
 # body has the 5 facets that are not on the box. Both sides of the footprint edge use the same vertices.
 # A vertex gets the lowest label of the facets that it lies on. The function does not insert the
 # vertices into the 3-D triangulation.
-function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}, Z::Vector{Float64}, boxes)
+function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}, Z::Vector{Float64}, boxes,
+                           rounds::Dict{Int,NamedTuple} = Dict{Int,NamedTuple}())
     nn = (length(X) - 1, length(Y) - 1, length(Z) - 1)
     ax = (X, Y, Z)
     # One facet has the normal axis a, the lattice index ia and the label. It also has the ranges of
@@ -6823,6 +6830,8 @@ function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
                        b0 = 0, b1 = nn[b], c0 = 0, c1 = nn[c]))
     end
     for bx in boxes
+        # A round body has no box facets. Its surface comes from the cylinder builder.
+        haskey(rounds, bx.body) && continue
         for a in 1:3, side in 0:1
             bx.face == 2 * (a - 1) + side + 1 && continue
             b, c = _plane_axes(a)
@@ -6857,9 +6866,38 @@ function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
     for key in sort(collect(keys(label)))
         lattice[key] = _add_vertex3!(M, X[key[1] + 1], Y[key[2] + 1], Z[key[3] + 1], label[key], 0)
     end
+    # A round body: its surface and the ring of triangles between the footprint and the rim. The
+    # ring of triangles belongs to the facet of the box face.
+    extra = Dict{Int,Vector{NTuple{3,Int}}}()
+    for bx in boxes
+        haskey(rounds, bx.body) || continue
+        rd = rounds[bx.body]
+        a = div(bx.face + 1, 2)
+        side = (bx.face + 1) % 2
+        wallCoord = side == 0 ? 0.0 : ax[a][end]
+        rim = _build_cylinder_plc3!(M, rd.cx, rd.cy, rd.cz, a, rd.R, rd.HL, rd.h, bx.label, side == 0 ? -1 : 1, bx.face, wallCoord)
+        b, c = _plane_axes(a)
+        ia = side * nn[a]
+        # The ring of lattice vertices around the footprint, in the angular frame of the cylinder.
+        ctr = (rd.cx, rd.cy, rd.cz)
+        keys = NTuple{3,Int}[]
+        for ib in bx.lo[b]:bx.hi[b], ic in bx.lo[c]:bx.hi[c]
+            (ib == bx.lo[b] || ib == bx.hi[b] || ic == bx.lo[c] || ic == bx.hi[c]) && push!(keys, lattice_index(a, ia, ib, ic))
+        end
+        angC = Float64[]
+        for key in keys
+            dx1 = ax[rim.a1][key[rim.a1] + 1] - ctr[rim.a1]
+            dx2 = ax[rim.a2][key[rim.a2] + 1] - ctr[rim.a2]
+            push!(angC, mod(atan(dx2, dx1), 2.0 * pi))
+        end
+        perm = sortperm(angC)
+        append!(get!(extra, findfirst(f -> f.a == a && f.ia == ia && f.label == bx.face, facets), NTuple{3,Int}[]),
+                _ring_band3(angC[perm], Int[lattice[keys[q]] for q in perm], rim.ang, rim.ids))
+    end
     for (fi, f) in enumerate(facets)
         fid = _add_facet3!(M, f.label, f.a)
         tris = NTuple{3,Int}[(lattice[t[1]], lattice[t[2]], lattice[t[3]]) for t in triKeys[fi]]
+        haskey(extra, fi) && append!(tris, extra[fi])
         _facet_build3!(M, fid, tris)
     end
     return nothing
@@ -7118,7 +7156,8 @@ end
 # is one facet. Each cap is one facet with rings of vertices at the
 # radii R m / M. All the facets have the given label.
 function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int,
-                               R::Float64, HL::Float64, h::Float64, label::Int)
+                               R::Float64, HL::Float64, h::Float64, label::Int,
+                               skipCap::Int = 0, rimLabel::Int = label, wallCoord::Float64 = 0.0)
     c = (cx, cy, cz)
     a1 = axis == 1 ? 2 : 1
     a2 = axis == 3 ? 2 : 3
@@ -7131,13 +7170,15 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
     u = _uniform_stream(2000 + label, 2 * n * (nz + 1) + 4 * n * (nr + 1))
     ucur = 0
     nextU() = (ucur += 1; u[ucur])
-    function addPoint(theta::Float64, rad::Float64, s::Float64)
+    function addPoint(theta::Float64, rad::Float64, s::Float64, lab::Int = label, onWall::Bool = false)
         p = [c[1], c[2], c[3]]
         p[axis] += s
+        # A vertex of the rim on a wall lies exactly on the plane of the wall.
+        onWall && (p[axis] = wallCoord)
         p[a1] += rad * cos(theta)
         p[a2] += rad * sin(theta)
         qx, qy, qz = _quantize_point3(M, p[1], p[2], p[3])
-        return _add_vertex3!(M, qx, qy, qz, label, 0)
+        return _add_vertex3!(M, qx, qy, qz, lab, 0)
     end
     # Rings of the side. The rings 0 and nz are the rims of the caps.
     sideAng = Vector{Vector{Float64}}(); sideIds = Vector{Vector{Int}}()
@@ -7148,7 +7189,8 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
         end
         ang = Float64[(j + 0.5 * (k % 2)) * dTheta + 0.002 * dTheta * (2.0 * nextU() - 1.0) for j in 0:n - 1]
         push!(sideAng, ang)
-        push!(sideIds, Int[addPoint(ang[j + 1], R, s) for j in 0:n - 1])
+        onWall = (skipCap == -1 && k == 0) || (skipCap == 1 && k == nz)
+        push!(sideIds, Int[addPoint(ang[j + 1], R, s, onWall ? rimLabel : label, onWall) for j in 0:n - 1])
     end
     for k in 1:nz
         for (a, b, cc) in _ring_band3(sideAng[k], sideIds[k], sideAng[k + 1], sideIds[k + 1])
@@ -7157,6 +7199,8 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
     end
     # The caps. Each cap has a center vertex, nr - 1 inner rings, and the rim.
     for (kRim, sgn) in ((1, -1.0), (nz + 1, 1.0))
+        # A cap on a wall is not part of the surface.
+        ((skipCap == -1 && kRim == 1) || (skipCap == 1 && kRim == nz + 1)) && continue
         s = sgn * HL
         centerId = addPoint(0.0, 0.0, s)
         tris = NTuple{3,Int}[]
@@ -7182,7 +7226,9 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
         fid = _add_facet3!(M, label, axis)
         _facet_build3!(M, fid, tris)
     end
-    return nothing
+    skipCap == 0 && return nothing
+    kWall = skipCap == -1 ? 1 : nz + 1
+    return (ang = sideAng[kWall], ids = sideIds[kWall], a1 = a1, a2 = a2)
 end
 
 # Link the opposite faces and the box edges of the outer boundary that
@@ -7422,7 +7468,7 @@ function _split_segment_apply3!(M::NamedTuple, s::Int, px::Float64, py::Float64,
         pu = _proj_u3(M, f, px, py, pz)
         pw = _proj_w3(M, f, px, py, pz)
         code, id = _facet_locate3(M, f, pu, pw, M.facSF[f], a, b)
-        code == 1 || error("internal error: a segment split point is not in its facet (locate code $code, id $id, facet $f)")
+        code == 1 || error("internal error: a segment split point is not in its facet (locate code $code, id $id, facet $f, label $(M.facLabel[f]), point $px $py $pz, segment ends $(M.vx[a]) $(M.vy[a]) $(M.vz[a]) and $(M.vx[b]) $(M.vy[b]) $(M.vz[b]))")
         _facet_insert3!(M, f, v, id, a, b)
         _link_subfacets3!(M)
     end
@@ -7779,11 +7825,24 @@ end
 # for x, 3 and 4 for y, 5 and 6 for z, low then high. Only a box body can touch a face in 3-D. The
 # face of the body must lie on the face of the box.
 function _wall_contacts3(obs, box::Tuple)
-    get(obs, "shape", nothing) == "box" || return Int[]
-    c = get(obs, "center", nothing); he = get(obs, "half_extents", nothing)
-    (c === nothing || he === nothing || length(c) != 3 || length(he) != 3) && return Int[]
+    shape = get(obs, "shape", nothing)
+    shape == "box" || shape == "cylinder" || return Int[]
+    c = get(obs, "center", nothing)
+    (c === nothing || length(c) != 3) && return Int[]
     tol = 1.0e-9 * maximum(box)
     faces = Int[]
+    if shape == "cylinder"
+        # Only an end of the cylinder can lie on a face. A cylinder that lies along a face is not a contact.
+        r = get(obs, "radius", nothing); len = get(obs, "length", nothing)
+        (r isa Real && len isa Real && len > 0) || return Int[]
+        ax = get(obs, "axis", "z")
+        d = ax == "x" ? 1 : (ax == "y" ? 2 : 3)
+        abs(c[d] - 0.5 * len) <= tol && push!(faces, 2 * d - 1)
+        abs(c[d] + 0.5 * len - box[d]) <= tol && push!(faces, 2 * d)
+        return faces
+    end
+    he = get(obs, "half_extents", nothing)
+    (he === nothing || length(he) != 3) && return Int[]
     for d in 1:3
         abs(c[d] - he[d]) <= tol && push!(faces, 2 * d - 1)
         abs(c[d] + he[d] - box[d]) <= tol && push!(faces, 2 * d)
@@ -7828,6 +7887,13 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
         faces = _wall_contacts3(obs, box)
         length(faces) > 1 && error("obstacle $idx: touches more than one face of the box (faces $(join(faces, ", "))). A body may touch one face only")
         dContact = 0
+        if length(faces) == 1 && shape == "cylinder"
+            # The footprint is round. The lattice uses a square that is larger by one cell.
+            axC = div(faces[1] + 1, 2)
+            for d in 1:3
+                d == axC || (half[d] += hObs)
+            end
+        end
         if length(faces) == 1
             step === nothing || error("obstacle $idx: a body on a wall does not work in a box with a step yet")
             dContact = div(faces[1] + 1, 2)
@@ -7898,8 +7964,8 @@ function _obstacle_record3(obs, marker::Int, wall::Int = 0)
         return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
     elseif obs["shape"] == "cylinder"
         cd = _cylinder_data3(obs, marker - 100)
-        return (shape=obs["shape"], center=center, half_extents=Tuple(cd.half), radius=cd.radius,
-                half_length=cd.halfLength, axis=cd.axis, marker=marker)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(cd.half), radius=cd.radius,
+                      half_length=cd.halfLength, axis=cd.axis, marker=marker), extra)
     elseif obs["shape"] == "ellipsoid"
         return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker)
     else
@@ -8311,10 +8377,23 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
         _build_step_plc3!(M, X, Y, Z, ix0, jy0)
     elseif hasWall
         # Bodies on a wall: the lattice has lines on the faces of the bodies.
-        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz, touch)
+        # A round body on a wall has a square footprint around its own for the lattice. The square is
+        # larger than the round footprint by one cell of the body. The ring between them is triangulated.
+        latHx = copy(obsHx); latHy = copy(obsHy); latHz = copy(obsHz)
+        rounds = Dict{Int,NamedTuple}()
+        for i in 1:nObs
+            touch[i] != 0 && obsKind[i] == 3 || continue
+            axis = Int(obsHz[i])
+            sq = obsHx[i] + hObsUsed
+            half = [sq, sq, sq]
+            half[axis] = obsHy[i]
+            latHx[i] = half[1]; latHy[i] = half[2]; latHz[i] = half[3]
+            rounds[i] = (cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = obsHx[i], HL = obsHy[i], h = hObsUsed)
+        end
+        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, obsCx, obsCy, obsCz, latHx, latHy, latHz, touch)
         Lq = (X[end], Y[end], Z[end])
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
-        _build_wall_plc3!(M, X, Y, Z, boxes)
+        _build_wall_plc3!(M, X, Y, Z, boxes, rounds)
     else
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_box_plc3!(M, (0.0, 0.0, 0.0), dBox, nBox, (1, 2, 3, 4, 5, 6))
@@ -11184,6 +11263,15 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
     # A face of a body on a wall. Its vertices on the wall have the marker of the box side, so the
     # test uses the faces of the body. The box sides above have priority.
     for wb in wallBodies
+        if wb.round
+            # A boundary face that is not on a box side and lies in the box of a round body is on the body.
+            inBox = true
+            for v in (a, b, c), e in 1:3
+                inBox = inBox && pts[v, e] >= wb.lo[e] - tol && pts[v, e] <= wb.hi[e] + tol
+            end
+            inBox && return wb.marker
+            continue
+        end
         for d in 1:3, plane in (wb.lo[d], wb.hi[d])
             onPlane = true
             for v in (a, b, c)
@@ -11203,7 +11291,9 @@ function _wall_bodies3(obstacles)
     out = NamedTuple[]
     for obs in obstacles
         hasproperty(obs, :wall) || continue
-        push!(out, (lo = collect(obs.center) .- collect(obs.half_extents), hi = collect(obs.center) .+ collect(obs.half_extents), marker = obs.marker))
+        # A face of a round body has vertices on the rim, so the test uses the box that holds the body.
+        push!(out, (lo = collect(obs.center) .- collect(obs.half_extents), hi = collect(obs.center) .+ collect(obs.half_extents), marker = obs.marker,
+                    round = obs.shape != "box"))
     end
     return out
 end
