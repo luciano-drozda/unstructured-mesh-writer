@@ -379,6 +379,18 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T28: 2 blocks on a floor with layers in a 2-D channel (v0.0.75)
+
+The case `flow_wall2d_corner` has a channel (4 by 1) with 2 blocks on the floor. One record gives 5 layers to the floor and to both blocks (first height 0.005, growth 1.25). A second record gives 4 layers to the top side (first height 0.01). The mesh has 3 levels (1969, 7876 and 31504 cells) with projected boundary points. The job ran on one A30 (Slurm job 2135498, node `krakenngpu01`, a nested `sbatch` job).
+
+| Level | Cells | CPU and GPU, largest relative difference after 20 steps |
+|---|---|---|
+| 0 | 1969 | 6e-13 (p), 2e-13 (ux, uy) |
+| 1 | 7876 | 2e-11 |
+| 2 | 31504 | 5e-11 |
+
+The finite checks pass. The numbers of momentum iterations differ by 2 or 3 at level 2 and are equal at levels 0 and 1. The march of 60 steps on the finest level gives the kinetic energy 0.272862, the largest speed 0.7319 and the change 2.1e-4 in the last step. I did not run the CPU march in the sandbox.
+
 ## T27: layers on a block and a half disk on the floor of a 2-D channel (v0.0.74)
 
 The case `flow_wall2d_layers` is the case of T24 with layers: 5 layers on the block and on the half disk (first height 0.005, growth 1.25) and 4 layers on the top side (first height 0.01). The floor has none. The mesh has 3 levels (1820, 7280 and 29120 cells) with projected boundary points. The job ran on one A30 (Slurm job 2135494, node `krakenngpu01`, a nested `sbatch` job).
@@ -509,6 +521,7 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 19. **A cube on the floor in 3-D on the GPU (v0.0.72).** The flow solver runs on the tetrahedral meshes of a cube on the floor, with a hierarchy of 2 levels. The GPU and the CPU agree to 4e-14 or better (T25).
 20. **Layers on a polygon body on the GPU (v0.0.73).** The flow solver runs on the meshes of a NACA 0012 airfoil with boundary layers and a hierarchy of 3 levels. The GPU and the CPU agree to 2e-10 or better (T26).
 21. **Layers on bodies on a wall on the GPU (v0.0.74).** The flow solver runs on the meshes of a block and a half disk on the floor with layers and a hierarchy of 3 levels. The GPU and the CPU agree to 3e-11 or better (T27).
+22. **Layers where a block meets its layered floor on the GPU (v0.0.75).** The flow solver runs on the meshes of 2 blocks on a floor with layers and a hierarchy of 3 levels. The GPU and the CPU agree to 5e-11 or better (T28).
 
 ## Reproduce
 

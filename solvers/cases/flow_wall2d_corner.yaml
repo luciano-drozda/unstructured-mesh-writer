@@ -1,0 +1,25 @@
+mesh_type: triangle
+box_length: [4.0, 1.0]
+periodic: [false, false]
+obstacles:
+  - shape: rectangle
+    center: [1.2, 0.2]
+    half_extents: [0.2, 0.2]
+  - shape: rectangle
+    center: [2.6, 0.15]
+    half_extents: [0.15, 0.15]
+mesh_options:
+  mesh_size: 0.2
+  mesh_size_obstacle: 0.05
+boundary_layers:
+  - walls: [1, 10, 11]
+    first_height: 0.005
+    growth: 1.25
+    layers: 5
+  - walls: [3]
+    first_height: 0.01
+    growth: 1.25
+    layers: 4
+hierarchy:
+  levels: 3
+  boundary: projected
