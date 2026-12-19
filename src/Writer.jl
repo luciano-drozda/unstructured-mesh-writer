@@ -9256,6 +9256,17 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
     end
     obsR = Dict{String,Any}[]
     for (i, obs) in enumerate(obstacles)
+        if dim == 2
+            # A body on a wall keeps its place on the wall. The layers of the wall are not possible yet.
+            sides = _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L))
+            if !isempty(sides)
+                axisW, highW = _side_axis_high(2, sides[1])
+                (highW ? highT[axisW] : lowT[axisW]) > 0 &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a body stands on it. The layers of a body and of its wall cannot meet yet.")
+                tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) &&
+                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle or a rectangle.")
+            end
+        end
         if obs["shape"] in _polygon_shapes_2d()
             # A polygon body: the reduced body is the offset outline, or the outline when it has no layers.
             px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
@@ -9269,8 +9280,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         if obs["shape"] == "circle" || obs["shape"] == "sphere"
             push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i]))
         else
-            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c,
-                                         "half_extents" => Float64.(obs["half_extents"]) .+ tObs[i]))
+            he = Float64.(obs["half_extents"]) .+ tObs[i]
+            sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+            if !isempty(sides)
+                # A body on a wall grows along the wall and away from it. The end on the wall stays on the wall.
+                dW = sides[1] in (1, 3) ? 2 : 1
+                he[dW] = Float64(obs["half_extents"][dW]) + 0.5 * tObs[i]
+                c[dW] += (sides[1] in (1, 4) ? 0.5 : -0.5) * tObs[i]
+            end
+            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "half_extents" => he))
         end
     end
     # One size on all bodies: the smallest top size of the records that have bodies or the step.
@@ -9428,10 +9446,6 @@ end
 # the reduced domain. The layers fill the space between its boundary and
 # the walls. See the comment at the top of the section on boundary layers.
 function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
-    for (i, obs) in enumerate(cfg["obstacles"])
-        isempty(_wall_contacts2(obs, i - 1, cfg["mesh_options"].meshSizeObstacle, cfg["box_length"])) ||
-            error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
-    end
     Lx, Ly = cfg["box_length"]
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
@@ -9441,8 +9455,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     walls = _layer_walls(cfg, recs, 2)
     red = _layer_reduced_domain(cfg, recs, walls, 2)
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : red.hBody
-    try
-        _validate_obstacles2(logBuf, red.obstacles, red.box, hObs, red.step)
+    touch = try
+        _validate_obstacles2(logBuf, red.obstacles, red.box, hObs, red.step, per)
     catch e
         e isa ErrorException || rethrow()
         error("boundary_layers: the reduced domain is not valid. " * e.msg)
@@ -9479,7 +9493,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
         red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height,
-        polyStart, polyX, polyY)
+        polyStart, polyX, polyY, touch)
     nR = size(ptsR2, 1)
     ptsR = zeros(Float64, nR, 3)
     ptsR[:, 1] = ptsR2[:, 1] .+ red.shift[1]
@@ -9592,7 +9606,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
             end
         end
         polyStartT[i + 1] = length(polyXT) + 1
-        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), opts.meshSizeObstacle, i - 1))
+        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), opts.meshSizeObstacle, i - 1, touch[i]))
     end
     stepL = step === nothing ? 0.0 : step.length
     stepH = step === nothing ? 0.0 : step.height

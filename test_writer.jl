@@ -4490,6 +4490,68 @@ let
     check("offset outline: the chords of the arcs are at most hStep and the 4 straight edges have the side length", count(c -> abs(c - 1.0) < 1e-12, chords) == 4 && all(c -> c <= 0.1 + 1e-12 || abs(c - 1.0) < 1e-12, chords))
 end
 
+println("Boundary layers on bodies on a wall (2-D)")
+let
+    wlDir = joinpath(dir, "walllayers")
+    mkpath(wlDir)
+    hd = "mesh_type: triangle\nbox_length: [6.0, 3.0]\nperiodic: [false, false]\n"
+    op = "mesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.07\n"
+    lay(w, h1, g, n) = "boundary_layers:\n  - walls: $w\n    first_height: $h1\n    growth: $g\n    layers: $n\n"
+    # Run a config. Return the figures of the mesh that a closed domain with layers needs.
+    function runLay(name, body, layers; extra = "", out = name)
+        yf = joinpath(wlDir, name * ".yaml")
+        write(yf, hd * extra * "obstacles:\n" * body * op * layers)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(wlDir, out * ".h5"), "r") do f
+            cells = HDF5.read(f["cell_to_vertex"]) .+ 1
+            em = HDF5.read(f["boundary/edge_markers"])
+            vol = HDF5.read(f["cell_vol"])
+            cnt = Dict{Tuple{Int,Int},Int}()
+            for c in 1:size(cells, 2), (i, j) in ((1, 2), (2, 3), (3, 1))
+                a, b = cells[i, c], cells[j, c]
+                k = (min(a, b), max(a, b))
+                cnt[k] = get(cnt, k, 0) + 1
+            end
+            bnd = [k for (k, v) in cnt if v == 1]
+            deg = Dict{Int,Int}()
+            for (a, b) in bnd
+                deg[a] = get(deg, a, 0) + 1
+                deg[b] = get(deg, b, 0) + 1
+            end
+            (area = sum(vol), minVol = minimum(vol), nCells = length(vol), edgeMk = em, nBnd = length(bnd),
+             closed = all(==(2), values(deg)), allMarked = count(!=(0), em) == length(bnd),
+             minAngle = HDF5.read_attribute(f, "min_angle_deg"), hasLayers = haskey(f, "layers"))
+        end
+    end
+    rect = "  - shape: rectangle\n    center: [2.0, 0.4]\n    half_extents: [0.5, 0.4]\n"
+    disk = "  - shape: circle\n    center: [4.2, 0.0]\n    radius: 0.5\n"
+    rF = runLay("floor", rect * disk, lay("[10, 11]", 0.01, 1.25, 5))
+    check("wall layers: a block and a half disk on the floor, the area is the box minus the bodies within 0.2 percent", abs(rF.area - (18.0 - 0.8 - 0.5 * pi * 0.25)) < 2e-3 * 17.0)
+    check("wall layers: the boundary is closed and every boundary edge has a marker", rF.closed && rF.allMarked && rF.minVol > 0)
+    check("wall layers: the floor, the sides and both bodies have edges with their marker", all(m -> count(==(m), rF.edgeMk) > 0, (1, 2, 3, 4, 10, 11)) && all(m -> m in (0, 1, 2, 3, 4, 10, 11), rF.edgeMk))
+    check("wall layers: the file has the group layers and the minimum angle is at least 5 degrees", rF.hasLayers && rF.minAngle >= 5.0)
+    # A body on the right side and a half disk on the top, with layers on the floor.
+    rT = runLay("sides", "  - shape: rectangle\n    center: [5.6, 1.5]\n    half_extents: [0.4, 0.6]\n  - shape: circle\n    center: [3.0, 3.0]\n    radius: 0.5\n", lay("[10, 11, 1]", 0.02, 1.25, 4))
+    check("wall layers: a block on the right side and a half disk on the top, with layers on the floor, the area is exact within 0.2 percent", abs(rT.area - (18.0 - 0.96 - 0.5 * pi * 0.25)) < 2e-3 * 17.0)
+    check("wall layers: the same case has a closed boundary with a marker on each edge", rT.closed && rT.allMarked && rT.minVol > 0)
+    # A polygon on the floor without layers, in a box with layers on the top.
+    rM = runLay("mixed", "  - shape: polygon\n    points: [[1.0,0.0],[2.5,0.0],[2.5,0.6],[1.0,0.9]]\n" * disk, lay("[3, 11]", 0.01, 1.25, 5))
+    check("wall layers: a polygon on the floor without layers next to a half disk with layers, the area is exact within 0.2 percent", abs(rM.area - (18.0 - 1.125 - 0.5 * pi * 0.25)) < 2e-3 * 17.0)
+    check("wall layers: the same case has a closed boundary with a marker on each edge", rM.closed && rM.allMarked && rM.minVol > 0)
+    # The hierarchy keeps the layers.
+    rH0 = runLay("hier", rect * disk, lay("[10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "hier_L0")
+    rH1 = runLay("hier", rect * disk, lay("[10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "hier_L1")
+    check("wall layers: both levels of a hierarchy have a closed boundary with a marker on each edge", rH0.closed && rH0.allMarked && rH1.closed && rH1.allMarked)
+    # Errors.
+    wallErr(name, body, layers) = (yf = joinpath(wlDir, name * ".yaml"); write(yf, hd * "obstacles:\n" * body * op * layers); errmsg(() -> redirect_stdout(() -> genmain(yf), devnull)))
+    e1 = wallErr("e_floor", rect, lay("[1, 10]", 0.01, 1.25, 4))
+    check("wall layers: layers on the floor and on a body that stands on it is an error", e1 !== nothing && occursin("cannot meet yet", e1))
+    e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0,0.0],[2.5,0.0],[2.5,0.6]]\n", lay("[10]", 0.01, 1.25, 4))
+    check("wall layers: layers on a polygon body on a wall are an error that names the shape", e2 !== nothing && occursin("polygon body on a wall", e2))
+end
+
 println("Bodies on a wall (2-D)")
 let
     wallDir = joinpath(dir, "walls")
@@ -4607,8 +4669,6 @@ let
     check("wall: a body too close to a corner is an error", e7 !== nothing && occursin("too close to a corner", e7))
     e8 = wallErr("e_step", "  - shape: rectangle\n    center: [4.0, 0.4]\n    half_extents: [0.5, 0.4]\n"; extra = "step:\n  length: 1.0\n  height: 0.5\n")
     check("wall: a body on a wall in a box with a step is an error", e8 !== nothing && occursin("step", e8))
-    e9 = wallErr("e_layers", rect * "boundary_layers:\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.2\n    layers: 3\n")
-    check("wall: boundary_layers on a body on a wall stop with a clear error", e9 !== nothing && occursin("on a wall", e9))
     # Kernel level: the contact finder and the ring builder.
     check("wall: the contact finder gives the side of a flush rectangle", W._wall_contacts2(Dict("shape" => "rectangle", "center" => [2.0, 0.4], "half_extents" => [0.5, 0.4]), 0, 0.1, (6.0, 3.0)) == [1])
     check("wall: the contact finder gives nothing for a body inside the box", isempty(W._wall_contacts2(Dict("shape" => "circle", "center" => [2.0, 1.0], "radius" => 0.5), 0, 0.1, (6.0, 3.0))))

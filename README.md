@@ -569,13 +569,13 @@ The writer checks each outline. The polygon must be simple, with no crossing or 
 
 A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
 
-`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A body on a wall does not take layers yet.
+`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A polygon, `naca4` or `ellipse` body on a wall does not take layers yet.
 
 ### Boundary layers on polygon bodies
 
 A record of `boundary_layers` can name the marker of a `polygon`, `naca4` or `ellipse` body. The record has the same keys as for a circle. The writer meshes a reduced domain. The reduced body is the outline at the distance of the layer thickness T from the polygon. At a convex corner the offset outline has an arc with chords of at most `mesh_size_obstacle` and at most 15 degrees. At a concave corner it has the point where the two offset edges meet. The layers fill the space between the reduced body and the polygon. Each vertex on the reduced body has a column of layers down to its foot, the closest point of the polygon. Columns of the vertices on one arc end in the same corner, so the cells of a fan have no area and the writer removes them.
 
-The writer stops with an error when the offset line crosses itself, for example in a narrow concave corner with a large T. The message gives the body and the thickness. A smaller thickness or a smaller `first_height` solves it. The final markers follow the polygon itself: the edges on the polygon have the marker of the body. A body on a wall with layers stops with an error.
+The writer stops with an error when the offset line crosses itself, for example in a narrow concave corner with a large T. The message gives the body and the thickness. A smaller thickness or a smaller `first_height` solves it. The final markers follow the polygon itself: the edges on the polygon have the marker of the body. A polygon body on a wall with layers stops with an error.
 
 ### Bodies on a wall (2-D and 3-D)
 
@@ -606,7 +606,7 @@ Some rules:
 - The side that carries the body cannot be periodic. The other direction can be periodic, and the bodies on a side keep the periodic pairs of the sides.
 - If the body has an obtuse corner on the wall, the domain has an acute corner there. The mesher refines it in rings. A corner of 20 degrees meshes, as the tests show.
 - Hierarchies work. With `boundary: projected` the points of a half disk go to the circle, and the points on the side stay on the side.
-- `boundary_layers` and a step do not work with a body on a wall yet. The writer stops with an error.
+- `boundary_layers` work with a circle or a rectangle on a wall (see "Layers on a body on a wall"). A step does not work with a body on a wall yet. The writer stops with an error.
 - `naca4` and `ellipse` bodies cannot touch the side, because their outline has no flat edge.
 
 **3-D.** A `box` body stands on a face of the box when one face of the body lies on the face of the box, for example a cube on a floor.
@@ -621,6 +621,12 @@ obstacles:
 ```
 
 The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only, no periodic face, no step, no `boundary_layers`. The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
+
+### Layers on a body on a wall (2-D)
+
+A circle or a rectangle on a side of the box can have layers. The side itself must have none, so a record cannot name both the side and the body. The writer stops with an error that says so. A polygon, `naca4` or `ellipse` body on a wall can stand in a box with layers, but it cannot have layers.
+
+The reduced body keeps its place on the side. A half disk gets the radius r + T. A rectangle grows by T along the side and away from it. The columns of the layers start on the reduced body and end on the true body. The column at the side runs along the side. Its edges are boundary edges with the marker of the side. The corner of the body and the side is a right angle in this case, so the columns meet the side at a right angle. The hierarchy works with `boundary: frozen`.
 
 ### Cylinders and ellipsoids (3-D)
 
@@ -647,14 +653,14 @@ Limits:
 - The axis of a cylinder is one of the 3 coordinate axes.
 - The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
 - Both bodies must lie inside the box. A cylinder or an ellipsoid on a wall is not available yet.
-- `boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A body on a wall does not take layers yet.
+- `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
 - A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
 
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4343 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4353 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
