@@ -2884,6 +2884,73 @@ function closest_point_plane_kernel(n, dim, pts, axis, coord, lo, hi, feet, dist
     return nothing
 end
 
+# closest_point_polygon_kernel(n, pts, nSeg, px, py, feet, dist)
+#
+# Closest point of a closed polygon to each query point, in 2-D. The polygon has nSeg edges. The
+# first point is repeated at the end of px and py. The foot of a point is the closest point on the
+# polygon. A point at the same distance from two edges that meet at a corner has the corner as foot.
+# This is the point of the mitre at a concave corner.
+#
+# n: number of query points
+# pts: n-by-3 query points. Only x and y are read
+# nSeg: number of polygon edges
+# px: length nSeg + 1, x of the polygon points with the first point repeated
+# py: length nSeg + 1, y of the polygon points with the first point repeated
+# feet: n-by-3 output array of feet
+# dist: length-n output array. The distance to the polygon
+function closest_point_polygon_kernel(n, pts, nSeg, px, py, feet, dist)
+    for i = 1:n
+        best = 1.0e300
+        bestE = 1
+        fx = px[1]
+        fy = py[1]
+        # Each query point looks at every edge. The running minimum runs over the edges.
+        for e = 1:nSeg
+            ex = px[e + 1] - px[e]
+            ey = py[e + 1] - py[e]
+            u = ((pts[i, 1] - px[e]) * ex + (pts[i, 2] - py[e]) * ey) / (ex * ex + ey * ey + 1.0e-300)
+            # The foot stays on the edge.
+            u = max(0.0, min(1.0, u))
+            cx = px[e] + u * ex
+            cy = py[e] + u * ey
+            d2 = (pts[i, 1] - cx) * (pts[i, 1] - cx) + (pts[i, 2] - cy) * (pts[i, 2] - cy)
+            if d2 < best
+                best = d2
+                bestE = e
+                fx = cx
+                fy = cy
+            end
+        end
+        # An edge next to the best edge, at the same distance, but with another foot: use the corner.
+        for e = 1:nSeg
+            ex = px[e + 1] - px[e]
+            ey = py[e + 1] - py[e]
+            u = ((pts[i, 1] - px[e]) * ex + (pts[i, 2] - py[e]) * ey) / (ex * ex + ey * ey + 1.0e-300)
+            u = max(0.0, min(1.0, u))
+            cx = px[e] + u * ex
+            cy = py[e] + u * ey
+            d2 = (pts[i, 1] - cx) * (pts[i, 1] - cx) + (pts[i, 2] - cy) * (pts[i, 2] - cy)
+            apart = abs(cx - fx) + abs(cy - fy)
+            if abs(d2 - best) <= 1.0e-10 * best && apart > 1.0e-10 * (sqrt(best) + 1.0e-300)
+                # The edge after the best edge shares the point e. The edge before it shares the point bestE.
+                if e == bestE + 1
+                    fx = px[e]
+                    fy = py[e]
+                end
+                if e == bestE - 1
+                    fx = px[bestE]
+                    fy = py[bestE]
+                end
+            end
+        end
+        feet[i, 1] = fx
+        feet[i, 2] = fy
+        feet[i, 3] = 0.0
+        dist[i] = sqrt(best)
+    end
+    return nothing
+end
+
 # closest_point_sphere_kernel(n, dim, pts, center, radius, feet, dist)
 #
 # Find the closest point on a circle (dim 2) or a sphere (dim 3). A query
@@ -8991,8 +9058,74 @@ function _resolve_boundary_layers(raw, scale::Float64 = 1.0)
     return recs
 end
 
+# Return the polygon at distance T outside a closed polygon. At a convex corner the offset has an arc
+# around the corner with chords of at most hStep and at most 15 degrees. A concave corner has the
+# point where the two offset edges meet. A convex corner with a turn of less than 15 degrees has it too.
+# The points of the result are not closed.
+# The function stops with an error when the offset comes closer than T to the polygon.
+function _offset_outline2(px::Vector{Float64}, py::Vector{Float64}, T::Float64, hStep::Float64, idx::Int)
+    n = length(px)
+    area = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        area += px[i] * py[j] - px[j] * py[i]
+    end
+    sgn = area > 0 ? 1.0 : -1.0
+    # The outward unit normal of each edge i, from point i to point i + 1.
+    nx = zeros(Float64, n); ny = zeros(Float64, n)
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        dx = px[j] - px[i]; dy = py[j] - py[i]
+        len = hypot(dx, dy)
+        len > 0 || error("obstacle $idx: the outline has two equal points")
+        nx[i] = sgn * dy / len; ny[i] = -sgn * dx / len
+    end
+    ox = Float64[]; oy = Float64[]
+    maxStep = pi / 12.0
+    for i in 1:n
+        e0 = i == 1 ? n : i - 1
+        e1 = i
+        c = nx[e0] * nx[e1] + ny[e0] * ny[e1]
+        cr = nx[e0] * ny[e1] - ny[e0] * nx[e1]
+        # A turn to the outside is a convex corner. The sign of the cross product of the normals tells it.
+        phi = atan(abs(cr), c)
+        if sgn * cr > 1.0e-12 && phi > maxStep
+            m = max(1, ceil(Int, phi / maxStep - 1.0e-9), ceil(Int, T * phi / hStep - 1.0e-9))
+            a0 = atan(ny[e0], nx[e0])
+            dir = cr >= 0 ? 1.0 : -1.0
+            for k in 0:m
+                a = a0 + dir * phi * k / m
+                push!(ox, px[i] + T * cos(a)); push!(oy, py[i] + T * sin(a))
+            end
+        else
+            # A concave corner or a turn of less than 15 degrees: the two offset edges meet at the mitre point.
+            f = T / (1.0 + c)
+            push!(ox, px[i] + f * (nx[e0] + nx[e1])); push!(oy, py[i] + f * (ny[e0] + ny[e1]))
+        end
+    end
+    # Remove points that repeat the previous point.
+    kx = Float64[]; ky = Float64[]
+    for k in eachindex(ox)
+        if isempty(kx) || hypot(ox[k] - kx[end], oy[k] - ky[end]) > 1.0e-9 * T
+            push!(kx, ox[k]); push!(ky, oy[k])
+        end
+    end
+    while length(kx) > 1 && hypot(kx[1] - kx[end], ky[1] - ky[end]) <= 1.0e-9 * T
+        pop!(kx); pop!(ky)
+    end
+    # Every point of the offset must be at least T from the polygon.
+    qx = vcat(px, px[1]); qy = vcat(py, py[1])
+    q = zeros(Float64, length(kx), 3)
+    q[:, 1] = kx; q[:, 2] = ky
+    feet = zeros(Float64, length(kx), 3); dist = zeros(Float64, length(kx))
+    closest_point_polygon_kernel(length(kx), q, n, qx, qy, feet, dist)
+    minimum(dist) >= T * (1.0 - 1.0e-6) ||
+        error("obstacle $idx: the layer thickness $T is too large for the shape of the body. The offset line crosses itself.")
+    return kx, ky
+end
+
 # Return the wall table of a config. Each wall is a NamedTuple with the
-# marker, the record number and the kind (:plane, :sphere or :box). It
+# marker, the record number and the kind (:plane, :sphere, :box or :polygon). It
 # also holds the thickness T of its layers and the data of its shape. A plane piece has
 # the axis and the coordinate of the plane and the limits lo and hi of the
 # piece. A sphere has the center and the radius. A box has the center and
@@ -9022,7 +9155,7 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
             lo[axis] = -1.0e300
             hi[axis] = 1.0e300
             push!(walls, (marker = m, rec = ri, kind = :plane, T = T, axis = axis, coord = high ? L[axis] : 0.0,
-                          sign = high ? -1.0 : 1.0, lo = lo, hi = hi, center = zero, radius = 0.0, half = zero))
+                          sign = high ? -1.0 : 1.0, lo = lo, hi = hi, center = zero, radius = 0.0, half = zero, px = Float64[], py = Float64[]))
         elseif step !== nothing && (m == floorMk || m == faceMk)
             lo = zeros(Float64, dim)
             hi = copy(L)
@@ -9038,16 +9171,23 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
             lo[axis] = -1.0e300
             hi[axis] = 1.0e300
             push!(walls, (marker = m, rec = ri, kind = :plane, T = T, axis = axis, coord = coord, sign = 1.0,
-                          lo = lo, hi = hi, center = zero, radius = 0.0, half = zero))
+                          lo = lo, hi = hi, center = zero, radius = 0.0, half = zero, px = Float64[], py = Float64[]))
         elseif m >= obsBase && m - obsBase + 1 <= length(obstacles)
             obs = obstacles[m - obsBase + 1]
+            if obs["shape"] in _polygon_shapes_2d()
+                # A polygon body is a wall made of its edges. The outline is the one of the final mesh.
+                px, py = _obstacle_outline2(obs, m - obsBase, cfg["mesh_options"].meshSizeObstacle)
+                push!(walls, (marker = m, rec = ri, kind = :polygon, T = T, axis = 0, coord = 0.0, sign = 1.0,
+                              lo = zero, hi = zero, center = zero, radius = 0.0, half = zero, px = vcat(px, px[1]), py = vcat(py, py[1])))
+                continue
+            end
             c = Float64.(obs["center"])
             if obs["shape"] == "circle" || obs["shape"] == "sphere"
                 push!(walls, (marker = m, rec = ri, kind = :sphere, T = T, axis = 0, coord = 0.0, sign = 1.0,
-                              lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero))
+                              lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero, px = Float64[], py = Float64[]))
             else
                 push!(walls, (marker = m, rec = ri, kind = :box, T = T, axis = 0, coord = 0.0, sign = 1.0,
-                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["half_extents"])))
+                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["half_extents"]), px = Float64[], py = Float64[]))
             end
         else
             valid = vcat(collect(1:2 * dim), step === nothing ? Int[] : [floorMk, faceMk],
@@ -9116,6 +9256,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
     end
     obsR = Dict{String,Any}[]
     for (i, obs) in enumerate(obstacles)
+        if obs["shape"] in _polygon_shapes_2d()
+            # A polygon body: the reduced body is the offset outline, or the outline when it has no layers.
+            px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
+            if tObs[i] > 0
+                px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
+            end
+            push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
+            continue
+        end
         c = Float64.(obs["center"]) .- lowT
         if obs["shape"] == "circle" || obs["shape"] == "sphere"
             push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i]))
@@ -9158,11 +9307,17 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             closest_point_plane_kernel(n, dim, pts, w.axis, w.coord, w.lo, w.hi, feetW[j], dist)
         elseif w.kind == :sphere
             closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feetW[j], dist)
+        elseif w.kind == :polygon
+            closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feetW[j], dist)
         else
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
         for i in 1:n
-            if w.kind == :sphere && ptMk !== nothing
+            if w.kind == :polygon
+                # The reduced body is the offset outline. Its vertices have the marker of the body.
+                ptMk === nothing && error("internal error: a polygon wall needs the markers of the vertices")
+                mask[i, j] = ptMk[i] == w.marker
+            elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
                 mask[i, j] = ptMk[i] == w.marker
             elseif w.kind == :sphere
@@ -9274,8 +9429,6 @@ end
 # the walls. See the comment at the top of the section on boundary layers.
 function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     for (i, obs) in enumerate(cfg["obstacles"])
-        obs["shape"] in _polygon_shapes_2d() &&
-            error("obstacle $(i - 1): boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
         isempty(_wall_contacts2(obs, i - 1, cfg["mesh_options"].meshSizeObstacle, cfg["box_length"])) ||
             error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
@@ -9298,8 +9451,20 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     obsKind = zeros(Int, nObs)
     obsCx = zeros(Float64, nObs); obsCy = zeros(Float64, nObs)
     obsHx = zeros(Float64, nObs); obsHy = zeros(Float64, nObs)
+    polyStart = ones(Int, nObs + 1)
+    polyX = Float64[]; polyY = Float64[]
     for (i, obs) in enumerate(red.obstacles)
+        if obs["shape"] == "polygon"
+            px, py = _obstacle_outline2(obs, i - 1, hObs)
+            sx, sy = _presplit_polygon2(px, py, hObs)
+            obsKind[i] = 3
+            obsCx[i], obsCy[i] = _polygon_interior_point2(px, py)
+            append!(polyX, sx); append!(polyY, sy)
+            polyStart[i + 1] = length(polyX) + 1
+            continue
+        end
         obsCx[i], obsCy[i] = obs["center"]
+        polyStart[i + 1] = length(polyX) + 1
         if obs["shape"] == "circle"
             obsKind[i] = 1
             obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]
@@ -9313,7 +9478,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
         red.box[1], red.box[2], per[1], per[2], obsKind, obsCx, obsCy, obsHx, obsHy,
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height,
+        polyStart, polyX, polyY)
     nR = size(ptsR2, 1)
     ptsR = zeros(Float64, nR, 3)
     ptsR[:, 1] = ptsR2[:, 1] .+ red.shift[1]
@@ -9326,7 +9492,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     bV = sort(unique(vec(edgesR[bndEdges, :])))
     scale = max(Lx, Ly)
     tol = 1.0e-9 * scale
-    mask, feet, isTop = _layer_feet(ptsR[bV, :], walls, 2, tol)
+    # A polygon wall finds its tops by the marker of the vertices.
+    mask, feet, isTop = _layer_feet(ptsR[bV, :], walls, 2, tol, any(w -> w.kind == :polygon, walls) ? ptMkR[bV] : nothing)
     topV = bV[isTop]
     topMask = mask[isTop, :]
     topFeet = feet[isTop, :]
@@ -9406,22 +9573,33 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     nObsT = length(obstacles)
     kindT = zeros(Int, nObsT); cxT = zeros(nObsT); cyT = zeros(nObsT); hxT = zeros(nObsT); hyT = zeros(nObsT)
     obstacleMeta = NamedTuple[]
+    polyStartT = ones(Int, nObsT + 1)
+    polyXT = Float64[]; polyYT = Float64[]
     for (i, obs) in enumerate(obstacles)
-        c = Float64.(obs["center"])
-        cxT[i], cyT[i] = c
-        if obs["shape"] == "circle"
-            kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]
+        if obs["shape"] in _polygon_shapes_2d()
+            # The markers use the true outline of the polygon body.
+            px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
+            kindT[i] = 3
+            cxT[i], cyT[i] = _polygon_interior_point2(px, py)
+            append!(polyXT, px); append!(polyXT, px[1]); append!(polyYT, py); append!(polyYT, py[1])
         else
-            kindT[i] = 2; hxT[i], hyT[i] = Float64.(obs["half_extents"])
+            c = Float64.(obs["center"])
+            cxT[i], cyT[i] = c
+            if obs["shape"] == "circle"
+                kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]
+            else
+                kindT[i] = 2; hxT[i], hyT[i] = Float64.(obs["half_extents"])
+            end
         end
-        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1)))
+        polyStartT[i + 1] = length(polyXT) + 1
+        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), opts.meshSizeObstacle, i - 1))
     end
     stepL = step === nothing ? 0.0 : step.length
     stepH = step === nothing ? 0.0 : step.height
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, ones(Int, nObsT + 1), Float64[], Float64[], nObsT, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, ones(Int, nObsT + 1), Float64[], Float64[], nObsT, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, edgeMk)
     worst = _max_ratio2(pts2, cells)
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = infoR.sweepsDone)
@@ -9438,6 +9616,8 @@ function _wall_distance_to!(w, pts::Matrix{Float64}, dim::Int, feet::Matrix{Floa
         closest_point_plane_kernel(n, dim, pts, w.axis, w.coord, w.lo, w.hi, feet, dist)
     elseif w.kind == :sphere
         closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feet, dist)
+    elseif w.kind == :polygon
+        closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feet, dist)
     else
         closest_point_box_kernel(n, dim, pts, w.center, w.half, feet, dist)
     end

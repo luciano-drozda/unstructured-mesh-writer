@@ -4396,11 +4396,6 @@ let
     write(yEdge, hdr * "obstacles:\n  - shape: polygon\n    points: [[0,0.5],[1,0.5],[1,1.5]]\n" * opt)
     errTouch = errmsg(() -> redirect_stdout(() -> genmain(yEdge), devnull))
     check("polygon: a polygon that touches the box is an error", errTouch !== nothing && occursin("touches the box", errTouch))
-    yLay = joinpath(polyDir, "layers.yaml")
-    write(yLay, hdr * "obstacles:\n  - shape: naca4\n    code: \"0012\"\n    chord: 1.0\n    center: [1.5, 1.0]\n" * opt *
-               "boundary_layers:\n  - walls: [10]\n    first_height: 0.004\n    growth: 1.3\n    layers: 3\n")
-    errLay = errmsg(() -> redirect_stdout(() -> genmain(yLay), devnull))
-    check("polygon: boundary_layers on a polygon body stop with a clear error", errLay !== nothing && occursin("boundary_layers", errLay))
     # Kernel checks: the distance to a polygon, from the size field.
     sx = [2.0, 3.0, 3.0, 2.0, 2.0]; sy = [2.0, 2.0, 3.0, 3.0, 2.0]
     hq = zeros(3)
@@ -4409,6 +4404,90 @@ let
     ptMk = zeros(Int32, 3)
     WCore.point_markers_2d_domain_kernel([2.5 2.0; 3.0 2.7; 2.5 2.5], 3, 5.0, 5.0, 1e-9, [3], [2.5], [2.5], [0.0], [0.0], [1, 6], sx, sy, 1, 0.0, 0.0, ptMk)
     check("point markers: the points on the polygon boundary get 10, the inner point 0", ptMk == Int32[10, 10, 0])
+end
+
+println("Boundary layers on polygon bodies (2-D)")
+let
+    layDir = joinpath(dir, "polylayers")
+    mkpath(layDir)
+    hd = "mesh_type: triangle\nbox_length: [6.0, 3.0]\nperiodic: [false, false]\n"
+    op = "mesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.07\n"
+    lay(w, h1, g, n) = "boundary_layers:\n  - walls: $w\n    first_height: $h1\n    growth: $g\n    layers: $n\n"
+    # Run a config. Return the figures of the mesh that a closed domain with layers needs.
+    function runLay(name, body, layers; extra = "", out = name)
+        yf = joinpath(layDir, name * ".yaml")
+        write(yf, hd * extra * "obstacles:\n" * body * op * layers)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(layDir, out * ".h5"), "r") do f
+            cells = HDF5.read(f["cell_to_vertex"]) .+ 1
+            em = HDF5.read(f["boundary/edge_markers"])
+            vol = HDF5.read(f["cell_vol"])
+            cnt = Dict{Tuple{Int,Int},Int}()
+            for c in 1:size(cells, 2), (i, j) in ((1, 2), (2, 3), (3, 1))
+                a, b = cells[i, c], cells[j, c]
+                k = (min(a, b), max(a, b))
+                cnt[k] = get(cnt, k, 0) + 1
+            end
+            bnd = [k for (k, v) in cnt if v == 1]
+            deg = Dict{Int,Int}()
+            for (a, b) in bnd
+                deg[a] = get(deg, a, 0) + 1
+                deg[b] = get(deg, b, 0) + 1
+            end
+            (area = sum(vol), minVol = minimum(vol), nCells = length(vol), edgeMk = em, nBnd = length(bnd),
+             closed = all(==(2), values(deg)), allMarked = count(!=(0), em) == length(bnd),
+             minAngle = HDF5.read_attribute(f, "min_angle_deg"), hasLayers = haskey(f, "layers"))
+        end
+    end
+    lshape = "  - shape: polygon\n    points: [[1.0,1.0],[2.5,1.0],[2.5,1.6],[1.6,1.6],[1.6,2.4],[1.0,2.4]]\n"
+    ell = "  - shape: ellipse\n    center: [4.5, 1.5]\n    radii: [0.6, 0.3]\n"
+    rL = runLay("lshape", lshape * ell, lay("[10, 11]", 0.01, 1.25, 5))
+    check("poly layers: an L-shape and an ellipse, the area is the box minus the bodies within 0.2 percent", abs(rL.area - (18.0 - 1.38 - pi * 0.18)) < 2e-3 * 16.0)
+    check("poly layers: the boundary is closed and every boundary edge has a marker", rL.closed && rL.allMarked && rL.minVol > 0)
+    check("poly layers: both bodies have edges with their marker and no edge has another marker", all(m -> count(==(m), rL.edgeMk) > 0, (1, 2, 3, 4, 10, 11)) && all(m -> m in (0, 1, 2, 3, 4, 10, 11), rL.edgeMk))
+    check("poly layers: the file has the group layers", rL.hasLayers)
+    check("poly layers: the minimum angle is at least 3 degrees", rL.minAngle >= 3.0)
+    naca = "  - shape: naca4\n    code: \"4412\"\n    chord: 1.0\n    center: [2.0, 1.5]\n    angle_of_attack: 8.0\n"
+    rN = runLay("naca", naca, lay("[10]", 0.004, 1.2, 7))
+    check("poly layers: a cambered NACA body with layers, a closed boundary with a marker on each edge", rN.closed && rN.allMarked && rN.minVol > 0)
+    check("poly layers: the NACA area is the box minus the airfoil, between 17.88 and 17.95", 17.88 < rN.area < 17.95)
+    check("poly layers: the NACA minimum angle is at least 3 degrees", rN.minAngle >= 3.0)
+    rNo = runLay("naca_plain", naca, "")
+    check("poly layers: the area with layers equals the area without layers within 0.1 percent", abs(rN.area - rNo.area) < 1e-3 * rN.area)
+    check("poly layers: a plain NACA mesh has no group layers", !rNo.hasLayers)
+    rS = runLay("square_tri", "  - shape: polygon\n    points: [[1,0.5],[2.5,0.5],[2.5,2.0],[1,2.0]]\n  - shape: polygon\n    points: [[4,1],[5.5,1],[4.5,2.5]]\n", lay("[10, 11]", 0.01, 1.25, 5))
+    check("poly layers: a square and a triangle, the area is exact within 0.1 percent", abs(rS.area - (18.0 - 2.25 - 1.125)) < 1e-3 * 14.625)
+    check("poly layers: a square and a triangle, a closed boundary with a marker on each edge", rS.closed && rS.allMarked && rS.minVol > 0)
+    # An offset that crosses itself is an error.
+    yT = joinpath(layDir, "thick.yaml")
+    write(yT, hd * "obstacles:\n" * lshape * op * lay("[10]", 0.05, 1.3, 8))
+    eT = errmsg(() -> redirect_stdout(() -> genmain(yT), devnull))
+    check("poly layers: a thickness that makes the offset cross itself is an error", eT !== nothing && occursin("crosses itself", eT))
+    # The layers on a body on a wall stay an error.
+    yW = joinpath(layDir, "wall.yaml")
+    write(yW, hd * "obstacles:\n  - shape: polygon\n    points: [[1,0],[2,0],[1.5,0.8]]\n" * op * lay("[10]", 0.01, 1.25, 3))
+    eW = errmsg(() -> redirect_stdout(() -> genmain(yW), devnull))
+    check("poly layers: layers on a body on a wall stop with an error", eW !== nothing && occursin("on a wall", eW))
+    # The hierarchy keeps the layers.
+    rH = runLay("hier", naca, lay("[10]", 0.008, 1.25, 6); extra = "hierarchy:\n  levels: 2\n", out = "hier_L0")
+    check("poly layers: a hierarchy with layers on a NACA body writes the level 0 file", rH.closed && rH.allMarked)
+    # Kernel: the closest point of a polygon.
+    cpx = [0.0, 1.0, 1.0, 0.0, 0.0]; cpy = [0.0, 0.0, 1.0, 1.0, 0.0]
+    cpPts = [0.5 -0.3 0.0; 1.4 1.3 0.0; 0.5 0.5 0.0; -1.0 0.5 0.0]
+    cpFeet = zeros(4, 3); cpDist = zeros(4)
+    WCore.closest_point_polygon_kernel(4, cpPts, 4, cpx, cpy, cpFeet, cpDist)
+    check("closest point: below the square the foot is on the bottom edge", isapprox(cpFeet[1, 1:2], [0.5, 0.0]; atol = 1e-14) && isapprox(cpDist[1], 0.3; atol = 1e-14))
+    check("closest point: beyond a corner the foot is the corner", isapprox(cpFeet[2, 1:2], [1.0, 1.0]; atol = 1e-14) && isapprox(cpDist[2], hypot(0.4, 0.3); atol = 1e-14))
+    check("closest point: inside the square the distance is the distance to the nearest edge", isapprox(cpDist[3], 0.5; atol = 1e-14))
+    check("closest point: left of the square the foot is on the left edge", isapprox(cpFeet[4, 1:2], [0.0, 0.5]; atol = 1e-14))
+    # The offset outline of a square: 4 arcs, every point at distance T from the square.
+    ox, oy = W._offset_outline2([0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 1.0, 1.0], 0.2, 0.1, 0)
+    dd = [hypot(max(abs(x - 0.5) - 0.5, 0.0), max(abs(y - 0.5) - 0.5, 0.0)) for (x, y) in zip(ox, oy)]
+    check("offset outline: every point of a square offset is at distance T from the square", all(d -> abs(d - 0.2) < 1e-12, dd))
+    chords = [hypot(ox[i % length(ox) + 1] - ox[i], oy[i % length(oy) + 1] - oy[i]) for i in 1:length(ox)]
+    check("offset outline: the chords of the arcs are at most hStep and the 4 straight edges have the side length", count(c -> abs(c - 1.0) < 1e-12, chords) == 4 && all(c -> c <= 0.1 + 1e-12 || abs(c - 1.0) < 1e-12, chords))
 end
 
 println("Bodies on a wall (2-D)")

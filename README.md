@@ -569,7 +569,13 @@ The writer checks each outline. The polygon must be simple, with no crossing or 
 
 A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
 
-`boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A body on a wall does not take layers yet.
+
+### Boundary layers on polygon bodies
+
+A record of `boundary_layers` can name the marker of a `polygon`, `naca4` or `ellipse` body. The record has the same keys as for a circle. The writer meshes a reduced domain. The reduced body is the outline at the distance of the layer thickness T from the polygon. At a convex corner the offset outline has an arc with chords of at most `mesh_size_obstacle` and at most 15 degrees. At a concave corner it has the point where the two offset edges meet. The layers fill the space between the reduced body and the polygon. Each vertex on the reduced body has a column of layers down to its foot, the closest point of the polygon. Columns of the vertices on one arc end in the same corner, so the cells of a fan have no area and the writer removes them.
+
+The writer stops with an error when the offset line crosses itself, for example in a narrow concave corner with a large T. The message gives the body and the thickness. A smaller thickness or a smaller `first_height` solves it. The final markers follow the polygon itself: the edges on the polygon have the marker of the body. A body on a wall with layers stops with an error.
 
 ### Bodies on a wall (2-D and 3-D)
 
@@ -641,14 +647,14 @@ Limits:
 - The axis of a cylinder is one of the 3 coordinate axes.
 - The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
 - Both bodies must lie inside the box. A cylinder or an ellipsoid on a wall is not available yet.
-- `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+- `boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A body on a wall does not take layers yet.
 - A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
 
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4323 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4343 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
