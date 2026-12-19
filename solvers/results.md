@@ -379,6 +379,18 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T26: a NACA 0012 airfoil with boundary layers in a channel (v0.0.73)
+
+The case `flow_naca_layers` has the channel and the airfoil of T22 (chord 0.2, 5 degrees). It has 4 layers on the box sides 1 and 3 (first height 0.004, growth 1.25) and 5 layers on the airfoil (first height 0.002, growth 1.25). The mesh has 3 levels (1877, 7508 and 30032 cells). The job ran on one A30 (Slurm job 2135467, node `krakenngpu01`, a nested `sbatch` job).
+
+| Level | Cells | CPU and GPU, relative difference after 20 steps | c_D (chord) | c_L (chord) |
+|---|---|---|---|---|
+| 0 | 1877 | 1e-14 (p 7e-14) | 1.4013 | 0.6106 |
+| 1 | 7508 | 1e-11 | 1.4521 | 0.6633 |
+| 2 | 30032 | 2e-10 | 1.4598 | 0.6790 |
+
+The finite checks pass on all levels. The numbers of iterations of the momentum solve are the same on both backends at levels 0 and 1. At level 2 they differ (323 and 371 on the CPU, 342 and 361 on the GPU), so the 2e-10 is the effect of different rounding in the iterative solver. The march of 400 steps with dt = 1 ends with a change near 1e-5 at each level, so the coefficients are not at the steady state. The coefficients with layers at level 2 differ from T22 (1.4683 and 0.6755) by 0.6 and 0.5 percent. The run is a smoke test of the mesh with layers on a polygon body. I did not run the CPU march in the sandbox.
+
 ## T25: a cube on the floor of a 3-D channel (v0.0.72)
 
 The case `flow_wall3d` has a channel 4 by 2 by 2. A cube of side 0.6 stands on the floor at (1.2, 1). The mesh has 2 levels (4941 and 39528 cells). The job ran on one A30 (Slurm job 2135099, node `krakenngpu01`).
@@ -483,6 +495,7 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 17. **3-D cylinder and ellipsoid on the GPU (v0.0.69).** The flow solver runs on the tetrahedral meshes of a cylinder and an ellipsoid with a hierarchy of 2 levels. The GPU and the CPU agree to 8e-13 or better (T23). The boundary layers on these bodies are not available yet.
 18. **Bodies on a wall in 2-D on the GPU (v0.0.71).** The flow solver runs on the meshes of a block and a half disk on the floor, with a hierarchy of 3 levels and projected boundary points. The GPU and the CPU agree to 6e-12 or better (T24).
 19. **A cube on the floor in 3-D on the GPU (v0.0.72).** The flow solver runs on the tetrahedral meshes of a cube on the floor, with a hierarchy of 2 levels. The GPU and the CPU agree to 4e-14 or better (T25).
+20. **Layers on a polygon body on the GPU (v0.0.73).** The flow solver runs on the meshes of a NACA 0012 airfoil with boundary layers and a hierarchy of 3 levels. The GPU and the CPU agree to 2e-10 or better (T26).
 
 ## Reproduce
 
