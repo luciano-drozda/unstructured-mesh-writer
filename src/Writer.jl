@@ -6875,7 +6875,9 @@ function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
         a = div(bx.face + 1, 2)
         side = (bx.face + 1) % 2
         wallCoord = side == 0 ? 0.0 : ax[a][end]
-        rim = _build_cylinder_plc3!(M, rd.cx, rd.cy, rd.cz, a, rd.R, rd.HL, rd.h, bx.label, side == 0 ? -1 : 1, bx.face, wallCoord)
+        rim = rd.kind == 3 ?
+              _build_cylinder_plc3!(M, rd.cx, rd.cy, rd.cz, a, rd.R, rd.HL, rd.h, bx.label, side == 0 ? -1 : 1, bx.face, wallCoord) :
+              _build_half_ellipsoid_plc3!(M, rd.cx, rd.cy, rd.cz, a, side, rd.ra, rd.h, bx.label, bx.face, wallCoord)
         b, c = _plane_axes(a)
         ia = side * nn[a]
         # The ring of lattice vertices around the footprint, in the angular frame of the cylinder.
@@ -7229,6 +7231,128 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
     skipCap == 0 && return nothing
     kWall = skipCap == -1 ? 1 : nz + 1
     return (ang = sideAng[kWall], ids = sideIds[kWall], a1 = a1, a2 = a2)
+end
+
+# Build the vertices and the facets of a half ellipsoid. The center lies on the wall. The semi-axes
+# ra are in the order x, y, z. The axis number axis is normal to the wall. The value side is 0 for
+# a wall at the low end of the axis. It is 1 for the high end. The surface is an octahedron of the half space,
+# subdivided m times along each edge, with the vertices on the unit sphere and then scaled. The
+# function treats each edge as a spring with the mean length, as for the full ellipsoid. A vertex of
+# the rim moves along the rim only. The mesher needs triangles without an angle below 35 degrees,
+# so the function stops with an error for a body that is too stretched. Only a sphere is tested and
+# released, because a stretched half ellipsoid can give cells with no volume. The vertices of the rim lie
+# on the wall. They have the label rimLabel and the exact wall coordinate. Return the angles and the
+# numbers of the rim vertices, in the order of increasing angle.
+function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int, side::Int,
+                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64)
+    c = (cx, cy, cz)
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    sg = side == 0 ? 1.0 : -1.0
+    q1 = ra[a1]; q2 = ra[a2]; qn = ra[axis]
+    m = max(2, ceil(Int, 0.5 * pi * max(q1, q2, qn) / h))
+    # The lattice of the octahedron: the vertex keys and the triangles.
+    index = Dict{NTuple{3,Int},Int}()
+    keysList = NTuple{3,Int}[]
+    function keyId(X::Int, Y::Int, Z::Int)
+        key = (X, Y, Z)
+        haskey(index, key) && return index[key]
+        push!(keysList, key)
+        index[key] = length(keysList)
+        return length(keysList)
+    end
+    tris = NTuple{3,Int}[]
+    for sx in (1, -1), sy in (1, -1)
+        vid(i, j) = keyId(sx * i, sy * j, m - i - j)
+        # A mirrored quadrant gets the reverse order, so every triangle has its normal on the outside.
+        for i in 0:m - 1, j in 0:m - 1 - i
+            t1 = (vid(i, j), vid(i + 1, j), vid(i, j + 1))
+            push!(tris, sx * sy > 0 ? t1 : (t1[1], t1[3], t1[2]))
+            if i + j <= m - 2
+                t2 = (vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
+                push!(tris, sx * sy > 0 ? t2 : (t2[1], t2[3], t2[2]))
+            end
+        end
+    end
+    n = length(keysList)
+    p1 = zeros(Float64, n); p2 = zeros(Float64, n); pn = zeros(Float64, n)
+    onRim = falses(n)
+    for k in 1:n
+        X, Y, Z = keysList[k]
+        len = sqrt(Float64(X * X + Y * Y + Z * Z))
+        p1[k] = q1 * X / len; p2[k] = q2 * Y / len; pn[k] = qn * Z / len
+        onRim[k] = Z == 0
+    end
+    edgeA = Int[]; edgeB = Int[]
+    seen = Set{Tuple{Int,Int}}()
+    for (ia, ib, ic) in tris, (i, j) in ((ia, ib), (ib, ic), (ic, ia))
+        key = i < j ? (i, j) : (j, i)
+        key in seen && continue
+        push!(seen, key)
+        push!(edgeA, key[1]); push!(edgeB, key[2])
+    end
+    nE = length(edgeA)
+    len = zeros(Float64, nE)
+    f1 = zeros(Float64, n); f2 = zeros(Float64, n); fn = zeros(Float64, n)
+    for _ in 1:300
+        total = 0.0
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            len[e] = sqrt((p1[j] - p1[i])^2 + (p2[j] - p2[i])^2 + (pn[j] - pn[i])^2)
+            total += len[e]
+        end
+        mean = total / nE
+        fill!(f1, 0.0); fill!(f2, 0.0); fill!(fn, 0.0)
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            f = (len[e] - mean) / len[e]
+            d1 = f * (p1[j] - p1[i]); d2 = f * (p2[j] - p2[i]); dn = f * (pn[j] - pn[i])
+            f1[i] += d1; f2[i] += d2; fn[i] += dn
+            f1[j] -= d1; f2[j] -= d2; fn[j] -= dn
+        end
+        for k in 1:n
+            r1 = p1[k] + 0.3 * f1[k]; r2 = p2[k] + 0.3 * f2[k]
+            # A vertex of the rim stays on the wall.
+            rn = onRim[k] ? 0.0 : pn[k] + 0.3 * fn[k]
+            rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
+            p1[k] = r1 / rr; p2[k] = r2 / rr; pn[k] = rn / rr
+        end
+    end
+    # The smallest angle of the triangles.
+    maxCos = 0.0
+    for (ia, ib, ic) in tris, (i, j, k) in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib))
+        ux = p1[j] - p1[i]; uy = p2[j] - p2[i]; uz = pn[j] - pn[i]
+        wx = p1[k] - p1[i]; wy = p2[k] - p2[i]; wz = pn[k] - pn[i]
+        maxCos = max(maxCos, (ux * wx + uy * wy + uz * wz) / (sqrt(ux * ux + uy * uy + uz * uz) * sqrt(wx * wx + wy * wy + wz * wz)))
+    end
+    rad2deg(acos(maxCos)) >= 35.0 ||
+        error("the half ellipsoid is too stretched for the writer. The smallest angle of a surface triangle is $(round(rad2deg(acos(maxCos)), digits = 1)) degrees and the limit is 35. Use radii that differ by a factor of 1.5 or less.")
+    # The jitter is 0.2 percent of the mean edge, and the same for every run.
+    jitter = 0.002 * 0.5 * pi / m * max(q1, q2, qn)
+    u = _uniform_stream(3000 + label, 3 * n)
+    ids = zeros(Int, n)
+    for k in 1:n
+        r1 = p1[k] + jitter * (2.0 * u[k] - 1.0)
+        r2 = p2[k] + jitter * (2.0 * u[n + k] - 1.0)
+        rn = onRim[k] ? 0.0 : pn[k] + jitter * (2.0 * u[2n + k] - 1.0)
+        rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
+        r1 /= rr; r2 /= rr; rn /= rr
+        p = [c[1], c[2], c[3]]
+        p[a1] += r1
+        p[a2] += r2
+        p[axis] = onRim[k] ? wallCoord : wallCoord + sg * rn
+        qx, qy, qz = _quantize_point3(M, p[1], p[2], p[3])
+        ids[k] = _add_vertex3!(M, qx, qy, qz, onRim[k] ? rimLabel : label, 0)
+    end
+    for (ia, ib, ic) in tris
+        _add_triangle_facet3!(M, ids[ia], ids[ib], ids[ic], label)
+    end
+    # The rim, sorted by the angle around the center.
+    rimList = [k for k in 1:n if onRim[k]]
+    coordOf(v::Int, d::Int) = d == 1 ? M.vx[v] : (d == 2 ? M.vy[v] : M.vz[v])
+    angs = Float64[mod(atan(coordOf(ids[k], a2) - c[a2], coordOf(ids[k], a1) - c[a1]), 2.0 * pi) for k in rimList]
+    perm = sortperm(angs)
+    return (ang = angs[perm], ids = Int[ids[rimList[q]] for q in perm], a1 = a1, a2 = a2)
 end
 
 # Link the opposite faces and the box edges of the outer boundary that
@@ -7826,11 +7950,19 @@ end
 # face of the body must lie on the face of the box.
 function _wall_contacts3(obs, box::Tuple)
     shape = get(obs, "shape", nothing)
-    shape == "box" || shape == "cylinder" || return Int[]
+    shape == "box" || shape == "cylinder" || shape == "sphere" || shape == "ellipsoid" || return Int[]
     c = get(obs, "center", nothing)
     (c === nothing || length(c) != 3) && return Int[]
     tol = 1.0e-9 * maximum(box)
     faces = Int[]
+    if shape == "sphere" || shape == "ellipsoid"
+        # The center lies on a face. The body is a half sphere or a half ellipsoid.
+        for d in 1:3
+            abs(c[d]) <= tol && push!(faces, 2 * d - 1)
+            abs(c[d] - box[d]) <= tol && push!(faces, 2 * d)
+        end
+        return faces
+    end
     if shape == "cylinder"
         # Only an end of the cylinder can lie on a face. A cylinder that lies along a face is not a contact.
         r = get(obs, "radius", nothing); len = get(obs, "length", nothing)
@@ -7879,6 +8011,8 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             half = Float64.(ra)
             maximum(half) / minimum(half) <= 3.0 ||
                 error("obstacle $idx: the largest radius is more than 3 times the smallest radius. The writer does not mesh such a thin ellipsoid.")
+            isempty(_wall_contacts3(obs, box)) ||
+                error("obstacle $idx: an ellipsoid cannot stand on a face of the box yet. Use a sphere, or move the ellipsoid away from the face.")
         else
             he = get(obs, "half_extents", nothing)
             (he === nothing || length(he) != 3 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 3 positive entries")
@@ -7887,7 +8021,7 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
         faces = _wall_contacts3(obs, box)
         length(faces) > 1 && error("obstacle $idx: touches more than one face of the box (faces $(join(faces, ", "))). A body may touch one face only")
         dContact = 0
-        if length(faces) == 1 && shape == "cylinder"
+        if length(faces) == 1 && shape in ("cylinder", "sphere", "ellipsoid")
             # The footprint is round. The lattice uses a square that is larger by one cell.
             axC = div(faces[1] + 1, 2)
             for d in 1:3
@@ -7908,7 +8042,11 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             gap = min(c[d] - half[d], box[d] - c[d] - half[d])
             gap < hObs && _log(logBuf, "  [warn] obstacle $idx: the gap to the box along axis $(_dirs()[d]) is smaller than mesh_size_obstacle")
         end
-        if dContact != 0
+        if dContact != 0 && shape in ("sphere", "ellipsoid")
+            # A half body: the other end must stay inside the box.
+            (faces[1] == 2 * dContact - 1 ? c[dContact] + half[dContact] > box[dContact] : c[dContact] - half[dContact] < 0.0) &&
+                error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dContact])")
+        elseif dContact != 0
             # The body ends on the face. Its other end must stay inside the box.
             (c[dContact] - half[dContact] < -1.0e-9 * maximum(box) || c[dContact] + half[dContact] > box[dContact] + 1.0e-9 * maximum(box)) &&
                 error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dContact])")
@@ -7961,13 +8099,13 @@ function _obstacle_record3(obs, marker::Int, wall::Int = 0)
     # A body on a wall has the extra field wall, the number of the box face. Other bodies have no such field.
     extra = wall == 0 ? NamedTuple() : (wall=wall,)
     if obs["shape"] == "sphere"
-        return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
+        return merge((shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker), extra)
     elseif obs["shape"] == "cylinder"
         cd = _cylinder_data3(obs, marker - 100)
         return merge((shape=obs["shape"], center=center, half_extents=Tuple(cd.half), radius=cd.radius,
                       half_length=cd.halfLength, axis=cd.axis, marker=marker), extra)
     elseif obs["shape"] == "ellipsoid"
-        return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker), extra)
     else
         return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker), extra)
     end
@@ -8379,18 +8517,32 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
         # Bodies on a wall: the lattice has lines on the faces of the bodies.
         # A round body on a wall has a square footprint around its own for the lattice. The square is
         # larger than the round footprint by one cell of the body. The ring between them is triangulated.
+        latCx = copy(obsCx); latCy = copy(obsCy); latCz = copy(obsCz)
         latHx = copy(obsHx); latHy = copy(obsHy); latHz = copy(obsHz)
         rounds = Dict{Int,NamedTuple}()
         for i in 1:nObs
-            touch[i] != 0 && obsKind[i] == 3 || continue
-            axis = Int(obsHz[i])
-            sq = obsHx[i] + hObsUsed
-            half = [sq, sq, sq]
-            half[axis] = obsHy[i]
+            (touch[i] != 0 && obsKind[i] != 2) || continue
+            dC = div(touch[i] + 1, 2)
+            if obsKind[i] == 3
+                axis = Int(obsHz[i])
+                sq = obsHx[i] + hObsUsed
+                half = [sq, sq, sq]
+                half[axis] = obsHy[i]
+                rounds[i] = (kind = 3, cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = obsHx[i], HL = obsHy[i], h = hObsUsed,
+                             ra = (0.0, 0.0, 0.0))
+            else
+                # A half sphere or a half ellipsoid with its center on the face. The lattice sees the box of the half body.
+                ra = obsKind[i] == 1 ? (obsHx[i], obsHx[i], obsHx[i]) : (obsHx[i], obsHy[i], obsHz[i])
+                half = [ra[1] + hObsUsed, ra[2] + hObsUsed, ra[3] + hObsUsed]
+                half[dC] = 0.5 * ra[dC]
+                ctr = [obsCx[i], obsCy[i], obsCz[i]]
+                ctr[dC] = touch[i] % 2 == 1 ? 0.5 * ra[dC] : L[dC] - 0.5 * ra[dC]
+                latCx[i] = ctr[1]; latCy[i] = ctr[2]; latCz[i] = ctr[3]
+                rounds[i] = (kind = obsKind[i], cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = 0.0, HL = 0.0, h = hObsUsed, ra = ra)
+            end
             latHx[i] = half[1]; latHy[i] = half[2]; latHz[i] = half[3]
-            rounds[i] = (cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = obsHx[i], HL = obsHy[i], h = hObsUsed)
         end
-        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, obsCx, obsCy, obsCz, latHx, latHy, latHz, touch)
+        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, latCx, latCy, latCz, latHx, latHy, latHz, touch)
         Lq = (X[end], Y[end], Z[end])
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_wall_plc3!(M, X, Y, Z, boxes, rounds)
@@ -11292,7 +11444,8 @@ function _wall_bodies3(obstacles)
     for obs in obstacles
         hasproperty(obs, :wall) || continue
         # A face of a round body has vertices on the rim, so the test uses the box that holds the body.
-        push!(out, (lo = collect(obs.center) .- collect(obs.half_extents), hi = collect(obs.center) .+ collect(obs.half_extents), marker = obs.marker,
+        half = hasproperty(obs, :half_extents) ? collect(obs.half_extents) : fill(Float64(obs.radius), 3)
+        push!(out, (lo = collect(obs.center) .- half, hi = collect(obs.center) .+ half, marker = obs.marker,
                     round = obs.shape != "box"))
     end
     return out

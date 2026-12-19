@@ -4817,6 +4817,32 @@ let
     check("wall3: a cylinder that lies on the floor is an error", eL !== nothing && occursin("touches the box boundary", eL))
     eC = cylErr("e_col", cyl3("[0.4, 1.0, 0.4]", 0.35, 0.8, "z"))
     check("wall3: a cylinder on the floor with the collar outside the box is an error", eC !== nothing && occursin("crosses or touches the box boundary", eC))
+    # A half sphere on the floor: the center lies on the face.
+    sph3(c, r) = "  - shape: sphere\n    center: $c\n    radius: $r\n"
+    rS = runWall3("hsph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.35, ho = 0.12)
+    check("wall3: a half sphere on the floor, the volume is the box minus the half sphere within 0.3 percent", abs(rS.volume - (9.0 - 2.0 / 3.0 * pi * 0.4^3)) < 3e-3 * 9.0)
+    check("wall3: a half sphere on the floor, every cell has a positive volume and the boundary is closed", rS.minVol > 1e-9 && rS.over2 == 0 && rS.nFaces == rS.nBnd)
+    check("wall3: a half sphere on the floor, every boundary face has a marker", rS.allMarked && rS.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3: a half sphere on the floor, the floor has a round hole", abs(rS.area[5] - (6.0 - pi * 0.4^2)) < 0.03)
+    check("wall3: a half sphere on the floor, the dome has the marker 100 and the right area", abs(rS.area[100] - 2.0 * pi * 0.4^2) < 0.04 * 2.0 * pi * 0.4^2)
+    check("wall3: a half sphere on the floor, the record has the number of the face", rS.obs["wall"] == 5)
+    # A half sphere on the face ymax and one on the floor, with a box, periodic along x.
+    mixS = sph3("[1.0, 2.0, 0.8]", 0.3) * sph3("[2.2, 0.8, 0.0]", 0.25) * box3("[2.2, 1.5, 0.3]", "[0.3, 0.3, 0.3]")
+    rMS = runWall3("mixs", mixS; L = (3.0, 2.0, 1.5), per = "[true, false, false]", h = 0.4, ho = 0.13)
+    check("wall3: 2 half spheres and a box on 2 faces, the volume is within 0.4 percent", abs(rMS.volume - (9.0 - 2.0 / 3.0 * pi * (0.3^3 + 0.25^3) - 0.216)) < 4e-3 * 9.0)
+    check("wall3: 2 half spheres and a box on 2 faces, a closed boundary with a marker on each face", rMS.minVol > 1e-9 && rMS.over2 == 0 && rMS.nFaces == rMS.nBnd && rMS.allMarked && rMS.markers == Int32[1, 2, 3, 4, 5, 6, 100, 101, 102])
+    # The hierarchy keeps the half sphere.
+    rHS0 = runWall3("hiersph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.2, extra = hy, out = "hiersph_L0")
+    rHS1 = runWall3("hiersph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.2, extra = hy, out = "hiersph_L1")
+    check("wall3: both levels of a hierarchy with a half sphere on the floor are closed with a marker on each face", rHS0.over2 == 0 && rHS1.over2 == 0 && rHS0.allMarked && rHS1.allMarked && rHS0.nFaces == rHS0.nBnd && rHS1.nFaces == rHS1.nBnd)
+    check("wall3: the contact finder gives the face of a half sphere", W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.0, 0.0], "radius" => 0.4), (3.0, 2.0, 1.5)) == [5])
+    # Errors: an ellipsoid on a face, and a sphere that is larger than the box is high.
+    eE = cylErr("e_ell", "  - shape: ellipsoid\n    center: [1.5, 1.0, 0.0]\n    radii: [0.4, 0.3, 0.25]\n")
+    check("wall3: an ellipsoid on a face is an error", eE !== nothing && occursin("cannot stand on a face", eE))
+    yfT = joinpath(wall3Dir, "e_tall.yaml")
+    write(yfT, hdr((3.0, 3.0, 0.5)) * "obstacles:\n" * sph3("[1.5, 1.5, 0.0]", 0.6) * opt(0.35, 0.12))
+    eT = errmsg(() -> redirect_stdout(() -> genmain(yfT), devnull))
+    check("wall3: a half sphere that is higher than the box is an error", eT !== nothing && occursin("crosses the box boundary along axis", eT))
 
 end
 
