@@ -624,9 +624,11 @@ The face of the box has a hole at the footprint. The body has its 5 other faces 
 
 ### Layers on a body on a wall (2-D)
 
-A circle or a rectangle on a side of the box can have layers. The side itself must have none, so a record cannot name both the side and the body. The writer stops with an error that says so. A polygon, `naca4` or `ellipse` body on a wall can stand in a box with layers, but it cannot have layers.
+A circle or a rectangle on a side of the box can have layers. A polygon, `naca4` or `ellipse` body on a wall can stand in a layered box, but it cannot have layers. The writer stops with an error that names the shape.
 
-The reduced body keeps its place on the side. A half disk gets the radius r + T. A rectangle grows by T along the side and away from it. The columns of the layers start on the reduced body and end on the true body. The column at the side runs along the side. Its edges are boundary edges with the marker of the side. The corner of the body and the side is a right angle in this case, so the columns meet the side at a right angle. The hierarchy works with `boundary: frozen`.
+The reduced body keeps its place on the side. A half disk gets the radius r + T. A rectangle grows by T along the side and away from it. The columns of the layers start on the reduced body and end on the true body. The column at the side runs along the side. Its edges are boundary edges with the marker of the side. The body meets the side at a right angle, so the columns meet the side at a right angle. The hierarchy works with `boundary: frozen` and `boundary: projected`.
+
+The side that carries the body can have layers too, if the body is a rectangle. The layers of the side and of the body must have the same thickness, so one record names the side and the body. A body without layers can stand on a side with layers. At the corner of the side and the body the layers form a mitre. The corner column runs from the corner of the reduced domain to the corner of the body. A circle on a side with layers is an error, because the reduced circle would meet the reduced side at a slant.
 
 ### Cylinders and ellipsoids (3-D)
 
@@ -660,7 +662,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4353 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4361 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

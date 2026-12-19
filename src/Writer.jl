@@ -9257,12 +9257,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
     obsR = Dict{String,Any}[]
     for (i, obs) in enumerate(obstacles)
         if dim == 2
-            # A body on a wall keeps its place on the wall. The layers of the wall are not possible yet.
+            # A body on a wall keeps its place on the wall. The wall may have layers when the body is a rectangle.
             sides = _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L))
             if !isempty(sides)
                 axisW, highW = _side_axis_high(2, sides[1])
-                (highW ? highT[axisW] : lowT[axisW]) > 0 &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a body stands on it. The layers of a body and of its wall cannot meet yet.")
+                tW = highW ? highT[axisW] : lowT[axisW]
+                tW > 0 && obs["shape"] != "rectangle" &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle can do this yet.")
+                tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
+                    error("obstacle $(i - 1): the layers of the body and of the box side $(sides[1]) need the same thickness. Put both in one record.")
                 tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) &&
                     error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle or a rectangle.")
             end
@@ -9283,10 +9286,14 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             he = Float64.(obs["half_extents"]) .+ tObs[i]
             sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
             if !isempty(sides)
-                # A body on a wall grows along the wall and away from it. The end on the wall stays on the wall.
+                # A body on a wall grows along the wall and away from it. The end on the wall stays on the reduced wall.
                 dW = sides[1] in (1, 3) ? 2 : 1
-                he[dW] = Float64(obs["half_extents"][dW]) + 0.5 * tObs[i]
-                c[dW] += (sides[1] in (1, 4) ? 0.5 : -0.5) * tObs[i]
+                cT = Float64.(obs["center"])
+                lo = cT[dW] - Float64(obs["half_extents"][dW])
+                hi = cT[dW] + Float64(obs["half_extents"][dW])
+                sides[1] in (1, 4) ? (lo = lowT[dW]; hi += tObs[i]) : (hi = L[dW] - highT[dW]; lo -= tObs[i])
+                c[dW] = 0.5 * (lo + hi) - lowT[dW]
+                he[dW] = 0.5 * (hi - lo)
             end
             push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "half_extents" => he))
         end
@@ -9366,15 +9373,17 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
         if length(js) == 1
             feet[i, :] = feetW[js[1]][i, :]
         else
+            # A plane and a box meet at the foot of a rectangle on a plane. The foot is the corner.
+            jBox = 0
             for j in js
-                walls[j].kind == :plane ||
+                walls[j].kind == :plane || (dim == 2 && walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
                     error("boundary_layers: the walls $(walls[js[1]].marker) and $(walls[j].marker) meet and need one record, with the same thickness")
             end
-            feet[i, 1:3] = pts[i, 1:3]
+            feet[i, 1:3] = jBox == 0 ? pts[i, 1:3] : feetW[jBox][i, 1:3]
             for j in js
-                feet[i, walls[j].axis] = walls[j].coord
+                j == jBox || (feet[i, walls[j].axis] = walls[j].coord)
             end
         end
     end

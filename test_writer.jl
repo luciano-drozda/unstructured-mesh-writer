@@ -4546,8 +4546,24 @@ let
     check("wall layers: both levels of a hierarchy have a closed boundary with a marker on each edge", rH0.closed && rH0.allMarked && rH1.closed && rH1.allMarked)
     # Errors.
     wallErr(name, body, layers) = (yf = joinpath(wlDir, name * ".yaml"); write(yf, hd * "obstacles:\n" * body * op * layers); errmsg(() -> redirect_stdout(() -> genmain(yf), devnull)))
-    e1 = wallErr("e_floor", rect, lay("[1, 10]", 0.01, 1.25, 4))
-    check("wall layers: layers on the floor and on a body that stands on it is an error", e1 !== nothing && occursin("cannot meet yet", e1))
+    # A rectangle on a side with layers: the layers of the body and of the side meet at a mitre.
+    rect2 = "  - shape: rectangle\n    center: [4.5, 0.3]\n    half_extents: [0.3, 0.3]\n"
+    rC = runLay("corner", rect * rect2, lay("[1, 10, 11]", 0.01, 1.25, 5))
+    check("wall layers: 2 blocks on a floor with layers, the area is exact", abs(rC.area - (18.0 - 0.8 - 0.36)) < 1e-9)
+    check("wall layers: 2 blocks on a floor with layers, a closed boundary with a marker on each edge", rC.closed && rC.allMarked && rC.minVol > 0)
+    check("wall layers: 2 blocks on a floor with layers, the edges have the markers of the floor and of both bodies", all(m -> count(==(m), rC.edgeMk) > 0, (1, 10, 11)))
+    rC2 = runLay("corner2", "  - shape: rectangle\n    center: [2.0, 2.6]\n    half_extents: [0.5, 0.4]\n  - shape: rectangle\n    center: [5.7, 1.5]\n    half_extents: [0.3, 0.5]\n" * "  - shape: rectangle\n    center: [4.0, 0.3]\n    half_extents: [0.4, 0.3]\n", lay("[1, 3, 2, 10, 11, 12]", 0.02, 1.25, 4))
+    check("wall layers: 3 blocks on 3 sides with layers, the area is exact", abs(rC2.area - 16.12) < 1e-9)
+    check("wall layers: 3 blocks on 3 sides with layers, a closed boundary with a marker on each edge", rC2.closed && rC2.allMarked && rC2.minVol > 0)
+    rU = runLay("unl", rect, lay("[1]", 0.02, 1.25, 4))
+    check("wall layers: a block without layers on a floor with layers, the area is exact and the boundary is closed", abs(rU.area - 17.2) < 1e-9 && rU.closed && rU.allMarked)
+    rHc0 = runLay("hier_c", rect * rect2, lay("[1, 10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "hier_c_L0")
+    rHc1 = runLay("hier_c", rect * rect2, lay("[1, 10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "hier_c_L1")
+    check("wall layers: both levels of a hierarchy with a block on a layered floor are closed with a marker on each edge", rHc0.closed && rHc0.allMarked && rHc1.closed && rHc1.allMarked && abs(rHc1.area - (18.0 - 0.8 - 0.36)) < 1e-9)
+    e1 = wallErr("e_circ", "  - shape: circle\n    center: [2.0, 0.0]\n    radius: 0.5\n", lay("[1, 10]", 0.02, 1.25, 4))
+    check("wall layers: a half disk on a floor with layers is an error", e1 !== nothing && occursin("Only a rectangle", e1))
+    e1b = wallErr("e_two", rect, "boundary_layers:\n  - walls: [1]\n    first_height: 0.02\n    growth: 1.25\n    layers: 4\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 4\n")
+    check("wall layers: a body and its wall in 2 records with other thicknesses is an error", e1b !== nothing && occursin("same thickness", e1b))
     e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0,0.0],[2.5,0.0],[2.5,0.6]]\n", lay("[10]", 0.01, 1.25, 4))
     check("wall layers: layers on a polygon body on a wall are an error that names the shape", e2 !== nothing && occursin("polygon body on a wall", e2))
 end
