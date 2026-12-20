@@ -9371,15 +9371,17 @@ end
 # at the exact wall coordinate. The result is an open chain. The function stops with an error when the
 # outline does not cross the wall in 2 points.
 function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vector{Float64}, oy::Vector{Float64}, T::Float64,
-                             side::Int, Lx::Float64, Ly::Float64, idx::Int)
+                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0)
     n = length(px)
     tol = 1.0e-9 * max(Lx, Ly)
     # The height above the wall, in the domain.
     hOf(x, y) = side == 1 ? y : side == 2 ? Lx - x : side == 3 ? Ly - y : x
+    # The cut is at the reduced side, which lies tW inside the box side when the side has layers.
+    cutOf(x, y) = hOf(x, y) - tW
     qx = Float64[]; qy = Float64[]; qh = Float64[]
     for i in 1:n
         j = i == n ? 1 : i + 1
-        hi = hOf(px[i], py[i]); hj = hOf(px[j], py[j])
+        hi = cutOf(px[i], py[i]); hj = cutOf(px[j], py[j])
         hi = abs(hi) <= tol ? 0.0 : hi
         hj = abs(hj) <= tol ? 0.0 : hj
         push!(qx, px[i]); push!(qy, py[i]); push!(qh, hi)
@@ -9404,6 +9406,22 @@ function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vecto
     (ch[1] == 0.0 && ch[end] == 0.0 && length(cx) >= 3) ||
         error("obstacle $idx: the offset outline of the body does not reach the box side $side at both ends.")
     for q in (1, length(cx))
+        if tW > 0.0
+            # The reduced side has layers. The end is where a straight offset edge meets the reduced side.
+            cx[q], cy[q] = side == 1 ? (cx[q], tW) : side == 2 ? (Lx - tW, cy[q]) : side == 3 ? (cx[q], Ly - tW) : (tW, cy[q])
+            # The end must lie on a straight offset edge, at the distance T from the body. Else the layers of the side
+            # and of the body overlap near a corner of the body, and the reduced domain would leave a gap.
+            dEnd = Inf
+            for k in eachindex(ox)
+                k2 = k == length(ox) ? 1 : k + 1
+                ex = ox[k2] - ox[k]; ey = oy[k2] - oy[k]
+                tt = max(0.0, min(1.0, ((cx[q] - ox[k]) * ex + (cy[q] - oy[k]) * ey) / (ex * ex + ey * ey)))
+                dEnd = min(dEnd, hypot(cx[q] - ox[k] - tt * ex, cy[q] - oy[k] - tt * ey))
+            end
+            abs(dEnd - T) <= 1.0e-6 * T ||
+                error("obstacle $idx: the layers of the box side $side and of the body overlap near a corner of the body. The thickness $(round(T, sigdigits = 4)) is too large for the height of the body. Use thinner layers or a bigger body.")
+            continue
+        end
         cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly)
         # The end lies on the arc around a corner of the body on the wall. A chord of the arc cut it, so the end is
         # moved along the wall to the exact distance T from the corner. The column of the end then has the length T.
@@ -9560,10 +9578,10 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             if !isempty(sides)
                 axisW, highW = _side_axis_high(2, sides[1])
                 tW = highW ? highT[axisW] : lowT[axisW]
-                tW > 0 && !(obs["shape"] in ("rectangle", "circle")) &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle or a circle can do this yet.")
-                tW > 0 && obs["shape"] == "circle" && tObs[i] == 0 &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers, so the half disk on it needs layers of the same thickness. Put both in one record.")
+                tW > 0 && !(obs["shape"] in ("rectangle", "circle", "polygon")) &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle or a polygon can do this yet.")
+                tW > 0 && obs["shape"] in ("circle", "polygon") && tObs[i] == 0 &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers, so the $(obs["shape"] == "circle" ? "half disk" : "polygon") on it needs layers of the same thickness. Put both in one record.")
                 tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
                     error("obstacle $(i - 1): the layers of the body and of the box side $(sides[1]) need the same thickness. Put both in one record.")
                 tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) && !(obs["shape"] in _polygon_shapes_2d()) &&
@@ -9577,7 +9595,10 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                 trueX, trueY = px, py
                 px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
                 sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
-                isempty(sidesP) || ((px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1))
+                if !isempty(sidesP)
+                    axisP, highP = _side_axis_high(2, sidesP[1])
+                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, highP ? highT[axisP] : lowT[axisP])
+                end
             end
             push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
             continue
@@ -9688,16 +9709,35 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             # A plane and a box meet at the foot of a rectangle on a plane. The foot is the corner.
             jBox = 0
             jCirc = 0
+            jPoly = 0
             for j in js
                 walls[j].kind == :plane || (dim == 2 && walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
+                    (dim == 2 && walls[j].kind == :polygon && jPoly == 0 && (jPoly = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
                     error("boundary_layers: the walls $(walls[js[1]].marker) and $(walls[j].marker) meet and need one record, with the same thickness")
             end
             feet[i, 1:3] = jBox == 0 ? pts[i, 1:3] : feetW[jBox][i, 1:3]
             for j in js
-                j == jBox || j == jCirc || (feet[i, walls[j].axis] = walls[j].coord)
+                j == jBox || j == jCirc || j == jPoly || (feet[i, walls[j].axis] = walls[j].coord)
+            end
+            if jPoly > 0
+                # A polygon on a plane: the foot is the corner of the polygon on the plane that is nearest to the vertex.
+                wp = walls[jPoly]
+                jPl = first(j for j in js if j != jPoly)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a polygon and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                best = 0
+                dBest = Inf
+                for k in 1:length(wp.px) - 1
+                    pn = aN == 1 ? wp.px[k] : wp.py[k]
+                    abs(pn - walls[jPl].coord) <= tol || continue
+                    d = hypot(wp.px[k] - pts[i, 1], wp.py[k] - pts[i, 2])
+                    d < dBest && (dBest = d; best = k)
+                end
+                best > 0 || error("boundary_layers: the layer tops of a polygon and of a plane meet at a vertex, and the polygon has no corner on the plane.")
+                feet[i, 1] = wp.px[best]; feet[i, 2] = wp.py[best]; feet[i, 3] = 0.0
             end
             if jCirc > 0
                 # A half disk on a plane: the foot is the point where the circle meets the plane.

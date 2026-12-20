@@ -4599,8 +4599,23 @@ let
     check("wall layers: both levels of a hierarchy with a polygon on the floor with layers are closed with a marker on each edge", rPh0.closed && rPh0.allMarked && rPh1.closed && rPh1.allMarked)
     e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0, 0.0], [2.0, 0.0], [2.4, 0.8], [0.6, 0.8]]\n", lay("[10]", 0.01, 1.25, 4))
     check("wall layers: a polygon that meets the floor at an acute angle with layers is an error", e2 !== nothing && occursin("acute angle", e2))
-    e2b = wallErr("e_poly2", trap, lay("[1, 10]", 0.01, 1.25, 4))
-    check("wall layers: a polygon on a floor with layers is an error", e2b !== nothing && occursin("Only a rectangle or a circle", e2b))
+    # A polygon body on a side with layers: the layers of the side and of the body meet at a mitre.
+    rPl = runLay("poly_layfloor", trap, lay("[1, 10]", 0.02, 1.25, 4))
+    check("wall layers: a trapezoid on a floor with layers, the area is exact", abs(rPl.area - (18.0 - 1.04)) < 1e-9)
+    check("wall layers: a trapezoid on a floor with layers, a closed boundary with a marker on each edge", rPl.closed && rPl.allMarked && rPl.minVol > 0)
+    check("wall layers: a trapezoid on a floor with layers, the edges have the markers of the floor and of the body", count(==(1), rPl.edgeMk) > 0 && count(==(10), rPl.edgeMk) > 0 && all(m -> m in (0, 1, 2, 3, 4, 10), rPl.edgeMk))
+    rPa = runLay("poly_layacute", "  - shape: polygon\n    points: [[1.0, 0.0], [2.0, 0.0], [2.7, 0.4], [0.3, 0.4]]\n", lay("[1, 10]", 0.02, 1.25, 4))
+    check("wall layers: a body that leans over a floor with layers (angle 30 degrees), the area is exact and the boundary is closed", abs(rPa.area - (18.0 - 0.68)) < 1e-9 && rPa.closed && rPa.allMarked && rPa.minVol > 0)
+    rPs = runLay("poly_laysides", "  - shape: polygon\n    points: [[6.0, 0.5], [5.0, 0.5], [5.2, 1.5], [6.0, 1.5]]\n", lay("[2, 10, 3]", 0.02, 1.25, 4))
+    check("wall layers: a polygon on a right side with layers, the area is exact and the boundary is closed", abs(rPs.area - (18.0 - 0.9)) < 1e-9 && rPs.closed && rPs.allMarked && rPs.minVol > 0)
+    rPlh0 = runLay("poly_layhier", trap, lay("[1, 10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "poly_layhier_L0")
+    rPlh1 = runLay("poly_layhier", trap, lay("[1, 10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "poly_layhier_L1")
+    check("wall layers: both levels of a hierarchy with a polygon on a layered floor are closed with a marker on each edge", rPlh0.closed && rPlh0.allMarked && rPlh1.closed && rPlh1.allMarked)
+    # The thickness is larger than the height of the overhang over the floor: the layers of the floor and of the body overlap.
+    e2c = wallErr("e_poly3", "  - shape: polygon\n    points: [[2.6, 0.0], [3.3, 0.0], [3.0, 0.2], [2.2, 0.2]]\n", lay("[1, 10]", 0.02, 1.25, 5))
+    check("wall layers: an overhang that is lower than the layers of the floor and of the body is an error", e2c !== nothing && occursin("overlap near a corner", e2c))
+    e2b = wallErr("e_poly2", trap, lay("[1]", 0.01, 1.25, 4))
+    check("wall layers: a polygon without layers on a floor with layers is an error", e2b !== nothing && occursin("polygon on it needs layers", e2b))
 end
 
 println("Bodies on a wall (2-D)")
