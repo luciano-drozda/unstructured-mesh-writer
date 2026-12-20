@@ -569,7 +569,7 @@ The writer checks each outline. The polygon must be simple, with no crossing or 
 
 A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
 
-`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A polygon, `naca4` or `ellipse` body on a wall does not take layers yet.
+`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A `polygon` body on a wall takes layers when it has a flat edge on the wall (see "Layers on a body on a wall (2-D)"). A `naca4` or `ellipse` body cannot stand on a wall.
 
 ### Boundary layers on polygon bodies
 
@@ -637,7 +637,7 @@ The face of the box has a round hole. The lattice has a square around the footpr
 
 ### Layers on a body on a wall (2-D)
 
-A circle or a rectangle on a side of the box can have layers. The side can have layers too. A polygon, `naca4` or `ellipse` body on a wall can stand in a layered box, but it cannot have layers. The writer stops with an error that names the shape.
+A circle, a rectangle or a polygon on a side of the box can have layers. The side can have layers too, for a circle or a rectangle. A `polygon` body with a flat edge on a side can have layers too. The writer cuts the offset outline of the body at the side. Each end of the footprint needs an angle of 90 degrees or more between the side and the body, measured in the fluid. A body that meets the side at a sharper angle gives an error. A `naca4` or `ellipse` body has no flat edge, so it cannot stand on a side. The side that carries a polygon body cannot have layers yet.
 
 The reduced body keeps its place on the side. A half disk gets the radius r + T. A rectangle grows by T along the side and away from it. The columns of the layers start on the reduced body and end on the true body. The column at the side runs along the side. Its edges are boundary edges with the marker of the side. The body meets the side at a right angle, so the columns meet the side at a right angle. The hierarchy works with `boundary: frozen` and `boundary: projected`.
 

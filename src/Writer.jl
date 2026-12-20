@@ -9366,6 +9366,62 @@ function _offset_outline2(px::Vector{Float64}, py::Vector{Float64}, T::Float64, 
     return kx, ky
 end
 
+# Cut the offset outline of a body on a wall at the wall. The sides are 1 bottom, 2 right, 3 top and 4
+# left. The part of the closed outline on the domain side of the wall stays. It starts and ends on the wall
+# at the exact wall coordinate. The result is an open chain. The function stops with an error when the
+# outline does not cross the wall in 2 points.
+function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vector{Float64}, oy::Vector{Float64}, T::Float64,
+                             side::Int, Lx::Float64, Ly::Float64, idx::Int)
+    n = length(px)
+    tol = 1.0e-9 * max(Lx, Ly)
+    # The height above the wall, in the domain.
+    hOf(x, y) = side == 1 ? y : side == 2 ? Lx - x : side == 3 ? Ly - y : x
+    qx = Float64[]; qy = Float64[]; qh = Float64[]
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        hi = hOf(px[i], py[i]); hj = hOf(px[j], py[j])
+        hi = abs(hi) <= tol ? 0.0 : hi
+        hj = abs(hj) <= tol ? 0.0 : hj
+        push!(qx, px[i]); push!(qy, py[i]); push!(qh, hi)
+        if (hi < 0.0 && hj > 0.0) || (hi > 0.0 && hj < 0.0)
+            t = hi / (hi - hj)
+            push!(qx, px[i] + t * (px[j] - px[i])); push!(qy, py[i] + t * (py[j] - py[i])); push!(qh, 0.0)
+        end
+    end
+    m = length(qx)
+    keep = [qh[k] >= 0.0 for k in 1:m]
+    # The run of kept points: it starts after a dropped point and ends before one.
+    starts = [k for k in 1:m if keep[k] && !keep[k == 1 ? m : k - 1]]
+    (length(starts) == 1 && count(keep) < m) ||
+        error("obstacle $idx: the offset outline of the body does not cross the box side $side in one chain. The body needs one flat edge on the side.")
+    k0 = starts[1]
+    cx = Float64[]; cy = Float64[]; ch = Float64[]
+    k = k0
+    while keep[k]
+        push!(cx, qx[k]); push!(cy, qy[k]); push!(ch, qh[k])
+        k = k == m ? 1 : k + 1
+    end
+    (ch[1] == 0.0 && ch[end] == 0.0 && length(cx) >= 3) ||
+        error("obstacle $idx: the offset outline of the body does not reach the box side $side at both ends.")
+    for q in (1, length(cx))
+        cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly)
+        # The end lies on the arc around a corner of the body on the wall. A chord of the arc cut it, so the end is
+        # moved along the wall to the exact distance T from the corner. The column of the end then has the length T.
+        kBest = 0
+        dBest = Inf
+        for k in eachindex(ox)
+            abs(hOf(ox[k], oy[k])) <= tol || continue
+            d = hypot(cx[q] - ox[k], cy[q] - oy[k])
+            d < dBest && (dBest = d; kBest = k)
+        end
+        (kBest > 0 && abs(dBest - T) <= 0.1 * T) ||
+            error("obstacle $idx: the body meets the box side $side at an acute angle or too far from a corner. Layers need an angle of 90 degrees or more.")
+        ex, ey = _wall_snap2(side, ox[kBest] + (cx[q] - ox[kBest]) * T / dBest, oy[kBest] + (cy[q] - oy[kBest]) * T / dBest, Lx, Ly)
+        cx[q] = ex; cy[q] = ey
+    end
+    return cx, cy
+end
+
 # Return the wall table of a config. Each wall is a NamedTuple with the
 # marker, the record number and the kind (:plane, :sphere, :box or :polygon). It
 # also holds the thickness T of its layers and the data of its shape. A plane piece has
@@ -9510,15 +9566,18 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                     error("obstacle $(i - 1): the box side $(sides[1]) has layers, so the half disk on it needs layers of the same thickness. Put both in one record.")
                 tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
                     error("obstacle $(i - 1): the layers of the body and of the box side $(sides[1]) need the same thickness. Put both in one record.")
-                tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) &&
-                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle or a rectangle.")
+                tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) && !(obs["shape"] in _polygon_shapes_2d()) &&
+                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle, a rectangle or a polygon.")
             end
         end
         if obs["shape"] in _polygon_shapes_2d()
             # A polygon body: the reduced body is the offset outline, or the outline when it has no layers.
             px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
             if tObs[i] > 0
+                trueX, trueY = px, py
                 px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
+                sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+                isempty(sidesP) || ((px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1))
             end
             push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
             continue
@@ -9593,7 +9652,8 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             if w.kind == :polygon
                 # The reduced body is the offset outline. Its vertices have the marker of the body.
                 ptMk === nothing && error("internal error: a polygon wall needs the markers of the vertices")
-                mask[i, j] = ptMk[i] == w.marker
+                # A body on a wall also has the end of its offset outline on the box side. That vertex has the marker of the side.
+                mask[i, j] = ptMk[i] == w.marker || (dim == 2 && 1 <= ptMk[i] <= 4 && abs(dist[i] - w.T) < tol)
             elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
                 mask[i, j] = ptMk[i] == w.marker

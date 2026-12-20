@@ -4465,11 +4465,11 @@ let
     write(yT, hd * "obstacles:\n" * lshape * op * lay("[10]", 0.05, 1.3, 8))
     eT = errmsg(() -> redirect_stdout(() -> genmain(yT), devnull))
     check("poly layers: a thickness that makes the offset cross itself is an error", eT !== nothing && occursin("crosses itself", eT))
-    # The layers on a body on a wall stay an error.
+    # A triangle on a wall: the angles of the fluid at the footprint are obtuse, so the layers work.
     yW = joinpath(layDir, "wall.yaml")
     write(yW, hd * "obstacles:\n  - shape: polygon\n    points: [[1,0],[2,0],[1.5,0.8]]\n" * op * lay("[10]", 0.01, 1.25, 3))
     eW = errmsg(() -> redirect_stdout(() -> genmain(yW), devnull))
-    check("poly layers: layers on a body on a wall stop with an error", eW !== nothing && occursin("on a wall", eW))
+    check("poly layers: a triangle on a wall with layers meshes and keeps the area", eW === nothing && abs(HDF5.h5open(joinpath(layDir, "wall.h5"), "r") do f; sum(HDF5.read(f["cell_vol"])); end - (18.0 - 0.4)) < 1e-9)
     # The hierarchy keeps the layers.
     rH = runLay("hier", naca, lay("[10]", 0.008, 1.25, 6); extra = "hierarchy:\n  levels: 2\n", out = "hier_L0")
     check("poly layers: a hierarchy with layers on a NACA body writes the level 0 file", rH.closed && rH.allMarked)
@@ -4584,8 +4584,23 @@ let
     check("wall layers: a half disk and its floor in 2 records with other thicknesses is an error", e1c !== nothing && occursin("same thickness", e1c))
     e1b = wallErr("e_two", rect, "boundary_layers:\n  - walls: [1]\n    first_height: 0.02\n    growth: 1.25\n    layers: 4\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 4\n")
     check("wall layers: a body and its wall in 2 records with other thicknesses is an error", e1b !== nothing && occursin("same thickness", e1b))
-    e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0,0.0],[2.5,0.0],[2.5,0.6]]\n", lay("[10]", 0.01, 1.25, 4))
-    check("wall layers: layers on a polygon body on a wall are an error that names the shape", e2 !== nothing && occursin("polygon body on a wall", e2))
+    # A polygon body on a wall with layers: the offset outline is cut at the wall.
+    trap = "  - shape: polygon\n    points: [[1.0, 0.0], [2.6, 0.0], [2.3, 0.8], [1.3, 0.8]]\n"
+    rPw = runLay("poly_wall", trap, lay("[10]", 0.02, 1.25, 4))
+    check("wall layers: a trapezoid on the floor with layers, the area is exact", abs(rPw.area - (18.0 - 1.04)) < 1e-9)
+    check("wall layers: a trapezoid on the floor with layers, a closed boundary with a marker on each edge", rPw.closed && rPw.allMarked && rPw.minVol > 0)
+    check("wall layers: a trapezoid on the floor with layers, the edges have the markers of the floor and of the body", count(==(1), rPw.edgeMk) > 0 && count(==(10), rPw.edgeMk) > 0 && all(m -> m in (0, 1, 2, 3, 4, 10), rPw.edgeMk))
+    rPr = runLay("poly_right", "  - shape: polygon\n    points: [[6.0, 0.5], [5.0, 0.5], [5.2, 1.5], [6.0, 1.5]]\n", lay("[10]", 0.02, 1.25, 4))
+    check("wall layers: a polygon on the right side with layers, the area is exact and the boundary is closed", abs(rPr.area - (18.0 - 0.9)) < 1e-9 && rPr.closed && rPr.allMarked && rPr.minVol > 0)
+    rPt = runLay("poly_tri", "  - shape: polygon\n    points: [[1.0, 0.0], [2.5, 0.0], [1.7, 1.0]]\n", lay("[10, 3]", 0.02, 1.25, 4))
+    check("wall layers: a triangle on the floor with layers and the top side with layers, the area is exact and the boundary is closed", abs(rPt.area - (18.0 - 0.75)) < 1e-9 && rPt.closed && rPt.allMarked && rPt.minVol > 0)
+    rPh0 = runLay("poly_hier", trap, lay("[10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "poly_hier_L0")
+    rPh1 = runLay("poly_hier", trap, lay("[10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "poly_hier_L1")
+    check("wall layers: both levels of a hierarchy with a polygon on the floor with layers are closed with a marker on each edge", rPh0.closed && rPh0.allMarked && rPh1.closed && rPh1.allMarked)
+    e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0, 0.0], [2.0, 0.0], [2.4, 0.8], [0.6, 0.8]]\n", lay("[10]", 0.01, 1.25, 4))
+    check("wall layers: a polygon that meets the floor at an acute angle with layers is an error", e2 !== nothing && occursin("acute angle", e2))
+    e2b = wallErr("e_poly2", trap, lay("[1, 10]", 0.01, 1.25, 4))
+    check("wall layers: a polygon on a floor with layers is an error", e2b !== nothing && occursin("Only a rectangle or a circle", e2b))
 end
 
 println("Bodies on a wall (2-D)")
