@@ -1,0 +1,80 @@
+{
+ "case": "flow_wall2d_hdisk",
+ "cells": [
+  1647,
+  6588,
+  26352
+ ],
+ "gpu_name": "NVIDIA A30",
+ "host": "krakenngpu01.cluster",
+ "julia": "1.11.9",
+ "levels": 3,
+ "march": {
+  "kinetic_energy": 0.24511867673773927,
+  "last_change": 0.00017876924716730969,
+  "max_speed": 0.6201391570193295,
+  "momentum_its": [
+   182,
+   172
+  ],
+  "pressure_its": 33,
+  "seconds": 9.214729988,
+  "steps": 60
+ },
+ "parity": {
+  "level_0": {
+   "finite_p": true,
+   "finite_ux": true,
+   "finite_uy": true,
+   "momentum_its_cpu": [
+    39,
+    36
+   ],
+   "momentum_its_gpu": [
+    39,
+    36
+   ],
+   "pressure_its_cpu": 258,
+   "pressure_its_gpu": 258,
+   "rel_diff_p": 6.154065279203013e-13,
+   "rel_diff_ux": 5.0229547163054486e-14,
+   "rel_diff_uy": 3.220138183357272e-13
+  },
+  "level_1": {
+   "finite_p": true,
+   "finite_ux": true,
+   "finite_uy": true,
+   "momentum_its_cpu": [
+    86,
+    82
+   ],
+   "momentum_its_gpu": [
+    86,
+    82
+   ],
+   "pressure_its_cpu": 27,
+   "pressure_its_gpu": 27,
+   "rel_diff_p": 4.871446697006418e-12,
+   "rel_diff_ux": 2.1105122113302225e-12,
+   "rel_diff_uy": 4.08478226919476e-12
+  },
+  "level_2": {
+   "finite_p": true,
+   "finite_ux": true,
+   "finite_uy": true,
+   "momentum_its_cpu": [
+    206,
+    187
+   ],
+   "momentum_its_gpu": [
+    205,
+    184
+   ],
+   "pressure_its_cpu": 35,
+   "pressure_its_gpu": 35,
+   "rel_diff_p": 8.551303916723148e-11,
+   "rel_diff_ux": 8.585894913876006e-11,
+   "rel_diff_uy": 1.2936847388801737e-10
+  }
+ }
+}
