@@ -379,6 +379,17 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T30: a half sphere on the floor of a 3-D channel (v0.0.77)
+
+The case `flow_wall3d_hs` is the case of T29 with a half sphere in place of the cylinder. The sphere has the radius 0.4 and its center is on the floor at (1.2, 1.0, 0.0). The mesh has 2 levels (4441 and 35528 cells). The job ran on one A30 (Slurm job 2135893, node `krakenngpu01`, a nested `sbatch` job).
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps |
+|---|---|---|
+| 0 | 4441 | 1.6e-12 |
+| 1 | 35528 | 3.2e-15 |
+
+The finite checks pass, and the numbers of iterations are equal on both backends. The march of 60 steps on the finest level gives the kinetic energy 0.686137, the largest speed 0.5235 and the change 9.2e-5 in the last step. I did not run the CPU march in the sandbox.
+
 ## T29: a cylinder on the floor of a 3-D channel (v0.0.76)
 
 The case `flow_wall3d_cyl` is the case of T25 with a cylinder in place of the cube. The cylinder has the radius 0.3 and the length 0.8, its axis is z and its bottom end is on the floor. The mesh has 2 levels (5452 and 43616 cells). The job ran on one A30 (Slurm job 2135507, node `krakenngpu01`, a nested `sbatch` job).
@@ -534,6 +545,7 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 21. **Layers on bodies on a wall on the GPU (v0.0.74).** The flow solver runs on the meshes of a block and a half disk on the floor with layers and a hierarchy of 3 levels. The GPU and the CPU agree to 3e-11 or better (T27).
 22. **Layers where a block meets its layered floor on the GPU (v0.0.75).** The flow solver runs on the meshes of 2 blocks on a floor with layers and a hierarchy of 3 levels. The GPU and the CPU agree to 5e-11 or better (T28).
 23. **A cylinder on the floor on the GPU (v0.0.76).** The flow solver runs on the meshes of a cylinder on the floor of a 3-D channel with a hierarchy of 2 levels. The GPU and the CPU agree to 6e-13 or better (T29).
+24. **A half sphere on the floor on the GPU (v0.0.77).** The flow solver runs on the meshes of a half sphere on the floor of a 3-D channel with a hierarchy of 2 levels. The GPU and the CPU agree to 1.6e-12 or better (T30).
 
 ## Reproduce
 
