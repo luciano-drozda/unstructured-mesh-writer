@@ -4906,9 +4906,11 @@ function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple)
     if shape == "circle"
         c = get(obs, "center", nothing)
         (c === nothing || length(c) != 2) && return sides
+        # The reduced domain of boundary layers has a circle with its center outside the side. The key wall_offset is that distance.
+        off = Float64(get(obs, "wall_offset", 0.0))
         for d in 1:2
-            abs(c[d]) <= tol && push!(sides, d == 1 ? 4 : 1)
-            abs(c[d] - box[d]) <= tol && push!(sides, d == 1 ? 2 : 3)
+            abs(c[d] + off) <= tol && push!(sides, d == 1 ? 4 : 1)
+            abs(c[d] - box[d] - off) <= tol && push!(sides, d == 1 ? 2 : 3)
         end
         return sides
     end
@@ -4974,7 +4976,11 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             # The box side cuts the body. A circle becomes a half disk. Use the bounding box of the part in the box.
             dW = side in (1, 3) ? 2 : 1
             if shape == "circle"
-                half[dW] = 0.5 * half[dW]
+                # A circle with its center outside the side (wall_offset) is a cap. Its height is r - offset.
+                off = Float64(get(obs, "wall_offset", 0.0))
+                off < half[dW] || error("obstacle $idx: the circle does not reach into the box")
+                half[3 - dW] = sqrt(half[3 - dW]^2 - off^2)
+                half[dW] = 0.5 * (half[dW] - off)
                 c[dW] = side in (1, 4) ? half[dW] : box[dW] - half[dW]
             end
         end
@@ -5141,8 +5147,11 @@ function _half_disk_chain2(cx::Float64, cy::Float64, r::Float64, m::Int, side::I
     tdir = side == 1 ? (1.0, 0.0) : side == 2 ? (0.0, 1.0) : side == 3 ? (-1.0, 0.0) : (0.0, -1.0)
     ndir = side == 1 ? (0.0, 1.0) : side == 2 ? (-1.0, 0.0) : side == 3 ? (0.0, -1.0) : (1.0, 0.0)
     xs = zeros(Float64, m + 1); ys = zeros(Float64, m + 1)
+    # The center may lie outside the side (a cap, in a domain with boundary layers). Then the arc starts at phi0.
+    off = side == 1 ? -cy : side == 2 ? cx - Lx : side == 3 ? cy - Ly : -cx
+    phi0 = off > 1.0e-9 * max(Lx, Ly) ? asin(min(1.0, off / r)) : 0.0
     for i in 0:m
-        phi = pi * i / m
+        phi = phi0 + (pi - 2.0 * phi0) * i / m
         x = cx - r * cos(phi) * tdir[1] + r * sin(phi) * ndir[1]
         y = cy - r * cos(phi) * tdir[2] + r * sin(phi) * ndir[2]
         (i == 0 || i == m) && ((x, y) = _wall_snap2(side, x, y, Lx, Ly))
@@ -5169,7 +5178,9 @@ function _wall_ring2(Lx::Float64, Ly::Float64, nx::Int, ny::Int, bx::Vector{Floa
         side == 0 && continue
         local xs, ys, curve
         if obsKind[k] == 1
-            m = max(4, ceil(Int, pi * obsHx[k] / hObs))
+            offK = side == 1 ? -obsCy[k] : side == 2 ? obsCx[k] - Lx : side == 3 ? obsCy[k] - Ly : -obsCx[k]
+            phiK = offK > tol ? asin(min(1.0, offK / obsHx[k])) : 0.0
+            m = max(4, ceil(Int, (pi - 2.0 * phiK) * obsHx[k] / hObs))
             xs, ys = _half_disk_chain2(obsCx[k], obsCy[k], obsHx[k], m, side, Lx, Ly)
             curve = k
         else
@@ -9493,8 +9504,10 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             if !isempty(sides)
                 axisW, highW = _side_axis_high(2, sides[1])
                 tW = highW ? highT[axisW] : lowT[axisW]
-                tW > 0 && obs["shape"] != "rectangle" &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle can do this yet.")
+                tW > 0 && !(obs["shape"] in ("rectangle", "circle")) &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle or a circle can do this yet.")
+                tW > 0 && obs["shape"] == "circle" && tObs[i] == 0 &&
+                    error("obstacle $(i - 1): the box side $(sides[1]) has layers, so the half disk on it needs layers of the same thickness. Put both in one record.")
                 tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
                     error("obstacle $(i - 1): the layers of the body and of the box side $(sides[1]) need the same thickness. Put both in one record.")
                 tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) &&
@@ -9512,7 +9525,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         end
         c = Float64.(obs["center"]) .- lowT
         if obs["shape"] == "circle" || obs["shape"] == "sphere"
-            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i]))
+            rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
+            sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+            if !isempty(sidesC)
+                # A half disk on a side with layers: the reduced circle has its center outside the reduced side.
+                axisC, highC = _side_axis_high(2, sidesC[1])
+                tC = highC ? highT[axisC] : lowT[axisC]
+                tC > 0 && (rec["wall_offset"] = tC)
+            end
+            push!(obsR, rec)
         else
             he = Float64.(obs["half_extents"]) .+ tObs[i]
             sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
@@ -9606,15 +9627,30 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
         else
             # A plane and a box meet at the foot of a rectangle on a plane. The foot is the corner.
             jBox = 0
+            jCirc = 0
             for j in js
                 walls[j].kind == :plane || (dim == 2 && walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
+                    (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
                     error("boundary_layers: the walls $(walls[js[1]].marker) and $(walls[j].marker) meet and need one record, with the same thickness")
             end
             feet[i, 1:3] = jBox == 0 ? pts[i, 1:3] : feetW[jBox][i, 1:3]
             for j in js
-                j == jBox || (feet[i, walls[j].axis] = walls[j].coord)
+                j == jBox || j == jCirc || (feet[i, walls[j].axis] = walls[j].coord)
+            end
+            if jCirc > 0
+                # A half disk on a plane: the foot is the point where the circle meets the plane.
+                wc = walls[jCirc]
+                jPl = first(j for j in js if j != jCirc)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a circle and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                aT = 3 - aN
+                hGap = walls[jPl].coord - wc.center[aN]
+                abs(hGap) < wc.radius || error("boundary_layers: the layer tops of a circle and of a plane meet at a vertex, and the circle does not reach the plane.")
+                feet[i, aN] = walls[jPl].coord
+                feet[i, aT] = wc.center[aT] + (pts[i, aT] >= wc.center[aT] ? 1.0 : -1.0) * sqrt(wc.radius^2 - hGap^2)
+                feet[i, 3] = 0.0
             end
         end
     end

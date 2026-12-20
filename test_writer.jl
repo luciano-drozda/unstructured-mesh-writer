@@ -4560,8 +4560,28 @@ let
     rHc0 = runLay("hier_c", rect * rect2, lay("[1, 10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "hier_c_L0")
     rHc1 = runLay("hier_c", rect * rect2, lay("[1, 10, 11]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: projected\n", out = "hier_c_L1")
     check("wall layers: both levels of a hierarchy with a block on a layered floor are closed with a marker on each edge", rHc0.closed && rHc0.allMarked && rHc1.closed && rHc1.allMarked && abs(rHc1.area - (18.0 - 0.8 - 0.36)) < 1e-9)
-    e1 = wallErr("e_circ", "  - shape: circle\n    center: [2.0, 0.0]\n    radius: 0.5\n", lay("[1, 10]", 0.02, 1.25, 4))
-    check("wall layers: a half disk on a floor with layers is an error", e1 !== nothing && occursin("Only a rectangle", e1))
+    # A half disk on a side with layers: the layers of the body and of the side meet at a mitre.
+    circ = "  - shape: circle\n    center: [2.0, 0.0]\n    radius: 0.5\n"
+    rD = runLay("halfdisk", circ, lay("[1, 10]", 0.02, 1.25, 4))
+    check("wall layers: a half disk on a floor with layers, the area is the box minus the half disk within 0.1 percent", abs(rD.area - (18.0 - 0.5 * pi * 0.25)) < 1e-3 * 17.6)
+    check("wall layers: a half disk on a floor with layers, a closed boundary with a marker on each edge", rD.closed && rD.allMarked && rD.minVol > 0)
+    check("wall layers: a half disk on a floor with layers, the edges have the markers of the floor and of the body", count(==(1), rD.edgeMk) > 0 && count(==(10), rD.edgeMk) > 0 && all(m -> m in (0, 1, 2, 3, 4, 10), rD.edgeMk))
+    # The other 3 sides.
+    for (nm, ctr, wl) in (("hd_top", "[3.0, 3.0]", 3), ("hd_left", "[0.0, 1.5]", 4), ("hd_right", "[6.0, 1.5]", 2))
+        rS = runLay(nm, "  - shape: circle\n    center: $ctr\n    radius: 0.5\n", lay("[$wl, 10]", 0.02, 1.25, 4))
+        check("wall layers: a half disk on a side with layers ($nm), the area is exact within 0.1 percent and the boundary is closed", abs(rS.area - (18.0 - 0.5 * pi * 0.25)) < 1e-3 * 17.6 && rS.closed && rS.allMarked && rS.minVol > 0)
+    end
+    # A half disk with a block and a free body on the same floor.
+    rMx = runLay("hd_mix", "  - shape: circle\n    center: [1.5, 0.0]\n    radius: 0.5\n  - shape: rectangle\n    center: [3.2, 0.4]\n    half_extents: [0.4, 0.4]\n  - shape: circle\n    center: [4.8, 1.5]\n    radius: 0.4\n", lay("[1, 10, 11, 12]", 0.02, 1.25, 4))
+    check("wall layers: a half disk, a block and a free disk with layers, the area is exact within 0.1 percent", abs(rMx.area - (18.0 - 0.5 * pi * 0.25 - 0.64 - pi * 0.16)) < 1e-3 * 16.5)
+    check("wall layers: a half disk, a block and a free disk with layers, a closed boundary with all 3 body markers", rMx.closed && rMx.allMarked && rMx.minVol > 0 && all(m -> count(==(m), rMx.edgeMk) > 0, (1, 10, 11, 12)))
+    rHd0 = runLay("hd_hier", circ, lay("[1, 10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "hd_hier_L0")
+    rHd1 = runLay("hd_hier", circ, lay("[1, 10]", 0.02, 1.25, 4); extra = "hierarchy:\n  levels: 2\n  boundary: frozen\n", out = "hd_hier_L1")
+    check("wall layers: both levels of a hierarchy with a half disk on a layered floor are closed with a marker on each edge", rHd0.closed && rHd0.allMarked && rHd1.closed && rHd1.allMarked && abs(rHd0.area - rHd1.area) < 1e-9)
+    e1 = wallErr("e_circ", circ, lay("[1]", 0.02, 1.25, 4))
+    check("wall layers: a half disk without layers on a floor with layers is an error", e1 !== nothing && occursin("half disk on it needs layers", e1))
+    e1c = wallErr("e_circ2", circ, "boundary_layers:\n  - walls: [1]\n    first_height: 0.02\n    growth: 1.25\n    layers: 4\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 4\n")
+    check("wall layers: a half disk and its floor in 2 records with other thicknesses is an error", e1c !== nothing && occursin("same thickness", e1c))
     e1b = wallErr("e_two", rect, "boundary_layers:\n  - walls: [1]\n    first_height: 0.02\n    growth: 1.25\n    layers: 4\n  - walls: [10]\n    first_height: 0.01\n    growth: 1.25\n    layers: 4\n")
     check("wall layers: a body and its wall in 2 records with other thicknesses is an error", e1b !== nothing && occursin("same thickness", e1b))
     e2 = wallErr("e_poly", "  - shape: polygon\n    points: [[1.0,0.0],[2.5,0.0],[2.5,0.6]]\n", lay("[10]", 0.01, 1.25, 4))
