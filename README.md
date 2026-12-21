@@ -59,7 +59,7 @@ The key `gpu_backend` selects a GPU backend: `cuda`, `amdgpu`, `metal` or `jacc`
 3. The derivative file gives `config_<mode>_<backend>.jl`.
 
 No GPU package is a dependency of `Writer`. The header of the STADE text can add the package of the backend to the active project (`Pkg.add` when the project has no entry). `writer_file` keeps this header as STADE writes it.
-Status: the `cuda` and `jacc` ports ran on an NVIDIA A30 (Julia 1.11, STADE 0.6.0). The tests check the generated text and run the GPU program with a mock device on the CPU. The files of a GPU run equal the files of the CPU run, except that the float fields differ by 1.1e-13 at most (relative). The `amdgpu` and `metal` ports have no hardware test.
+Status: the `cuda` and `jacc` ports ran on an NVIDIA A30 (Julia 1.11, STADE 0.6.0). STADE 0.10.1 makes other GPU kernel text for the solver ports (for example `__stade_wa_xor`). The tests of the generated text pass with 0.10.1, but no A30 run with 0.10.1 has been made yet. The tests check the generated text and run the GPU program with a mock device on the CPU. The files of a GPU run equal the files of the CPU run, except that the float fields differ by 1.1e-13 at most (relative). The `amdgpu` and `metal` ports have no hardware test.
 The measure kernels and `stretch_positions_kernel` write each result as one expression of array reads, with no float temporaries. STADE then makes parallel kernels (one thread for each cell) and not a serial kernel with `threads = 1`. The derivative of the CUDA adjoint for a `kuhn` mesh of 1 296 000 cells fell from 2.10 s to 0.0031 s. The table gives the best call of the derivative on the A30, and the CPU time divided by the GPU time. Details are in `tools/gpu_adjoint_timings.md`.
 
 | Root | Cells | CUDA adjoint | x CPU | JACC adjoint | x CPU |
@@ -534,7 +534,7 @@ The folder `gallery/` holds 4 step configs (`step_*`), one for each mesh type, w
 
 ## Julia environment
 
-`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17, HDF5 0.17.4 and STADE 0.6.0, with every package they need.
+`Project.toml` and `Manifest.toml` pin the Julia packages: YAML 0.4.17, HDF5 0.17.4 and STADE 0.10.1, with every package they need. STADE comes from the `main` branch of `https://github.com/cerfacs/STADE.jl`, and `[compat]` allows 0.10.
 STADE is not in the General registry. The Manifest holds its source: `https://github.com/cerfacs/STADE.jl`.
 The Manifest was made with Julia 1.10.11. Run `julia --project=. -e 'import Pkg; Pkg.instantiate()'` once in this folder. It installs the exact versions.
 In a clean Julia folder this took about 3 minutes. It needs a network. Without `--project=.`, Julia uses your global environment instead.
