@@ -5605,6 +5605,7 @@ function _new_mesher3(capV::Int, capC::Int, capS::Int, capSF::Int, maxVertices::
         capS = Ref{Int}(capS),
         capSF = Ref{Int}(capSF),
         maxVertices = maxVertices,
+        facCount = Dict{Int,Int}(),
         vx = zeros(Float64, capV),
         vy = zeros(Float64, capV),
         vz = zeros(Float64, capV),
@@ -7340,7 +7341,7 @@ function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz
         error("the half ellipsoid is too stretched for the writer. The smallest angle of a surface triangle is $(round(rad2deg(acos(maxCos)), digits = 1)) degrees and the limit is 35. Use radii that differ by a factor of 1.5 or less.")
     # The jitter is 0.2 percent of the mean edge, and the same for every run.
     jitter = 0.002 * 0.5 * pi / m * max(q1, q2, qn)
-    u = _uniform_stream(3000 + label, 3 * n)
+    u = _uniform_stream(3000 + label + 7 * _WALL_SEED[], 3 * n)
     ids = zeros(Int, n)
     for k in 1:n
         r1 = p1[k] + jitter * (2.0 * u[k] - 1.0)
@@ -7668,6 +7669,12 @@ function _facet_vertex_apply3!(M::NamedTuple, f::Int, px::Float64, py::Float64, 
     start = M.vCell[M.sfV[][startSF, 1]]
     _dry3!(M, px, py, pz, start, 3, 0, f, 0) == 0 ||
         error("internal error: a facet insertion failed after a successful test")
+    # A facet of a body gets few vertices. A large count means that the refinement of the facet runs without end.
+    if M.facLabel[f] >= 100
+        cnt = get(M.facCount, f, 0) + 1
+        M.facCount[f] = cnt
+        cnt > 3000 && error("internal error: the refinement of facet $f does not end")
+    end
     v = _add_vertex3!(M, px, py, pz, M.facLabel[f], 0)
     _commit3!(M, v)
     _facet_insert3!(M, f, v, startSF, 0, 0)
@@ -8474,6 +8481,9 @@ function _flip_pass3(pts::Matrix{Float64}, cells::Matrix{Int}, goalRad::Float64,
     return out, nG, nDone
 end
 
+# The number that changes the jitter of the half spheres on a wall. A run that fails gets the next number.
+const _WALL_SEED = Ref(0)
+
 # Build the tetrahedral mesh of a box with obstacles. Return the vertex
 # array, the cell array, the edge array, the vertex markers, and a
 # NamedTuple of statistics. The function needs no package.
@@ -8488,7 +8498,38 @@ end
 #   pass runs when it is above 0.
 # maxDihedral: goal for the largest dihedral angle, in degrees. 0 is off.
 #   The flip pass runs when it is above 0.
+# A mesh with a body on a wall can stop with an internal error for some radius and size
+# combinations. Then the function tries again with other jitter of the half spheres, up to six times.
 function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTuple{3,Bool},
+                              obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
+                              obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
+                              hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
+                              sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
+                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                              touch::Vector{Int} = zeros(Int, length(obsKind)))
+    nTry = any(!=(0), touch) ? 6 : 1
+    try
+        for t in 0:nTry - 1
+            _WALL_SEED[] = t
+            try
+                return _triangulate_domain3_once(logBuf, L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
+                                                 hMax, hObs, grading, ratioBound, sweeps, maxVertices, minDihedral, maxDihedral,
+                                                 stepL, stepH, touch)
+            catch err
+                msg = err isa ErrorException ? err.msg : ""
+                retry = startswith(msg, "internal error") || startswith(msg, "two vertices coincide")
+                (retry && t < nTry - 1) || rethrow()
+                _log(logBuf, "  [warn] tetra: the mesh failed ($msg). New try with other jitter.")
+            end
+        end
+    finally
+        _WALL_SEED[] = 0
+    end
+    error("internal error: no result of the triangulation")
+end
+
+# One try of _triangulate_domain3. The arguments are the same.
+function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTuple{3,Bool},
                               obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
                               obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
@@ -9627,6 +9668,23 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                 c[dW] = 0.5 * (lo + hi) - lowT[dW]
                 he[dW] = 0.5 * (hi - lo)
             end
+            if dim == 3
+                faces3 = _wall_contacts3(obs, Tuple(L))
+                if !isempty(faces3)
+                    # A box on a face keeps its place on the face. It grows along the face and away from it.
+                    dW = (faces3[1] + 1) >> 1
+                    highW = iseven(faces3[1])
+                    tW3 = highW ? highT[dW] : lowT[dW]
+                    tW3 > 0 &&
+                        error("obstacle $(i - 1): the box side $(faces3[1]) has layers and a body stands on it. This is not possible yet in 3-D.")
+                    cT = Float64.(obs["center"])
+                    lo = cT[dW] - Float64(obs["half_extents"][dW])
+                    hi = cT[dW] + Float64(obs["half_extents"][dW])
+                    highW ? (hi = L[dW]; lo -= tObs[i]) : (lo = 0.0; hi += tObs[i])
+                    c[dW] = 0.5 * (lo + hi) - lowT[dW]
+                    he[dW] = 0.5 * (hi - lo)
+                end
+            end
             push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "half_extents" => he))
         end
     end
@@ -9677,7 +9735,9 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 mask[i, j] = ptMk[i] == w.marker || (dim == 2 && 1 <= ptMk[i] <= 4 && abs(dist[i] - w.T) < tol)
             elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
-                mask[i, j] = ptMk[i] == w.marker
+                # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.
+                # A vertex that splits a segment of the rim lies a little inside the circle, so the band is 10 percent of T.
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
             elseif w.kind == :sphere
                 mask[i, j] = abs(dist[i] - w.T) < tol
             elseif w.kind == :plane
@@ -10976,7 +11036,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     for (i, obs) in enumerate(cfg["obstacles"])
         obs["shape"] in ("cylinder", "ellipsoid") &&
             error("boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
-        isempty(_wall_contacts3(obs, cfg["box_length"])) ||
+        isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere") ||
             error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
     per = cfg["periodic"]
@@ -10987,8 +11047,9 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     walls0 = _layer_walls(cfg, recs, 3)
     red = _layer_reduced_domain(cfg, recs, walls0, 3)
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : red.hBody
+    touchR = zeros(Int, length(obstacles))
     try
-        _validate_obstacles3(logBuf, red.obstacles, red.box, hObs, red.step)
+        touchR = _validate_obstacles3(logBuf, red.obstacles, red.box, hObs, red.step, per)
     catch e
         e isa ErrorException || rethrow()
         error("boundary_layers: the reduced domain is not valid. " * e.msg)
@@ -11012,7 +11073,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR)
     nR = size(ptsR0, 1)
     ptsR = zeros(Float64, nR, 3)
     for a in 1:3
@@ -11182,7 +11243,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         else
             kindT[i] = 2; hxT[i], hyT[i], hzT[i] = Float64.(obs["half_extents"])
         end
-        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1)))
+        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1), touchR[i]))
     end
     stepL = stepQ === nothing ? 0.0 : stepQ.length
     stepH = stepQ === nothing ? 0.0 : stepQ.height

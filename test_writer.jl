@@ -4834,7 +4834,7 @@ let
     e6 = wallErr3("e_step", box3("[3.0, 1.5, 0.4]", "[0.4, 0.4, 0.4]"); extra = "step:\n  length: 1.0\n  height: 0.5\n")
     check("wall3: a body on a wall in a box with a step is an error", e6 !== nothing && occursin("step", e6))
     e7 = wallErr3("e_layers", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
-    check("wall3: boundary_layers on a body on a wall stop with a clear error", e7 !== nothing && occursin("on a wall", e7))
+    check("wall3: boundary_layers on the face of a body on a wall stop with a clear error", e7 !== nothing && occursin("has layers and a body stands on it", e7))
     check("wall3: the contact finder gives the face of a flush box", W._wall_contacts3(Dict("shape" => "box", "center" => [1.5, 1.5, 0.4], "half_extents" => [0.4, 0.4, 0.4]), (4.0, 3.0, 2.0)) == [5])
     check("wall3: the contact finder gives nothing for a sphere", isempty(W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.5, 0.4], "radius" => 0.4), (4.0, 3.0, 2.0))))
     # A cylinder that stands on the floor: the footprint is round.
@@ -4893,6 +4893,35 @@ let
     write(yfT, hdr((3.0, 3.0, 0.5)) * "obstacles:\n" * sph3("[1.5, 1.5, 0.0]", 0.6) * opt(0.35, 0.12))
     eT = errmsg(() -> redirect_stdout(() -> genmain(yfT), devnull))
     check("wall3: a half sphere that is higher than the box is an error", eT !== nothing && occursin("crosses the box boundary along axis", eT))
+    # Boundary layers on the body: the wall of the body has layers, the face of the box has none.
+    lay3 = "boundary_layers:\n  - walls: [100]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n"
+    # A box on the floor with 3 layers.
+    rBL = runWall3("bl_box", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
+    check("wall3 layers: a box on the floor, the volume is exact", abs(rBL.volume - (9.0 - 0.8 * 0.6 * 0.6)) < 1e-9)
+    check("wall3 layers: a box on the floor, every cell has a positive volume and the boundary is closed", rBL.minVol > 0 && rBL.over2 == 0 && rBL.nFaces == rBL.nBnd)
+    check("wall3 layers: a box on the floor, every boundary face has a marker", rBL.allMarked && rBL.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 layers: a box on the floor, the floor has the hole of the footprint and the body keeps its area", abs(rBL.area[5] - (6.0 - 0.48)) < 1e-9 && abs(rBL.area[100] - (0.48 + 2 * 0.6 * 0.6 + 2 * 0.8 * 0.6)) < 1e-9)
+    check("wall3 layers: a box on the floor, the record has the number of the face", rBL.obs["wall"] == 5)
+    check("wall3 layers: a box on the floor, the layers are at the heights 0.03, 0.069 and 0.1197 beside the body and above it", all(any(abs.(rBL.pts[1, :] .- (1.1 - d)) .< 1e-9) && any(abs.(rBL.pts[3, :] .- (0.6 + d)) .< 1e-9) for d in (0.03, 0.069, 0.1197)))
+    # A box on the face ymax and a half sphere on the floor, periodic along x, with layers on both.
+    lay3b = "boundary_layers:\n  - walls: [100, 101]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n"
+    rBM = runWall3("bl_mix", box3("[1.0, 1.75, 0.8]", "[0.3, 0.25, 0.25]") * sph3("[2.2, 0.9, 0.0]", 0.3); L = (3.0, 2.0, 1.5), per = "[true, false, false]", h = 0.5, ho = 0.14, extra = lay3b)
+    check("wall3 layers: a box on a face and a half sphere on the floor, the volume is within 0.3 percent", abs(rBM.volume - (9.0 - 0.6 * 0.5 * 0.5 - 2.0 / 3.0 * pi * 0.3^3)) < 3e-3 * 9.0)
+    check("wall3 layers: a box on a face and a half sphere on the floor, a closed boundary with a marker on each face", rBM.minVol > 0 && rBM.over2 == 0 && rBM.nFaces == rBM.nBnd && rBM.allMarked && rBM.markers == Int32[1, 2, 3, 4, 5, 6, 100, 101])
+    check("wall3 layers: the half sphere has its exact dome on the floor and the layers do not change the hole", abs(rBM.area[5] - (6.0 - pi * 0.3^2)) < 0.02)
+    # A half sphere on the floor with layers.
+    rBS = runWall3("bl_sph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
+    check("wall3 layers: a half sphere on the floor, the volume is within 0.3 percent", abs(rBS.volume - (9.0 - 2.0 / 3.0 * pi * 0.4^3)) < 3e-3 * 9.0)
+    check("wall3 layers: a half sphere on the floor, a closed boundary with a marker on each face", rBS.minVol > 0 && rBS.over2 == 0 && rBS.nFaces == rBS.nBnd && rBS.allMarked && rBS.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 layers: a half sphere on the floor, the layers reach the height 0.4 + 0.1197 above the center", any(abs.(rBS.pts[3, :] .- (0.4 + 0.1197)) .< 1e-3))
+    # The hierarchy keeps the layers of a box on the floor.
+    rLH0 = runWall3("bl_hier", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.6, ho = 0.2, extra = lay3 * hy, out = "bl_hier_L0")
+    rLH1 = runWall3("bl_hier", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.6, ho = 0.2, extra = lay3 * hy, out = "bl_hier_L1")
+    check("wall3 layers: both levels of a hierarchy with a box on the floor are closed with a marker on each face", rLH0.over2 == 0 && rLH1.over2 == 0 && rLH0.allMarked && rLH1.allMarked && rLH0.nFaces == rLH0.nBnd && rLH1.nFaces == rLH1.nBnd)
+    check("wall3 layers: the 2 levels have the same area of the body and the same volume", abs(rLH0.area[100] - rLH1.area[100]) < 1e-9 && abs(rLH0.volume - rLH1.volume) < 1e-9)
+    # Errors: a cylinder on the floor with layers.
+    eCL = wallErr3("e_cyl_lay", cyl3("[1.5, 1.5, 0.4]", 0.35, 0.8, "z") * "boundary_layers:\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
+    check("wall3 layers: a cylinder on a face with layers is an error", eCL !== nothing && occursin("boundary_layers", eCL))
 
 end
 
