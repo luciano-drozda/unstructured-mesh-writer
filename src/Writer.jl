@@ -3013,6 +3013,94 @@ function closest_point_box_kernel(n, dim, pts, center, half, feet, dist)
     return nothing
 end
 
+# closest_point_cylinder_kernel(n, pts, center, ax, radius, halfLen, tLo, tHi, tRad, tol, feet, dist)
+#
+# Find the foot of the column of each top vertex of the layers of a solid
+# cylinder with its axis along a coordinate axis. The reduced cylinder is
+# longer by tLo and tHi at its two ends and wider by tRad. A map takes it
+# to the true cylinder. A vertex of a cap goes to the true cap and a
+# vertex of the side goes to the true side. The map is the identity far
+# from the rim. It is linear on a strip of the width of the layers along
+# the rim. The rim of the reduced cylinder goes to the rim of the true
+# cylinder. So the feet of three vertices of one face never lie on one
+# line, and the layer cells at the rim have no collapsed prism. Also find
+# the distance of each vertex to the true cylinder. A vertex that is
+# inside gets the distance 0.
+#
+# n: number of query points
+# pts: n-by-3 query points
+# center: length-3 center of the true cylinder
+# ax: axis of the cylinder, 1, 2 or 3
+# radius: radius of the true cylinder
+# halfLen: half of the length of the true cylinder
+# tLo: thickness of the layer at the end on the low side of the axis, 0 for an end on a wall
+# tHi: thickness of the layer at the end on the high side of the axis
+# tRad: thickness of the layer on the side
+# tol: tolerance for the test of the plane of a cap
+# feet: n-by-3 output array of feet
+# dist: length-n output array of distances to the true cylinder
+function closest_point_cylinder_kernel(n, pts, center, ax, radius, halfLen, tLo, tHi, tRad, tol, feet, dist)
+    for i = 1:n
+        # Distance of the query point to the axis and place along the axis.
+        s = 0.0
+        for a = 1:3
+            if a != ax
+                d = pts[i, a] - center[a]
+                s = s + d * d
+            end
+        end
+        rho = sqrt(s)
+        da = pts[i, ax] - center[ax]
+        aa = abs(da)
+        sg = 1.0
+        tA = tHi
+        if da < 0.0
+            sg = -1.0
+            tA = tLo
+        end
+        # The closest point of the true cylinder gives the distance.
+        sc = 1.0
+        if rho > radius
+            sc = radius / rho
+        end
+        dax = aa - min(aa, halfLen)
+        drad = rho * (1.0 - sc)
+        dist[i] = sqrt(dax * dax + drad * drad)
+        # The radius and the place along the axis of the foot.
+        rhoF = radius
+        aF = aa
+        if aa >= halfLen + tA - tol
+            # A vertex of a cap goes to the true cap. The radius shrinks on a strip along the rim.
+            aF = halfLen
+            rho0 = max(radius - tRad, 0.0)
+            rhoF = rho
+            if rho > rho0
+                rhoF = rho0 + (rho - rho0) * (radius - rho0) / (radius + tRad - rho0)
+            end
+        else
+            # A vertex of the side goes to the true side. The place along the axis shrinks on a strip along the rim.
+            z0 = max(halfLen - tA, 0.0)
+            if aa > z0
+                aF = z0 + (aa - z0) * (halfLen - z0) / (halfLen + tA - z0)
+            end
+        end
+        # Scale of the radial part. A vertex on the axis keeps its place.
+        sF = 1.0
+        if rho > 1.0e-300
+            sF = rhoF / rho
+        end
+        for a = 1:3
+            d = pts[i, a] - center[a]
+            if a == ax
+                feet[i, a] = center[a] + sg * aF
+            else
+                feet[i, a] = center[a] + sF * d
+            end
+        end
+    end
+    return nothing
+end
+
 # layer_column_points_kernel(nCols, nLayers, dim, tops, feet, frac, idBase, pts)
 #
 # Place the inner points of the columns. Column j goes from its foot to
@@ -9539,7 +9627,16 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
                 continue
             end
             c = Float64.(obs["center"])
-            if obs["shape"] == "circle" || obs["shape"] == "sphere"
+            if obs["shape"] == "cylinder"
+                cd = _cylinder_data3(obs, m - obsBase)
+                # The two ends of the cylinder have the layer thickness T. An end on a face of the box has none.
+                tEnds = [T, T, 0.0]
+                for f in _wall_contacts3(obs, Tuple(L))
+                    iseven(f) ? (tEnds[2] = 0.0) : (tEnds[1] = 0.0)
+                end
+                push!(walls, (marker = m, rec = ri, kind = :cylinder, T = T, axis = cd.axis, coord = cd.halfLength, sign = 1.0,
+                              lo = tEnds, hi = zero, center = c, radius = cd.radius, half = cd.half, px = Float64[], py = Float64[]))
+            elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
                 push!(walls, (marker = m, rec = ri, kind = :sphere, T = T, axis = 0, coord = 0.0, sign = 1.0,
                               lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero, px = Float64[], py = Float64[]))
             else
@@ -9645,7 +9742,23 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             continue
         end
         c = Float64.(obs["center"]) .- lowT
-        if obs["shape"] == "circle" || obs["shape"] == "sphere"
+        if obs["shape"] == "cylinder"
+            # The reduced cylinder has the radius r + T. It is T longer at each free end.
+            cd = _cylinder_data3(obs, i - 1)
+            lenR = 2.0 * cd.halfLength + 2.0 * tObs[i]
+            faces3 = _wall_contacts3(obs, Tuple(L))
+            if !isempty(faces3)
+                # A cylinder on a face keeps its end on the face. It is T longer at the other end only.
+                dW = (faces3[1] + 1) >> 1
+                highW = iseven(faces3[1])
+                (highW ? highT[dW] : lowT[dW]) > 0 &&
+                    error("obstacle $(i - 1): the box side $(faces3[1]) has layers and a body stands on it. This is not possible yet in 3-D.")
+                lenR = 2.0 * cd.halfLength + tObs[i]
+                c[dW] = Float64(obs["center"][dW]) + (highW ? -0.5 : 0.5) * tObs[i] - lowT[dW]
+            end
+            push!(obsR, Dict{String,Any}("shape" => "cylinder", "center" => c, "radius" => cd.radius + tObs[i],
+                                         "length" => lenR, "axis" => get(obs, "axis", "z")))
+        elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
             sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
             if !isempty(sidesC)
@@ -9724,6 +9837,8 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feetW[j], dist)
         elseif w.kind == :polygon
             closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feetW[j], dist)
+        elseif w.kind == :cylinder
+            closest_point_cylinder_kernel(n, pts, w.center, w.axis, w.radius, w.coord, w.lo[1], w.lo[2], w.T, tol, feetW[j], dist)
         else
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
@@ -9737,6 +9852,11 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
                 # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.
                 # A vertex that splits a segment of the rim lies a little inside the circle, so the band is 10 percent of T.
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
+            elseif w.kind == :cylinder
+                # The 3-D mesher puts some vertices on the flat facets of the cylinder. A cylinder on a face
+                # has its rim on the box face. A rim vertex has the marker of the face.
+                ptMk === nothing && error("internal error: a cylinder wall needs the markers of the vertices")
                 mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
             elseif w.kind == :sphere
                 mask[i, j] = abs(dist[i] - w.T) < tol
@@ -11028,15 +11148,34 @@ function _layer_repair_orders(faceCols::Matrix{Int}, nums::Vector{Int}, colIds::
     return out, nChanged, true
 end
 
+# Give the marker to the vertices on the surface of a cylinder. A vertex that has a marker already keeps it.
+# A body on a face of the box has its rim on the face, and the rim keeps the marker of the face.
+function _mark_cylinder_points3!(ptMk::Vector{Int32}, pts::Matrix{Float64}, obs, marker::Int, tol::Float64)
+    cd = _cylinder_data3(obs, marker - 100)
+    c = Float64.(obs["center"])
+    for v in 1:size(pts, 1)
+        ptMk[v] == 0 || continue
+        rho2 = 0.0
+        for a in 1:3
+            a == cd.axis || (rho2 += (pts[v, a] - c[a])^2)
+        end
+        rho = sqrt(rho2)
+        aa = abs(pts[v, cd.axis] - c[cd.axis])
+        (rho <= cd.radius + tol && aa <= cd.halfLength + tol) || continue
+        (rho >= cd.radius - tol || aa >= cd.halfLength - tol) && (ptMk[v] = Int32(marker))
+    end
+    return nothing
+end
+
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
 # makes the reduced domain. The layers fill the space between its
 # boundary and the walls. See the comment at the top of the section on
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     for (i, obs) in enumerate(cfg["obstacles"])
-        obs["shape"] in ("cylinder", "ellipsoid") &&
-            error("boundary_layers do not work with a body of shape '$(obs["shape"])' yet")
-        isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere") ||
+        obs["shape"] == "ellipsoid" &&
+            error("boundary_layers do not work with a body of shape 'ellipsoid' yet")
+        isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere", "cylinder") ||
             error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
     per = cfg["periodic"]
@@ -11063,6 +11202,10 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         if obs["shape"] == "sphere"
             obsKind[i] = 1
             obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]; obsHz[i] = obs["radius"]
+        elseif obs["shape"] == "cylinder"
+            cdR = _cylinder_data3(obs, i - 1)
+            obsKind[i] = 3
+            obsHx[i] = cdR.radius; obsHy[i] = cdR.halfLength; obsHz[i] = Float64(cdR.axis)
         else
             obsKind[i] = 2
             obsHx[i], obsHy[i], obsHz[i] = obs["half_extents"]
@@ -11240,6 +11383,9 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         cxT[i], cyT[i], czT[i] = c
         if obs["shape"] == "sphere"
             kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]; hzT[i] = hxT[i]
+        elseif obs["shape"] == "cylinder"
+            cdT = _cylinder_data3(obs, i - 1)
+            kindT[i] = 3; hxT[i] = cdT.radius; hyT[i] = cdT.halfLength; hzT[i] = Float64(cdT.axis)
         else
             kindT[i] = 2; hxT[i], hyT[i], hzT[i] = Float64.(obs["half_extents"])
         end
@@ -11249,6 +11395,11 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     stepH = stepQ === nothing ? 0.0 : stepQ.height
     ptMk = zeros(Int32, nPts)
     point_markers_3d_domain_kernel(ptsAll, nPts, boxQ[1], boxQ[2], boxQ[3], tol, kindT, cxT, cyT, czT, hxT, hyT, hzT, nObs, stepL, stepH, ptMk)
+    # The kernel knows spheres and boxes only. A vertex on the surface of a cylinder gets its marker here.
+    for (i, obs) in enumerate(obstacles)
+        obs["shape"] == "cylinder" || continue
+        _mark_cylinder_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
+    end
     info = (nVertices = nPts, nCells = nCells, nEdges = size(edges, 1), boxSize = boxQ, step = stepQ,
             sweepsDone = infoR.sweepsDone)
     layers = (kind = "boundary_layers", records = recs, walls = walls, cellLayer = cellLayer,

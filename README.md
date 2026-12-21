@@ -633,7 +633,7 @@ obstacles:
     axis: z
 ```
 
-The face of the box has a round hole. The lattice has a square around the footprint. The square is larger than the disk by one cell of size `mesh_size_obstacle`, so the body needs a gap of that size to the other sides of the box and to the other bodies. The writer fills the ring between the square and the rim with triangles. The side and the top of the cylinder have the marker 100 + i. A vertex of the rim has the marker of the face. A cylinder that lies along a face is not a contact and is an error. A sphere can stand on a face: its center lies on the face (for example `center: [1.5, 1.0, 0.0]` with `radius: 0.4`), and the body is a half sphere with a round footprint, handled like the cylinder. The rest of the sphere must stay inside the box. An ellipsoid on a face is an error, because a stretched half ellipsoid can give cells with no volume. Hierarchies work with `boundary: frozen`. A cylinder on a face cannot have `boundary_layers`: the writer stops with an error.
+The face of the box has a round hole. The lattice has a square around the footprint. The square is larger than the disk by one cell of size `mesh_size_obstacle`, so the body needs a gap of that size to the other sides of the box and to the other bodies. The writer fills the ring between the square and the rim with triangles. The side and the top of the cylinder have the marker 100 + i. A vertex of the rim has the marker of the face. A cylinder that lies along a face is not a contact and is an error. A sphere can stand on a face: its center lies on the face (for example `center: [1.5, 1.0, 0.0]` with `radius: 0.4`), and the body is a half sphere with a round footprint, handled like the cylinder. The rest of the sphere must stay inside the box. An ellipsoid on a face is an error, because a stretched half ellipsoid can give cells with no volume. Hierarchies work with `boundary: frozen`. A cylinder on a face can have `boundary_layers` (see "Layers on a cylinder (3-D)").
 
 ### Layers on a body on a wall (2-D)
 
@@ -645,7 +645,7 @@ The side that carries the body can have layers too. The body can be a rectangle,
 
 ### Layers on a body on a wall (3-D)
 
-A box or a half sphere on a face of the box can have layers. Name its marker (100, 101, …) in a record of `boundary_layers`, as for a free body. The face that carries the body must have no layers. A body on a face with layers is an error. The writer meshes a reduced domain. The reduced box grows by T on all sides, except at the face, where it stays flush. The reduced half sphere has the radius r + T and its center on the face. The layers fill the space between the reduced body and the true body. The columns of the layers end on the true body, so the markers, the volume and the boundary area are exact for a box. The dome of a half sphere has the usual facet error. The face of the box keeps the hole of the footprint, and the footprint does not change with the layers. The vertices of the rim of a half sphere have the marker of the box face.
+A box, a half sphere or a cylinder on a face of the box can have layers (for the cylinder see the next section). Name its marker (100, 101, …) in a record of `boundary_layers`, as for a free body. The face that carries the body must have no layers. A body on a face with layers is an error. The writer meshes a reduced domain. The reduced box grows by T on all sides, except at the face, where it stays flush. The reduced half sphere has the radius r + T and its center on the face. The layers fill the space between the reduced body and the true body. The columns of the layers end on the true body, so the markers, the volume and the boundary area are exact for a box. The dome of a half sphere has the usual facet error. The face of the box keeps the hole of the footprint, and the footprint does not change with the layers. The vertices of the rim of a half sphere have the marker of the box face.
 
 ```yaml
 obstacles:
@@ -659,9 +659,29 @@ boundary_layers:
     layers: 3
 ```
 
-Keep the bodies apart by more than two layer thicknesses plus a few cells of `mesh_size_obstacle`. Two bodies that are closer give cells with a dihedral angle below 1 degree. A cylinder or an ellipsoid on a face cannot have layers yet. Hierarchies work with `boundary: frozen`.
+Keep the bodies apart by more than two layer thicknesses plus a few cells of `mesh_size_obstacle`. Two bodies that are closer give cells with a dihedral angle below 1 degree. An ellipsoid on a face is an error. Hierarchies work with `boundary: frozen`.
 
 A half sphere can need more than one try in some cases. The refinement of a facet of the body can run without end for some radius and size combinations. The writer then stops this try and meshes again with another jitter of the half sphere, up to six times. The log shows a `[warn]` line for each failed try.
+
+### Layers on a cylinder (3-D)
+
+A cylinder can have layers, free or standing on a face of the box. Name its marker in a record of `boundary_layers`. The reduced cylinder has the radius r + T. It is T longer at each free end. An end on a face of the box stays on the face, and that face must have no layers. The rim of a cylinder is a convex edge, where the layers of the side and of the caps meet. A mitre with feet on the rim would collapse the prisms at the rim, because the rim is a circle and not a line. So the writer maps the reduced cylinder to the true cylinder. A vertex of a cap goes to the true cap, and a vertex of the side goes to the true side. The map is the identity far from the rim. In a strip of the width T along the rim it is linear, and it takes the rim of the reduced cylinder to the true rim. The columns at the rim lean by up to 45 degrees. Every prism keeps its orientation, so no prism collapses. The layers at the rim are thicker than T by up to the factor of the square root of 2. The faces of the true cylinder have the marker 100 + i, and the rim on a face of the box has the marker of the face.
+
+```yaml
+obstacles:
+  - shape: cylinder
+    center: [1.5, 1.0, 0.3]      # the lower cap is on the floor
+    radius: 0.3
+    length: 0.6
+    axis: z
+boundary_layers:
+  - walls: [100]
+    first_height: 0.03
+    growth: 1.3
+    layers: 3
+```
+
+The volume of the body is the one of the flat facets, as without layers. An ellipsoid with layers is still an error.
 
 ### Cylinders and ellipsoids (3-D)
 
@@ -687,15 +707,15 @@ Limits:
 
 - The axis of a cylinder is one of the 3 coordinate axes.
 - The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
-- Both bodies must lie inside the box. A cylinder or an ellipsoid on a wall is not available yet.
-- `boundary_layers` do not work with these shapes yet. The writer stops with an error that names the shape.
+- Both bodies must lie inside the box. A cylinder can stand on a face of the box (see "Bodies on a wall (3-D)"). An ellipsoid cannot touch a face.
+- A cylinder can have `boundary_layers` (see "Layers on a cylinder (3-D)"). An ellipsoid cannot. The writer stops with an error that names the shape.
 - A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
 
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4424 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4432 checks and no failure. See `tools/README.md` for the other tools.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

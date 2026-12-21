@@ -4919,9 +4919,22 @@ let
     rLH1 = runWall3("bl_hier", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.6, ho = 0.2, extra = lay3 * hy, out = "bl_hier_L1")
     check("wall3 layers: both levels of a hierarchy with a box on the floor are closed with a marker on each face", rLH0.over2 == 0 && rLH1.over2 == 0 && rLH0.allMarked && rLH1.allMarked && rLH0.nFaces == rLH0.nBnd && rLH1.nFaces == rLH1.nBnd)
     check("wall3 layers: the 2 levels have the same area of the body and the same volume", abs(rLH0.area[100] - rLH1.area[100]) < 1e-9 && abs(rLH0.volume - rLH1.volume) < 1e-9)
-    # Errors: a cylinder on the floor with layers.
-    eCL = wallErr3("e_cyl_lay", cyl3("[1.5, 1.5, 0.4]", 0.35, 0.8, "z") * "boundary_layers:\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
-    check("wall3 layers: a cylinder on a face with layers is an error", eCL !== nothing && occursin("boundary_layers", eCL))
+    # A cylinder that stands on the floor, and a cylinder in the free space, both with layers.
+    exC = pi * 0.3^2 * 0.6
+    rCL = runWall3("bl_cyl", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
+    check("wall3 layers: a cylinder on the floor, the body takes between 98 and 100 percent of its volume", 0.98 * exC < 9.0 - rCL.volume <= exC)
+    check("wall3 layers: a cylinder on the floor, every cell has a positive volume and the boundary is closed", rCL.minVol > 0 && rCL.over2 == 0 && rCL.nFaces == rCL.nBnd)
+    check("wall3 layers: a cylinder on the floor, every boundary face has a marker", rCL.allMarked && rCL.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 layers: a cylinder on the floor, the record has the number of the face and the axis", rCL.obs["wall"] == 5 && rCL.obs["axis"] == 3)
+    check("wall3 layers: a cylinder on the floor, the layers reach the height 0.6 + 0.1197 on the top", any(abs.(rCL.pts[3, :] .- (0.6 + 0.1197)) .< 1e-9))
+    rCX = runWall3("bl_cylx", cyl3("[2.7, 1.0, 0.75]", 0.3, 0.6, "x"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
+    check("wall3 layers: a cylinder on the face xmax, closed boundary with a marker on each face and the volume of the body", rCX.minVol > 0 && rCX.over2 == 0 && rCX.nFaces == rCX.nBnd && rCX.allMarked && 0.98 * exC < 9.0 - rCX.volume <= exC && rCX.obs["wall"] == 2)
+    rCF = runWall3("bl_cylfree", cyl3("[1.5, 1.0, 0.75]", 0.3, 0.6, "y"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
+    check("wall3 layers: a free cylinder with its axis along y, the volume, the closed boundary and the markers", rCF.minVol > 0 && rCF.over2 == 0 && rCF.nFaces == rCF.nBnd && rCF.allMarked && 0.98 * exC < 9.0 - rCF.volume <= exC && rCF.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 layers: a free cylinder, the layers are at the distances 0.03, 0.069 and 0.1197 from the cap", all(any(abs.(rCF.pts[2, :] .- (1.0 + 0.3 + d)) .< 1e-9) for d in (0.03, 0.069, 0.1197)))
+    # A cylinder on a layered face is an error. An ellipsoid with layers is an error.
+    eCL = wallErr3("e_cyl_lay", cyl3("[1.5, 1.5, 0.4]", 0.35, 0.8, "z") * "boundary_layers:\n  - walls: [5, 100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
+    check("wall3 layers: a cylinder on a face with layers is an error", eCL !== nothing && occursin("has layers and a body stands on it", eCL))
 
 end
 
@@ -5006,10 +5019,10 @@ let
     e7 = bodyError("stretched", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.8, 0.5, 0.4]\n")
     check("ellipsoid: a surface with an angle below 45 degrees is an error with the limit", e7 !== nothing && occursin("too stretched", e7))
     yLay3 = joinpath(bodyDir, "layers3.yaml")
-    write(yLay3, hdr3 * "obstacles:\n  - shape: cylinder\n    center: [2, 1.5, 1.5]\n    radius: 0.4\n    length: 1.0\n" * opt3 *
+    write(yLay3, hdr3 * "obstacles:\n  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.5, 0.4, 0.4]\n" * opt3 *
                  "boundary_layers:\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 2\n")
     e8 = errmsg(() -> redirect_stdout(() -> genmain(yLay3), devnull))
-    check("cylinder: boundary_layers on a cylinder stop with a clear error", e8 !== nothing && occursin("boundary_layers", e8) && occursin("cylinder", e8))
+    check("ellipsoid: boundary_layers on an ellipsoid stop with a clear error", e8 !== nothing && occursin("boundary_layers", e8) && occursin("ellipsoid", e8))
 end
 
 println()
