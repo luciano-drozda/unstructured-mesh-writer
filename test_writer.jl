@@ -4847,7 +4847,7 @@ let
     e6 = wallErr3("e_step", box3("[3.0, 1.5, 0.4]", "[0.4, 0.4, 0.4]"); extra = "step:\n  length: 1.0\n  height: 0.5\n")
     check("wall3: a body on a wall in a box with a step is an error", e6 !== nothing && occursin("step", e6))
     e7 = wallErr3("e_layers", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
-    check("wall3: boundary_layers on the face of a body on a wall stop with a clear error", e7 !== nothing && occursin("has layers and a body stands on it", e7))
+    check("wall3: boundary_layers on the face of a body on a wall without layers for the body stop with a clear error", e7 !== nothing && occursin("needs layers of the same thickness", e7))
     check("wall3: the contact finder gives the face of a flush box", W._wall_contacts3(Dict("shape" => "box", "center" => [1.5, 1.5, 0.4], "half_extents" => [0.4, 0.4, 0.4]), (4.0, 3.0, 2.0)) == [5])
     check("wall3: the contact finder gives nothing for a sphere", isempty(W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.5, 0.4], "radius" => 0.4), (4.0, 3.0, 2.0))))
     # A cylinder that stands on the floor: the footprint is round.
@@ -4945,9 +4945,46 @@ let
     rCF = runWall3("bl_cylfree", cyl3("[1.5, 1.0, 0.75]", 0.3, 0.6, "y"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = lay3)
     check("wall3 layers: a free cylinder with its axis along y, the volume, the closed boundary and the markers", rCF.minVol > 0 && rCF.over2 == 0 && rCF.nFaces == rCF.nBnd && rCF.allMarked && 0.98 * exC < 9.0 - rCF.volume <= exC && rCF.markers == Int32[1, 2, 3, 4, 5, 6, 100])
     check("wall3 layers: a free cylinder, the layers are at the distances 0.03, 0.069 and 0.1197 from the cap", all(any(abs.(rCF.pts[2, :] .- (1.0 + 0.3 + d)) .< 1e-9) for d in (0.03, 0.069, 0.1197)))
-    # A cylinder on a layered face is an error. An ellipsoid with layers is an error.
-    eCL = wallErr3("e_cyl_lay", cyl3("[1.5, 1.5, 0.4]", 0.35, 0.8, "z") * "boundary_layers:\n  - walls: [5, 100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
-    check("wall3 layers: a cylinder on a face with layers is an error", eCL !== nothing && occursin("has layers and a body stands on it", eCL))
+    # Bodies that stand on a face with layers. The body and the face have layers of the same thickness in one record.
+    layF(w) = "boundary_layers:\n  - walls: $w\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n"
+    rCF1 = runWall3("blf_cyl", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]"))
+    check("wall3 face layers: a cylinder on the floor, the body takes between 98 and 100 percent of its volume", 0.98 * exC < 9.0 - rCF1.volume <= exC)
+    check("wall3 face layers: a cylinder on the floor, every cell has a positive volume and the boundary is closed", rCF1.minVol > 0 && rCF1.over2 == 0 && rCF1.nFaces == rCF1.nBnd)
+    check("wall3 face layers: a cylinder on the floor, every face has a marker", rCF1.allMarked && rCF1.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 face layers: a cylinder on the floor, the vertices of the floor lie on z = 0", all(abs(rCF1.pts[3, i]) < 1e-12 for i in eachindex(rCF1.ptMk) if rCF1.ptMk[i] == 5 && rCF1.pts[1, i] > 0 && rCF1.pts[1, i] < 3 && rCF1.pts[2, i] > 0 && rCF1.pts[2, i] < 2))
+    sideC = [i for i in eachindex(rCF1.ptMk) if rCF1.ptMk[i] == 100 && rCF1.pts[3, i] < 0.59]
+    check("wall3 face layers: a cylinder on the floor, the vertices of the side lie on the cylinder", !isempty(sideC) && all(abs(hypot(rCF1.pts[1, i] - 1.5, rCF1.pts[2, i] - 1.0) - 0.3) < 1e-9 for i in sideC))
+    check("wall3 face layers: a cylinder on the floor, the layers of the floor reach the height 0.1197", any(abs.(rCF1.pts[3, :] .- 0.1197) .< 1e-9))
+    check("wall3 face layers: a cylinder on the floor, the layers on the top reach the height 0.6 + 0.1197", any(abs.(rCF1.pts[3, :] .- (0.6 + 0.1197)) .< 1e-9))
+    check("wall3 face layers: a cylinder on the floor, a column at the junction goes at 45 degrees (the vertex 0.03 from both walls)",
+          any(abs(hypot(rCF1.pts[1, i] - 1.5, rCF1.pts[2, i] - 1.0) - 0.33) < 1e-9 && abs(rCF1.pts[3, i] - 0.03) < 1e-9 for i in axes(rCF1.pts, 2)))
+    rBF = runWall3("blf_box", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]"))
+    check("wall3 face layers: a box on the floor, the volume is the box minus the body", abs(rBF.volume - (9.0 - 0.8 * 0.6 * 0.6)) < 1e-9)
+    check("wall3 face layers: a box on the floor, every cell has a positive volume and the boundary is closed", rBF.minVol > 0 && rBF.over2 == 0 && rBF.nFaces == rBF.nBnd)
+    check("wall3 face layers: a box on the floor, every face has a marker", rBF.allMarked && rBF.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 face layers: a box on the floor, the floor has the hole of the footprint and the body has its 5 faces", abs(rBF.area[5] - (6.0 - 0.48)) < 1e-9 && abs(rBF.area[100] - (0.48 + 0.96 + 0.72)) < 1e-9)
+    rCT = runWall3("blf_cyl_top", cyl3("[1.5, 1.0, 1.2]", 0.3, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[6, 100]"))
+    check("wall3 face layers: a cylinder on the top, the volume, the closed boundary and the markers", 0.98 * exC < 9.0 - rCT.volume <= exC && rCT.minVol > 0 && rCT.over2 == 0 && rCT.nFaces == rCT.nBnd && rCT.allMarked && rCT.obs["wall"] == 6)
+    rCXF = runWall3("blf_cylx", cyl3("[0.3, 1.0, 0.75]", 0.3, 0.6, "x"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[1, 100]"))
+    check("wall3 face layers: a cylinder on the face xmin, the volume, the closed boundary and the markers", 0.98 * exC < 9.0 - rCXF.volume <= exC && rCXF.minVol > 0 && rCXF.over2 == 0 && rCXF.nFaces == rCXF.nBnd && rCXF.allMarked && rCXF.obs["wall"] == 1)
+    rBA = runWall3("blf_box_all", box3("[1.5, 1.0, 0.3]", "[0.4, 0.3, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[1, 2, 3, 4, 5, 6, 100]"))
+    check("wall3 face layers: a box on the floor in a box with layers on all 6 sides, the volume is exact and the boundary is closed", abs(rBA.volume - (9.0 - 0.8 * 0.6 * 0.6)) < 1e-9 && rBA.minVol > 0 && rBA.over2 == 0 && rBA.nFaces == rBA.nBnd && rBA.allMarked)
+    # The hierarchy of a cylinder on a face with layers. Projected moves the midpoints of the side onto the cylinder.
+    hyF(b) = "hierarchy:\n  levels: 2\n  boundary: $b\n"
+    wallDev(r) = maximum(abs(hypot(r.pts[1, i] - 1.5, r.pts[2, i] - 1.0) - 0.3) for i in eachindex(r.ptMk) if r.ptMk[i] == 100 && r.pts[3, i] < 0.59)
+    rFP1 = runWall3("blf_hp", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("projected"), out = "blf_hp_L1")
+    rFF1 = runWall3("blf_hf", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("frozen"), out = "blf_hf_L1")
+    check("wall3 face layers: hierarchy level 1 with projected, the vertices of the side lie on the cylinder", wallDev(rFP1) < 1e-9)
+    check("wall3 face layers: hierarchy level 1 with frozen, the vertices of the side leave the cylinder", wallDev(rFF1) > 1e-4)
+    check("wall3 face layers: hierarchy level 1, both are closed with a marker on each face and positive volumes", rFP1.minVol > 0 && rFF1.minVol > 0 && rFP1.over2 == 0 && rFF1.over2 == 0 && rFP1.allMarked && rFF1.allMarked && rFP1.nFaces == rFP1.nBnd)
+    check("wall3 face layers: hierarchy level 1, projected is closer to the volume of the cylinder than frozen", abs(9.0 - rFP1.volume - exC) < abs(9.0 - rFF1.volume - exC))
+    # Errors: the body needs layers of the thickness of the face, in one record. A half sphere is not possible yet.
+    eF1 = wallErr3("e_face_only", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 face layers: a face with layers and a cylinder without layers is an error", eF1 !== nothing && occursin("needs layers of the same thickness", eF1))
+    eF2 = wallErr3("e_two_rec", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 face layers: layers of different thickness on the face and on the cylinder are an error", eF2 !== nothing && occursin("same thickness", eF2))
+    eF3 = wallErr3("e_half_sph", sph3("[1.5, 1.0, 0.0]", 0.4) * "boundary_layers:\n  - walls: [5, 100]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 face layers: a half sphere on a face with layers is an error", eF3 !== nothing && occursin("half sphere stands on it", eF3))
 
 end
 

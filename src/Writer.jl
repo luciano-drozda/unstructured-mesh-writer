@@ -9749,6 +9749,17 @@ function _side_axis_high(dim::Int, m::Int)
     return 1, false
 end
 
+# Check a 3-D body that stands on a face with layers. The body needs layers of the same thickness as the face.
+# Both walls must be in one record. A face without layers (tFace = 0) needs no check.
+function _check_body_on_layered_face3(idx::Int, face::Int, tFace::Float64, tBody::Float64, shape::String)
+    tFace > 0 || return nothing
+    tBody > 0 ||
+        error("obstacle $idx: the box side $face has layers, so the $shape on it needs layers of the same thickness. Put both in one record.")
+    abs(tBody - tFace) > 1.0e-9 * tFace &&
+        error("obstacle $idx: the layers of the body and of the box side $face need the same thickness. Put both in one record.")
+    return nothing
+end
+
 # Make the reduced domain of the layers. Return the box lengths, the
 # shift of the origin, the obstacle records, the step and the target
 # size on the bodies. The sides with layers move inward. The bodies and
@@ -9833,24 +9844,34 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             faces3 = _wall_contacts3(obs, Tuple(L))
             if !isempty(faces3)
                 # A cylinder on a face keeps its end on the face. It is T longer at the other end only.
+                # When the face has layers, the end stands on the reduced face.
+                # The layers of the cylinder need the same thickness as the layers of the face.
                 dW = (faces3[1] + 1) >> 1
                 highW = iseven(faces3[1])
-                (highW ? highT[dW] : lowT[dW]) > 0 &&
-                    error("obstacle $(i - 1): the box side $(faces3[1]) has layers and a body stands on it. This is not possible yet in 3-D.")
-                lenR = 2.0 * cd.halfLength + tObs[i]
-                c[dW] = Float64(obs["center"][dW]) + (highW ? -0.5 : 0.5) * tObs[i] - lowT[dW]
+                tW3 = highW ? highT[dW] : lowT[dW]
+                _check_body_on_layered_face3(i - 1, faces3[1], tW3, tObs[i], "cylinder")
+                cT = Float64(obs["center"][dW])
+                loR = highW ? cT - cd.halfLength - tObs[i] : tW3
+                hiR = highW ? L[dW] - tW3 : cT + cd.halfLength + tObs[i]
+                lenR = hiR - loR
+                c[dW] = 0.5 * (loR + hiR) - lowT[dW]
             end
             push!(obsR, Dict{String,Any}("shape" => "cylinder", "center" => c, "radius" => cd.radius + tObs[i],
                                          "length" => lenR, "axis" => get(obs, "axis", "z")))
         elseif obs["shape"] == "ellipsoid"
             # The reduced ellipsoid has the semi-axes r + T. Its distance to the true ellipsoid is T on the axes
-                # When the face has layers, the end stands on the reduced face, and the layers of the cylinder need the
-                # same thickness as the layers of the face.
             # and a little less between them. The column of a vertex ends at the nearest point of the true ellipsoid.
             push!(obsR, Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i]))
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
             sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+            if dim == 3
+                for f3 in _wall_contacts3(obs, Tuple(L))
+                    axS, hiS = _side_axis_high(3, f3)
+                    (hiS ? highT[axS] : lowT[axS]) > 0 &&
+                        error("obstacle $(i - 1): the box side $f3 has layers and a half sphere stands on it. This is not possible yet in 3-D.")
+                end
+            end
             if !isempty(sidesC)
                 # A half disk on a side with layers: the reduced circle has its center outside the reduced side.
                 axisC, highC = _side_axis_high(2, sidesC[1])
@@ -9875,11 +9896,11 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                 faces3 = _wall_contacts3(obs, Tuple(L))
                 if !isempty(faces3)
                     # A box on a face keeps its place on the face. It grows along the face and away from it.
+                    # When the face has layers, the box stands on the reduced face.
                     dW = (faces3[1] + 1) >> 1
                     highW = iseven(faces3[1])
                     tW3 = highW ? highT[dW] : lowT[dW]
-                    tW3 > 0 &&
-                        error("obstacle $(i - 1): the box side $(faces3[1]) has layers and a body stands on it. This is not possible yet in 3-D.")
+                    _check_body_on_layered_face3(i - 1, faces3[1], tW3, tObs[i], "box")
                     cT = Float64.(obs["center"])
                     lo = cT[dW] - Float64(obs["half_extents"][dW])
                     hi = cT[dW] + Float64(obs["half_extents"][dW])
@@ -9896,10 +9917,31 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
     for w in walls
         if w.marker > 2 * dim && recs[w.rec].topSize !== nothing
             hBody = min(hBody, recs[w.rec].topSize)
-                    # When the face has layers, the box stands on the reduced face.
         end
     end
     return (box = Tuple(boxR), shift = lowT, obstacles = obsR, step = stepR, hBody = hBody)
+end
+
+# Find how far a vertex of the rim of a cylinder on a face can lie inside the circle of the layer tops.
+# The mesher splits a long segment of the rim and puts the new vertex on the chord. The distance is the sag of
+# the longest segment. The segments are found from the vertices on the face that lie exactly on the circle.
+# Return at least 10 percent of the thickness.
+function _cylinder_rim_band(pts::Matrix{Float64}, ptMk, dist::Vector{Float64}, w)
+    band = 0.1 * w.T
+    a1 = w.axis == 1 ? 2 : 1
+    a2 = w.axis == 3 ? 2 : 3
+    angs = Float64[]
+    for i in 1:size(pts, 1)
+        (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 1.0e-6 * w.T) || continue
+        push!(angs, atan(pts[i, a2] - w.center[a2], pts[i, a1] - w.center[a1]))
+    end
+    length(angs) >= 3 || return band
+    sort!(angs)
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    return max(band, 1.05 * (w.radius + w.T) * (1.0 - cos(0.5 * gap)))
 end
 
 # Test the vertices of the reduced boundary against the walls. Return the
@@ -9935,6 +9977,7 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
         else
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
+        rimBand = -1.0
         for i in 1:n
             if w.kind == :polygon
                 # The reduced body is the offset outline. Its vertices have the marker of the body.
@@ -9961,7 +10004,12 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 # The 3-D mesher puts some vertices on the flat facets of the cylinder. A cylinder on a face
                 # has its rim on the box face. A rim vertex has the marker of the face.
                 ptMk === nothing && error("internal error: a cylinder wall needs the markers of the vertices")
-                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
+                # A vertex that splits a segment of the rim lies inside the circle by the sag of the segment.
+                # The sag comes from the largest angle between two vertices that lie exactly on the circle.
+                if rimBand < 0.0
+                    rimBand = _cylinder_rim_band(pts, ptMk, dist, w)
+                end
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && dist[i] > w.T - rimBand && dist[i] < 1.1 * w.T)
             elseif w.kind == :sphere
                 mask[i, j] = abs(dist[i] - w.T) < tol
             elseif w.kind == :plane
@@ -9991,11 +10039,13 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             feet[i, :] = feetW[js[1]][i, :]
         else
             # A plane and a box meet at the foot of a rectangle on a plane. The foot is the corner.
+            # In 3-D a box or a cylinder on a plane has the same rule. The foot is the nearest point of the body with the coordinate of the plane.
             jBox = 0
             jCirc = 0
             jPoly = 0
             for j in js
-                walls[j].kind == :plane || (dim == 2 && walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
+                walls[j].kind == :plane || (walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
+                    (dim == 3 && walls[j].kind == :cylinder && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
                     (dim == 2 && walls[j].kind == :polygon && jPoly == 0 && (jPoly = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
@@ -11735,6 +11785,9 @@ end
 # Move the midpoints in ptsF onto the curved obstacles. The rows nV + 1
 # and after hold the midpoints. Return the number of moved midpoints.
 function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int, dim::Int)
+    if dim == 3 && any(o -> o.shape in ("cylinder", "ellipsoid"), res.obstacles)
+        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE)
+    end
     table = _curved_obstacle_table(res, dim)
     size(table, 1) == 0 && return 0
     before = copy(ptsF)
@@ -11749,59 +11802,6 @@ function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV:
     return moved
 end
 
-# Stop when a projected child has changed its orientation. The caller
-# passes the signed measures of the children for the projected points
-# and for the straight points. A child that changes the sign is bent
-# through itself. The cause is a mesh size that is too coarse on the
-# curved boundary.
-function _check_projected_children(measProj::Vector{Float64}, measStraight::Vector{Float64}, dim::Int)
-    bad = 0
-    firstBad = 0
-    for c in eachindex(measProj)
-        if measProj[c] * measStraight[c] <= 0.0
-            bad += 1
-            firstBad == 0 && (firstBad = c)
-        end
-    end
-    bad == 0 || error("hierarchy: boundary 'projected' bends $bad fine cells through themselves " *
-                      "(the first one is fine cell $firstBad). The mesh is too coarse on the curved boundary. " *
-                      "Use a smaller mesh_size_obstacle, or use boundary 'frozen'.")
-    return nothing
-end
-
-# Refine a 2-D result record one time. The record must hold edges, c2e
-# and edgeMk. Return the fine record, with its own edges, c2e and edgeMk,
-# and a NamedTuple with the two parent arrays. A midpoint takes the
-# marker of its coarse edge. A fine edge that is half of a coarse edge
-# takes the marker of that edge. Every other fine edge has marker 0.
-function _refine_mesh2(res, project::Bool = false)
-    pts = res.pts::Matrix{Float64}
-    cells = res.cells::Matrix{Int}
-    ptMk = res.ptMk::Vector{Int32}
-    edges = res.edges::Matrix{Int}
-    c2e = res.c2e::Matrix{Int}
-    edgeMk = res.edgeMk::Vector{Int32}
-    nV = size(pts, 1)
-    nC = size(cells, 1)
-    nE = size(edges, 1)
-    nF = nV + nE
-    if dim == 3 && any(o -> o.shape in ("cylinder", "ellipsoid"), res.obstacles)
-        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE)
-    end
-
-    ptsF = zeros(Float64, nF, 2)
-    ptsF[1:nV, :] = pts
-    edge_midpoint_kernel(pts, edges, nV, nE, 2, ptsF)
-    ptsStraight = project ? copy(ptsF) : ptsF
-    project && _project_midpoints!(ptsF, res, edges, nV, nE, 2)
-
-    cellsF = zeros(Int, 4 * nC, 3)
-    refine_triangles_2d_kernel(cells, c2e, nV, nC, cellsF)
-    # The children of a positive cell are positive. Keep the check, so
-    # that a cell with a wrong orientation cannot pass.
-    meas = zeros(Float64, 4 * nC)
-    signed_measure_2d_kernel(cellsF, hcat(ptsF, zeros(Float64, nF)), 4 * nC, meas)
-    if project
 # The weight of the projection of a midpoint at the distance s from a body. It is 1 up to the thickness s0
 # of the layers and falls smoothly to 0 over the width.
 function _projection_weight(s::Float64, s0::Float64, width::Float64)
@@ -11993,6 +11993,56 @@ function _damp_flipped_children3!(ptsF::Matrix{Float64}, ptsStraight::Matrix{Flo
     return 8
 end
 
+# Stop when a projected child has changed its orientation. The caller
+# passes the signed measures of the children for the projected points
+# and for the straight points. A child that changes the sign is bent
+# through itself. The cause is a mesh size that is too coarse on the
+# curved boundary.
+function _check_projected_children(measProj::Vector{Float64}, measStraight::Vector{Float64}, dim::Int)
+    bad = 0
+    firstBad = 0
+    for c in eachindex(measProj)
+        if measProj[c] * measStraight[c] <= 0.0
+            bad += 1
+            firstBad == 0 && (firstBad = c)
+        end
+    end
+    bad == 0 || error("hierarchy: boundary 'projected' bends $bad fine cells through themselves " *
+                      "(the first one is fine cell $firstBad). The mesh is too coarse on the curved boundary. " *
+                      "Use a smaller mesh_size_obstacle, or use boundary 'frozen'.")
+    return nothing
+end
+
+# Refine a 2-D result record one time. The record must hold edges, c2e
+# and edgeMk. Return the fine record, with its own edges, c2e and edgeMk,
+# and a NamedTuple with the two parent arrays. A midpoint takes the
+# marker of its coarse edge. A fine edge that is half of a coarse edge
+# takes the marker of that edge. Every other fine edge has marker 0.
+function _refine_mesh2(res, project::Bool = false)
+    pts = res.pts::Matrix{Float64}
+    cells = res.cells::Matrix{Int}
+    ptMk = res.ptMk::Vector{Int32}
+    edges = res.edges::Matrix{Int}
+    c2e = res.c2e::Matrix{Int}
+    edgeMk = res.edgeMk::Vector{Int32}
+    nV = size(pts, 1)
+    nC = size(cells, 1)
+    nE = size(edges, 1)
+    nF = nV + nE
+
+    ptsF = zeros(Float64, nF, 2)
+    ptsF[1:nV, :] = pts
+    edge_midpoint_kernel(pts, edges, nV, nE, 2, ptsF)
+    ptsStraight = project ? copy(ptsF) : ptsF
+    project && _project_midpoints!(ptsF, res, edges, nV, nE, 2)
+
+    cellsF = zeros(Int, 4 * nC, 3)
+    refine_triangles_2d_kernel(cells, c2e, nV, nC, cellsF)
+    # The children of a positive cell are positive. Keep the check, so
+    # that a cell with a wrong orientation cannot pass.
+    meas = zeros(Float64, 4 * nC)
+    signed_measure_2d_kernel(cellsF, hcat(ptsF, zeros(Float64, nF)), 4 * nC, meas)
+    if project
         measStraight = zeros(Float64, 4 * nC)
         signed_measure_2d_kernel(cellsF, hcat(ptsStraight, zeros(Float64, nF)), 4 * nC, measStraight)
         _check_projected_children(meas, measStraight, 2)
@@ -12269,6 +12319,7 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     if project
         measStraight = zeros(Float64, 8 * nC)
         signed_measure_3d_kernel(cellsF, ptsStraight, 8 * nC, measStraight)
+        _damp_flipped_children3!(ptsF, ptsStraight, cellsF, nV, meas, measStraight)
         _check_projected_children(meas, measStraight, 3)
     end
     fix_orientation_kernel(meas, 8 * nC, 4, cellsF)
@@ -12319,7 +12370,6 @@ function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64
     for obs in obstacles
         if obs.shape == "circle"
             # A circle on a wall is a half disk.
-        _damp_flipped_children3!(ptsF, ptsStraight, cellsF, nV, meas, measStraight)
             exact += (hasproperty(obs, :wall) ? 0.5 : 1.0) * pi * obs.radius^2
         elseif obs.shape in _polygon_shapes_2d()
             exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))
