@@ -5031,11 +5031,133 @@ let
     check("ellipsoid: radii with a ratio above 3 are an error", e6 !== nothing && occursin("3 times", e6))
     e7 = bodyError("stretched", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.8, 0.5, 0.4]\n")
     check("ellipsoid: a surface with an angle below 45 degrees is an error with the limit", e7 !== nothing && occursin("too stretched", e7))
-    yLay3 = joinpath(bodyDir, "layers3.yaml")
-    write(yLay3, hdr3 * "obstacles:\n  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.5, 0.4, 0.4]\n" * opt3 *
-                 "boundary_layers:\n  - walls: [100]\n    first_height: 0.01\n    growth: 1.3\n    layers: 2\n")
-    e8 = errmsg(() -> redirect_stdout(() -> genmain(yLay3), devnull))
-    check("ellipsoid: boundary_layers on an ellipsoid stop with a clear error", e8 !== nothing && occursin("boundary_layers", e8) && occursin("ellipsoid", e8))
+end
+
+println("Boundary layers on ellipsoids (3-D)")
+let
+    ellDir = joinpath(dir, "ell_layers")
+    mkpath(ellDir)
+    # The nearest point of an ellipsoid by a dense sample of its surface.
+    function sampleDist(p, c, r)
+        best = Inf
+        for th in range(0, pi; length = 241), ph in range(0, 2pi; length = 481)
+            q = (c[1] + r[1] * sin(th) * cos(ph), c[2] + r[2] * sin(th) * sin(ph), c[3] + r[3] * cos(th))
+            best = min(best, sqrt((p[1] - q[1])^2 + (p[2] - q[2])^2 + (p[3] - q[3])^2))
+        end
+        return best
+    end
+    cE = [0.3, -0.2, 0.5]
+    rE = [1.0, 0.6, 0.4]
+    # Points: on each axis, in each coordinate plane, in general positions, and one inside.
+    qs = [cE .+ [1.5, 0.0, 0.0], cE .+ [0.0, 1.0, 0.0], cE .+ [0.0, 0.0, 0.9], cE .+ [0.0, 0.8, 0.7], cE .+ [-1.3, 0.0, -0.5],
+          cE .+ [0.9, 0.5, 0.3], cE .+ [-0.7, -0.9, 0.8], cE .+ [2.0, 2.0, 2.0], cE .+ [0.1, 0.1, 0.1]]
+    ptsQ = zeros(length(qs), 3)
+    for (k, q) in enumerate(qs)
+        ptsQ[k, :] = q
+    end
+    feetQ = zeros(length(qs), 3)
+    distQ = zeros(length(qs))
+    WCore.closest_point_ellipsoid_kernel(length(qs), ptsQ, cE, rE, feetQ, distQ)
+    surf = [abs(sqrt(sum(((feetQ[k, a] - cE[a]) / rE[a])^2 for a in 1:3)) - 1.0) for k in 1:length(qs) - 1]
+    check("ellipsoid kernel: the feet of the outside points lie on the ellipsoid", maximum(surf) < 1e-12)
+    check("ellipsoid kernel: the distance of the point on the long axis is 0.5", abs(distQ[1] - 0.5) < 1e-12 && abs(feetQ[1, 1] - (cE[1] + 1.0)) < 1e-12)
+    check("ellipsoid kernel: the distance of the point on the second axis is 0.4", abs(distQ[2] - 0.4) < 1e-12)
+    check("ellipsoid kernel: the distance of the point on the short axis is 0.5", abs(distQ[3] - 0.5) < 1e-12)
+    sampled = [sampleDist(qs[k], cE, rE) for k in 1:length(qs) - 1]
+    check("ellipsoid kernel: the distance is not larger than the best of a dense sample", all(distQ[k] <= sampled[k] + 1e-12 for k in 1:length(qs) - 1))
+    check("ellipsoid kernel: the distance is within 1e-3 of the dense sample", all(sampled[k] - distQ[k] < 1e-3 for k in 1:length(qs) - 1))
+    # The line from the point to the foot is normal to the ellipsoid.
+    function normalMiss(k)
+        d = [ptsQ[k, a] - feetQ[k, a] for a in 1:3]
+        g = [(feetQ[k, a] - cE[a]) / rE[a]^2 for a in 1:3]
+        return norm(cross(d, g)) / (norm(d) * norm(g))
+    end
+    check("ellipsoid kernel: the line to the foot is normal to the surface", maximum(normalMiss(k) for k in 1:length(qs) - 1) < 1e-10)
+    check("ellipsoid kernel: a point inside has the distance 0 and is its own foot", distQ[end] < 1e-12 && maximum(abs.(feetQ[end, :] .- ptsQ[end, :])) < 1e-12)
+    # The wall distance of a cylinder wall is the true distance.
+    wCyl = (kind = :cylinder, center = [0.0, 0.0, 0.0], axis = 3, radius = 0.5, coord = 1.0, lo = [0.1, 0.1, 0.0], T = 0.1, half = zeros(3))
+    cylQ = [0.6 0.0 0.0; 0.0 0.0 1.3; 0.0 0.9 1.5; 0.2 0.1 0.2]
+    cylD = zeros(4)
+    W._wall_distance_to!(wCyl, cylQ, 3, zeros(4, 3), cylD)
+    check("wall distance: a cylinder wall gives the distance to the cylinder", isapprox(cylD, [0.1, 0.3, hypot(0.4, 0.5), 0.0]; atol = 1e-12))
+    wEll = (kind = :ellipsoid, center = cE, half = rE, T = 0.1, radius = 0.0)
+    ellD = zeros(length(qs))
+    W._wall_distance_to!(wEll, ptsQ, 3, zeros(length(qs), 3), ellD)
+    check("wall distance: an ellipsoid wall gives the distance of the kernel", ellD == distQ)
+
+    # A free ellipsoid with 3 layers.
+    hdrE = "mesh_type: tetra\nbox_length: [3.0, 2.5, 2.0]\nperiodic: [false, false, false]\n"
+    optE = "mesh_options:\n  mesh_size: 0.6\n  mesh_size_obstacle: 0.14\n"
+    function runEll(name, body, lay)
+        yf = joinpath(ellDir, name * ".yaml")
+        write(yf, hdrE * "obstacles:\n" * body * lay * optE)
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(ellDir, name * ".h5"), "r") do f
+            (pts = HDF5.read(f["points"]), cells = HDF5.read(f["cell_to_vertex"]) .+ 1, vol = HDF5.read(f["cell_vol"]), pm = HDF5.read(f["boundary/point_markers"]),
+             fv = HDF5.read(f["boundary/face_vertices"]), fm = HDF5.read(f["boundary/face_markers"]), cl = HDF5.read(f["layers/cell_layer"]),
+             wd = HDF5.read(f["layers/wall_distance"]))
+        end
+    end
+    function faceCounts(m)
+        cnt = Dict{NTuple{3,Int},Int}()
+        for c in 1:size(m.cells, 2)
+            v = m.cells[:, c]
+            for (a, b, d) in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+                k = Tuple(sort([v[a], v[b], v[d]]))
+                cnt[k] = get(cnt, k, 0) + 1
+            end
+        end
+        return cnt
+    end
+    cC = [1.2, 1.2, 1.0]
+    rC = [0.5, 0.35, 0.3]
+    h1, gr, nL = 0.02, 1.3, 3
+    tot = h1 * sum(gr^k for k in 0:nL - 1)
+    mE = runEll("one", "  - shape: ellipsoid\n    center: [1.2, 1.2, 1.0]\n    radii: [0.5, 0.35, 0.3]\n",
+                "boundary_layers:\n  - walls: [100]\n    first_height: $h1\n    growth: $gr\n    layers: $nL\n")
+    resid(m, rr) = [abs(sqrt(sum(((m.pts[a, v] - cC[a]) / rr[a])^2 for a in 1:3)) - 1.0) * minimum(rr) for v in 1:size(m.pts, 2)]
+    wallV = findall(==(100), mE.pm)
+    check("ellipsoid layers: every cell has a positive volume", minimum(mE.vol) > 0)
+    check("ellipsoid layers: the vertices of the wall lie on the true ellipsoid", length(wallV) > 100 && maximum(resid(mE, rC)[wallV]) < 1e-9)
+    check("ellipsoid layers: the wall distance is 0 on the wall", maximum(mE.wd[wallV]) < 1e-9)
+    cnt = faceCounts(mE)
+    bnd = [k for (k, n) in cnt if n == 1]
+    check("ellipsoid layers: no face has more than 2 cells", maximum(values(cnt)) <= 2)
+    check("ellipsoid layers: every vertex of a boundary face has a marker", all(mE.pm[v] != 0 for k in bnd for v in k))
+    exactE = 4.0 / 3.0 * pi * prod(rC)
+    check("ellipsoid layers: the body takes between 97 and 100 percent of its exact volume", 0.97 * exactE < 15.0 - sum(mE.vol) <= exactE)
+    nWallFaces = count(==(100), mE.fm)
+    check("ellipsoid layers: the layer cells are 3 tetrahedra for each wall face and layer", count(>(0), mE.cl) == 3 * nL * nWallFaces)
+    check("ellipsoid layers: the layer numbers are 0 to 3", sort(unique(mE.cl)) == collect(0:nL))
+    top = findall(<(1e-9), resid(mE, rC .+ tot))
+    check("ellipsoid layers: the tops of the layers lie on the ellipsoid with the radii r + T", length(top) == length(wallV))
+    ratio = mE.wd[top] ./ tot
+    check("ellipsoid layers: the layers are at most T thick and at least 0.9 T thick", maximum(ratio) < 1 + 1e-9 && minimum(ratio) > 0.9)
+    check("ellipsoid layers: the layers have the full thickness T at the ends of the axes", maximum(ratio) > 1 - 1e-6)
+    inner = [v for v in 1:size(mE.pts, 2) if mE.pm[v] == 0 && mE.wd[v] < tot - 1e-9]
+    firstH = minimum(mE.wd[v] for v in inner)
+    check("ellipsoid layers: the first height is between 0.9 and 1 times the first height of the config", 0.9 * h1 - 1e-12 < firstH < h1 + 1e-12)
+    check("ellipsoid layers: the layer vertices lie outside the ellipsoid", all(resid(mE, rC)[v] > 1e-6 for v in inner))
+
+    # An ellipsoid, a sphere and a floor with layers of other records.
+    mB = runEll("mix", "  - shape: ellipsoid\n    center: [1.0, 1.2, 1.0]\n    radii: [0.45, 0.35, 0.3]\n  - shape: sphere\n    center: [2.2, 1.2, 1.0]\n    radius: 0.3\n",
+                "boundary_layers:\n  - walls: [5]\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n  - walls: [100, 101]\n    first_height: 0.015\n    growth: 1.25\n    layers: 3\n")
+    cB = faceCounts(mB)
+    check("ellipsoid, sphere and floor layers: every cell has a positive volume", minimum(mB.vol) > 0)
+    check("ellipsoid, sphere and floor layers: no face has more than 2 cells", maximum(values(cB)) <= 2)
+    check("ellipsoid, sphere and floor layers: both bodies have faces with their markers", count(==(100), mB.fm) > 100 && count(==(101), mB.fm) > 100)
+    exactB = 4.0 / 3.0 * pi * (0.45 * 0.35 * 0.3 + 0.3^3)
+    check("ellipsoid, sphere and floor layers: the bodies take between 97 and 100 percent of their volume", 0.97 * exactB < 15.0 - sum(mB.vol) <= exactB)
+    check("ellipsoid, sphere and floor layers: the layer numbers are 0 to 3", sort(unique(mB.cl)) == collect(0:3))
+
+    # A body on a face is still not possible.
+    yFace = joinpath(ellDir, "face.yaml")
+    write(yFace, hdrE * "obstacles:\n  - shape: ellipsoid\n    center: [1.2, 1.2, 0.0]\n    radii: [0.4, 0.3, 0.3]\n" *
+                 "boundary_layers:\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n" * optE)
+    eF = errmsg(() -> redirect_stdout(() -> genmain(yFace), devnull))
+    check("ellipsoid layers: an ellipsoid on a face is an error with a clear message", eF !== nothing && occursin("body on a wall", eF))
 end
 
 println()

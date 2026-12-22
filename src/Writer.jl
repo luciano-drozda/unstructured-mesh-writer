@@ -3101,6 +3101,85 @@ function closest_point_cylinder_kernel(n, pts, center, ax, radius, halfLen, tLo,
     return nothing
 end
 
+# closest_point_ellipsoid_kernel(n, pts, center, radii, feet, dist)
+#
+# Find the point of a solid ellipsoid that is nearest to each query point,
+# and the distance to it. The ellipsoid has its axes along the coordinate
+# axes. The kernel works in the first octant around the center. The foot
+# at the parameter t is x_i = r_i^2 e_i / (t + r_i^2). Here e_i is the
+# distance of the point to the center along the axis i. The right t is the
+# root of the sum of (r_i e_i / (t + r_i^2))^2 minus 1. The sum falls as t
+# grows, so a bisection finds the root. The root is not below 0 for a
+# point outside the ellipsoid. A point inside gets itself as foot and the
+# distance 0.
+#
+# n: number of query points
+# pts: n-by-3 query points
+# center: length-3 center of the ellipsoid
+# radii: length-3 semi-axes of the ellipsoid
+# feet: n-by-3 output array of feet
+# dist: length-n output array of distances to the ellipsoid
+function closest_point_ellipsoid_kernel(n, pts, center, radii, feet, dist)
+    r1 = radii[1]
+    r2 = radii[2]
+    r3 = radii[3]
+    for i = 1:n
+        d1 = pts[i, 1] - center[1]
+        d2 = pts[i, 2] - center[2]
+        d3 = pts[i, 3] - center[3]
+        e1 = abs(d1)
+        e2 = abs(d2)
+        e3 = abs(d3)
+        # The root lies between a lower bound, where one term is at least 1, and an upper bound, where the sum is at most 1.
+        lo = max(max(r1 * e1 - r1 * r1, r2 * e2 - r2 * r2), max(r3 * e3 - r3 * r3, 0.0))
+        hi = sqrt((r1 * e1)^2 + (r2 * e2)^2 + (r3 * e3)^2)
+        # Bisection on the sum. A term with e = 0 does not count.
+        for it = 1:100
+            t = 0.5 * (lo + hi)
+            g = 0.0
+            if e1 > 0.0
+                q1 = r1 * e1 / (t + r1 * r1)
+                g = g + q1 * q1
+            end
+            if e2 > 0.0
+                q2 = r2 * e2 / (t + r2 * r2)
+                g = g + q2 * q2
+            end
+            if e3 > 0.0
+                q3 = r3 * e3 / (t + r3 * r3)
+                g = g + q3 * q3
+            end
+            if g > 1.0
+                lo = t
+            else
+                hi = t
+            end
+        end
+        t = 0.5 * (lo + hi)
+        x1 = r1 * r1 * e1 / (t + r1 * r1)
+        x2 = r2 * r2 * e2 / (t + r2 * r2)
+        x3 = r3 * r3 * e3 / (t + r3 * r3)
+        # The signs of the foot follow the signs of the point.
+        s1 = 1.0
+        s2 = 1.0
+        s3 = 1.0
+        if d1 < 0.0
+            s1 = -1.0
+        end
+        if d2 < 0.0
+            s2 = -1.0
+        end
+        if d3 < 0.0
+            s3 = -1.0
+        end
+        feet[i, 1] = center[1] + s1 * x1
+        feet[i, 2] = center[2] + s2 * x2
+        feet[i, 3] = center[3] + s3 * x3
+        dist[i] = sqrt((e1 - x1)^2 + (e2 - x2)^2 + (e3 - x3)^2)
+    end
+    return nothing
+end
+
 # layer_column_points_kernel(nCols, nLayers, dim, tops, feet, frac, idBase, pts)
 #
 # Place the inner points of the columns. Column j goes from its foot to
@@ -9636,6 +9715,9 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
                 end
                 push!(walls, (marker = m, rec = ri, kind = :cylinder, T = T, axis = cd.axis, coord = cd.halfLength, sign = 1.0,
                               lo = tEnds, hi = zero, center = c, radius = cd.radius, half = cd.half, px = Float64[], py = Float64[]))
+            elseif obs["shape"] == "ellipsoid"
+                push!(walls, (marker = m, rec = ri, kind = :ellipsoid, T = T, axis = 0, coord = 0.0, sign = 1.0,
+                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["radii"]), px = Float64[], py = Float64[]))
             elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
                 push!(walls, (marker = m, rec = ri, kind = :sphere, T = T, axis = 0, coord = 0.0, sign = 1.0,
                               lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero, px = Float64[], py = Float64[]))
@@ -9758,6 +9840,10 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             end
             push!(obsR, Dict{String,Any}("shape" => "cylinder", "center" => c, "radius" => cd.radius + tObs[i],
                                          "length" => lenR, "axis" => get(obs, "axis", "z")))
+        elseif obs["shape"] == "ellipsoid"
+            # The reduced ellipsoid has the semi-axes r + T. Its distance to the true ellipsoid is T on the axes
+            # and a little less between them. The column of a vertex ends at the nearest point of the true ellipsoid.
+            push!(obsR, Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i]))
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
             sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
@@ -9839,6 +9925,8 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feetW[j], dist)
         elseif w.kind == :cylinder
             closest_point_cylinder_kernel(n, pts, w.center, w.axis, w.radius, w.coord, w.lo[1], w.lo[2], w.T, tol, feetW[j], dist)
+        elseif w.kind == :ellipsoid
+            closest_point_ellipsoid_kernel(n, pts, w.center, w.half, feetW[j], dist)
         else
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
@@ -9853,6 +9941,17 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.
                 # A vertex that splits a segment of the rim lies a little inside the circle, so the band is 10 percent of T.
                 mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
+            elseif w.kind == :ellipsoid
+                # The top vertices lie on the reduced ellipsoid. A half ellipsoid on a face also has its rim on the face.
+                # A rim vertex has the marker of the face. A vertex that splits a segment of the rim lies a little inside
+                # the reduced ellipsoid. So the band is 10 percent of T, measured along the smallest semi-axis.
+                ptMk === nothing && error("internal error: an ellipsoid wall needs the markers of the vertices")
+                sq = 0.0
+                for a in 1:3
+                    sq += ((pts[i, a] - w.center[a]) / (w.half[a] + w.T))^2
+                end
+                offR = abs(sqrt(sq) - 1.0) * (minimum(w.half) + w.T)
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && offR < 0.1 * w.T)
             elseif w.kind == :cylinder
                 # The 3-D mesher puts some vertices on the flat facets of the cylinder. A cylinder on a face
                 # has its rim on the box face. A rim vertex has the marker of the face.
@@ -10188,6 +10287,10 @@ function _wall_distance_to!(w, pts::Matrix{Float64}, dim::Int, feet::Matrix{Floa
         closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feet, dist)
     elseif w.kind == :polygon
         closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feet, dist)
+    elseif w.kind == :cylinder
+        closest_point_cylinder_kernel(n, pts, w.center, w.axis, w.radius, w.coord, w.lo[1], w.lo[2], w.T, 1.0e-12 * maximum(abs, pts), feet, dist)
+    elseif w.kind == :ellipsoid
+        closest_point_ellipsoid_kernel(n, pts, w.center, w.half, feet, dist)
     else
         closest_point_box_kernel(n, dim, pts, w.center, w.half, feet, dist)
     end
@@ -11167,14 +11270,28 @@ function _mark_cylinder_points3!(ptMk::Vector{Int32}, pts::Matrix{Float64}, obs,
     return nothing
 end
 
+# Give the marker to the vertices on the surface of an ellipsoid. A vertex that has a marker already keeps it.
+# The test uses the distance along the smallest semi-axis, so the tolerance is the one of the other bodies.
+function _mark_ellipsoid_points3!(ptMk::Vector{Int32}, pts::Matrix{Float64}, obs, marker::Int, tol::Float64)
+    c = Float64.(obs["center"])
+    r = Float64.(obs["radii"])
+    for v in 1:size(pts, 1)
+        ptMk[v] == 0 || continue
+        sq = 0.0
+        for a in 1:3
+            sq += ((pts[v, a] - c[a]) / r[a])^2
+        end
+        abs(sqrt(sq) - 1.0) * minimum(r) < tol && (ptMk[v] = Int32(marker))
+    end
+    return nothing
+end
+
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
 # makes the reduced domain. The layers fill the space between its
 # boundary and the walls. See the comment at the top of the section on
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     for (i, obs) in enumerate(cfg["obstacles"])
-        obs["shape"] == "ellipsoid" &&
-            error("boundary_layers do not work with a body of shape 'ellipsoid' yet")
         isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere", "cylinder") ||
             error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
@@ -11206,6 +11323,9 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
             cdR = _cylinder_data3(obs, i - 1)
             obsKind[i] = 3
             obsHx[i] = cdR.radius; obsHy[i] = cdR.halfLength; obsHz[i] = Float64(cdR.axis)
+        elseif obs["shape"] == "ellipsoid"
+            obsKind[i] = 4
+            obsHx[i], obsHy[i], obsHz[i] = Float64.(obs["radii"])
         else
             obsKind[i] = 2
             obsHx[i], obsHy[i], obsHz[i] = obs["half_extents"]
@@ -11386,6 +11506,9 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         elseif obs["shape"] == "cylinder"
             cdT = _cylinder_data3(obs, i - 1)
             kindT[i] = 3; hxT[i] = cdT.radius; hyT[i] = cdT.halfLength; hzT[i] = Float64(cdT.axis)
+        elseif obs["shape"] == "ellipsoid"
+            # The marker kernel has no ellipsoid. A negative size gives it no match. The vertices get their marker below.
+            kindT[i] = 4; hxT[i] = -1.0e30; hyT[i] = 0.0; hzT[i] = 0.0
         else
             kindT[i] = 2; hxT[i], hyT[i], hzT[i] = Float64.(obs["half_extents"])
         end
@@ -11397,8 +11520,8 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     point_markers_3d_domain_kernel(ptsAll, nPts, boxQ[1], boxQ[2], boxQ[3], tol, kindT, cxT, cyT, czT, hxT, hyT, hzT, nObs, stepL, stepH, ptMk)
     # The kernel knows spheres and boxes only. A vertex on the surface of a cylinder gets its marker here.
     for (i, obs) in enumerate(obstacles)
-        obs["shape"] == "cylinder" || continue
-        _mark_cylinder_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
+        obs["shape"] == "cylinder" && _mark_cylinder_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
+        obs["shape"] == "ellipsoid" && _mark_ellipsoid_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
     end
     info = (nVertices = nPts, nCells = nCells, nEdges = size(edges, 1), boxSize = boxQ, step = stepQ,
             sweepsDone = infoR.sweepsDone)

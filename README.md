@@ -681,7 +681,27 @@ boundary_layers:
     layers: 3
 ```
 
-The volume of the body is the one of the flat facets, as without layers. An ellipsoid with layers is still an error.
+The volume of the body is the one of the flat facets, as without layers.
+
+### Layers on an ellipsoid (3-D)
+
+An ellipsoid can have layers. It must not stand on a face of the box (an ellipsoid cannot do that, with or without layers). Name its marker in a record of `boundary_layers`:
+
+```yaml
+obstacles:
+  - shape: ellipsoid
+    center: [1.6, 1.5, 1.0]
+    radii: [0.6, 0.4, 0.3]
+boundary_layers:
+  - walls: [100]
+    first_height: 0.02
+    growth: 1.3
+    layers: 4
+```
+
+The mesher meshes a reduced ellipsoid with the radii r + T, where T is the total thickness of the layers. A column goes from a vertex of the reduced surface to the nearest point of the true ellipsoid (`closest_point_ellipsoid_kernel`, a bisection for each vertex). The vertices of the wall lie exactly on the true ellipsoid.
+
+The offset surface of an ellipsoid is not an ellipsoid. So a column is a little shorter than T away from the ends of the axes. The ratio of the column length to T is 1 at the ends of the three axes. The smallest ratio is 0.97 for the radii 0.5, 0.35, 0.3 with the total thickness 0.074, and 0.955 for the radii 0.6, 0.4, 0.3 with the thickness 0.124. A ratio near 0.9 needs a factor of 3 between the radii. The mesher stops before that (see the limit of 1.7 above). The first height of a column is the first height of the record times that ratio, and the other heights scale in the same way. The field `layers/wall_distance` is the true distance to the wall.
 
 ### Cylinders and ellipsoids (3-D)
 
@@ -708,14 +728,14 @@ Limits:
 - The axis of a cylinder is one of the 3 coordinate axes.
 - The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
 - Both bodies must lie inside the box. A cylinder can stand on a face of the box (see "Bodies on a wall (3-D)"). An ellipsoid cannot touch a face.
-- A cylinder can have `boundary_layers` (see "Layers on a cylinder (3-D)"). An ellipsoid cannot. The writer stops with an error that names the shape.
+- A cylinder or an ellipsoid can have `boundary_layers` (see "Layers on a cylinder (3-D)" and "Layers on an ellipsoid (3-D)").
 - A hierarchy with `boundary: projected` moves only the midpoints of circles and spheres. The other bodies keep the straight edges of level 0.
 
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4432 checks and no failure. See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4460 checks and no failure. See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -724,7 +744,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 85 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 46 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2137633) all 85 parts took 575 s (9.6 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (570 s there, 435 s in the sandbox). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo, and the count of the random tests differs by 12 with Julia 1.11 (4434 checks in all). One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 86 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 46 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2138090) all 86 parts took 595 s (9.9 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (591 s there, 435 s in the sandbox). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run has 4462 checks. The 5 parts that differ ran in the sandbox too, and the total there is 4460. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

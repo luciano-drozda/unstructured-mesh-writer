@@ -379,6 +379,19 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T37: 2 ellipsoids with layers in a 3-D channel (v0.0.87)
+
+The case `flow_wall3d_elllay` has a box of 4.0 by 2.0 by 2.0 with two free ellipsoids (radii 0.5, 0.35, 0.3 and 0.4, 0.3, 0.25). Both have 3 layers with the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a frozen boundary. The job (2138088) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 24608 and 196864 cells.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps | Momentum iterations (CPU and GPU) | Pressure iterations (CPU and GPU) |
+|---|---|---|---|---|
+| 0 | 24608 | 2.6e-12 (pressure) | 16, 15, 15 | 165 |
+| 1 | 196864 | 1.5e-14 (pressure) | 34, 33, 33 | 10 |
+
+The iteration counts are equal on the CPU and on the GPU. The march of 60 steps on the finest level gives the kinetic energy 0.692820, the largest speed 0.46715 and the change 2.9e-5. It took 32.9 s.
+
+The solver treats the mesh as any other tetrahedral mesh with layers. The new wall (an ellipsoid) needs nothing in the solver ports.
+
 ## T36: the case of T35 with STADE 0.10.1 (v0.0.84)
 
 The case `flow_wall3d_cyllay` of T35 runs again on an A30 (job 2137471, node krakenngpu01). The only change is the package STADE. The Manifest holds STADE 0.10.1 and the CUDA file `core_kernels_cuda.jl` was made again from it (93540 bytes, 91055 bytes with the older STADE). The kernel text differs, for example by the helper `__stade_wa_xor`.
@@ -626,6 +639,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 29. **Layers on 3-D cylinders on the GPU (v0.0.82).** The flow solver runs on the meshes of a cylinder on the floor and a free cylinder with layers, in a 3-D channel with a hierarchy of 2 levels. The GPU and the CPU agree to 5.5e-12 or better (T35).
 
 30. **STADE 0.10.1 on the GPU (v0.0.84).** The generated CUDA kernels of STADE 0.10.1 give the same flow as the older ones. The GPU and the CPU agree to 1.3e-11 or better, with equal iteration counts, and the march equals the march of T35 (T36).
+
+31. **Ellipsoid layers on the GPU (v0.0.87).** A mesh with layers on two ellipsoids runs on the A30. The GPU and the CPU agree to 2.6e-12 or better, with equal iteration counts (T37). The columns are not all T long here. The ratio of the length to T is 0.976 to 1.0 for the first ellipsoid and 0.98 to 1.0 for the second, and the solver does not need the same height in all columns.
 
 ## Reproduce
 
