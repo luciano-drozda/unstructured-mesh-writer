@@ -379,6 +379,30 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T39: a cylinder and a box on a floor with layers (v0.0.89)
+
+The case `flow_wall3d_facelay` has a box of 4.0 by 2.0 by 2.0. A cylinder (radius 0.35, length 0.8) and a box (half sides 0.35, 0.3, 0.3) stand on the floor. The floor and both bodies are in one record with 3 layers, the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a projected boundary. The job (2138155) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 25548 and 204384 cells.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps | Momentum iterations (CPU and GPU) | Pressure iterations (CPU and GPU) |
+|---|---|---|---|---|
+| 0 | 25548 | 2.9e-12 (pressure) | 20, 20, 20 | 216 |
+| 1 | 204384 | 4.0e-12 (velocity y) | 49, 52, 53 | 23 |
+
+The iteration counts are equal on the CPU and on the GPU, and the finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 0.835582, the largest speed 0.59702 and the change 1.4e-4. It took 26.9 s.
+
+The mitre columns at the junction of the floor and the bodies make no special case for the solver.
+
+## T38: a cylinder and an ellipsoid with layers, projected hierarchy (v0.0.88)
+
+The case `flow_projbodies` has a box of 4.0 by 2.0 by 2.0 with a free cylinder (radius 0.35, length 0.8, axis z) and a free ellipsoid (radii 0.4, 0.3, 0.25). Both have 3 layers with the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with `boundary: projected`. The job (2138154) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 33444 and 267552 cells.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps | Momentum iterations (CPU and GPU) | Pressure iterations (CPU and GPU) |
+|---|---|---|---|---|
+| 0 | 33444 | 5.4e-12 (pressure) | 15, 16, 16 | 191 |
+| 1 | 267552 | 3.3e-15 (velocity y) | 37, 36, 35 | 11 |
+
+The iteration counts are equal on the CPU and on the GPU, and the finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 0.723440, the largest speed 0.50602 and the change 4.3e-5. It took 14.1 s. The level 1 mesh has its wall vertices on the true cylinder and ellipsoid, so the solver sees the curved wall without the facet error of `frozen`.
+
 ## T37: 2 ellipsoids with layers in a 3-D channel (v0.0.87)
 
 The case `flow_wall3d_elllay` has a box of 4.0 by 2.0 by 2.0 with two free ellipsoids (radii 0.5, 0.35, 0.3 and 0.4, 0.3, 0.25). Both have 3 layers with the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a frozen boundary. The job (2138088) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 24608 and 196864 cells.
@@ -641,6 +665,9 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 30. **STADE 0.10.1 on the GPU (v0.0.84).** The generated CUDA kernels of STADE 0.10.1 give the same flow as the older ones. The GPU and the CPU agree to 1.3e-11 or better, with equal iteration counts, and the march equals the march of T35 (T36).
 
 31. **Ellipsoid layers on the GPU (v0.0.87).** A mesh with layers on two ellipsoids runs on the A30. The GPU and the CPU agree to 2.6e-12 or better, with equal iteration counts (T37). The columns are not all T long here. The ratio of the length to T is 0.976 to 1.0 for the first ellipsoid and 0.98 to 1.0 for the second, and the solver does not need the same height in all columns.
+
+32. **Projected hierarchy with layers on the GPU (v0.0.88).** A projected hierarchy of a cylinder and an ellipsoid with layers runs on the A30. The GPU and the CPU agree to 5.4e-12 or better, with equal iteration counts (T38). The solver does not see the difference between a frozen and a projected level.
+33. **Bodies on a face with layers on the GPU (v0.0.89).** A cylinder and a box that stand on a floor with layers run on the A30, with a projected hierarchy. The GPU and the CPU agree to 4.0e-12 or better, with equal iteration counts (T39). The mitre columns at the junction are ordinary columns for the solver.
 
 ## Reproduce
 
