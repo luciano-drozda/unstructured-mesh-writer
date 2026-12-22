@@ -21,6 +21,9 @@
 # "Generator" reads the generated programs that "End-to-end tests" wrote in the shared folder.
 const FORCED = [["End-to-end tests", "Generator"]]
 
+# Sections that are split item by item. The names that an item defines and uses still join items.
+const SPLIT_SECTIONS = ["Hierarchy"]
+
 function flatten!(out, a, last)
     for x in a.args
         if x isa LineNumberNode
@@ -230,7 +233,9 @@ function main(args)
             isempty(intersect(r, heavy)) || (pure[i] = false)
         end
     end
-    repl = [base[i] || pure[i] for i in 1:n]
+    # A call of mkpath on a pure path makes a folder. Every part makes it again.
+    isMk(a) = a isa Expr && a.head == :call && a.args[1] == :mkpath && all(is_pure, a.args[2:end])
+    repl = [base[i] || pure[i] || isMk(items[i][2]) for i in 1:n]
     # The last lines print the total and exit. The parts print their own counts.
     isEnd(a) = a isa Expr && a.head == :call && ((a.args[1] == :exit) || (a.args[1] == :println && (length(a.args) == 1 || (a.args[2] isa Expr && a.args[2].head == :string && a.args[2].args[1] isa String && startswith(a.args[2].args[1], "passed:")))))
     dropIt = [i > n - 4 && isEnd(items[i][2]) for i in 1:n]
@@ -267,23 +272,37 @@ function main(args)
         end
         return r
     end
-    defsOf = [Set{Symbol}() for _ in 1:nseg]
-    refsOf = [Set{Symbol}() for _ in 1:nseg]
+    # Each item of a section in SPLIT_SECTIONS is a node of its own. Other sections are one node.
+    node = [seg[i] + 1 for i in 1:n]
+    nn = nseg
+    for i in 1:n
+        if !repl[i] && titles[seg[i] + 1] in SPLIT_SECTIONS
+            nn += 1
+            node[i] = nn
+            push!(titles, titles[seg[i] + 1] * " (line $(items[i][1]))")
+        end
+    end
+    defsOf = [Set{Symbol}() for _ in 1:nn]
+    refsOf = [Set{Symbol}() for _ in 1:nn]
+    used = falses(nn)
     for i in 1:n
         repl[i] && continue
-        s = seg[i] + 1
+        s = node[i]
+        used[s] = true
         union!(defsOf[s], setdiff(defsAll[i], Set([:_])))
         union!(refsOf[s], all_refs(items[i][2]))
     end
-    parent = collect(1:nseg)
+    parent = collect(1:nn)
     find(x) = parent[x] == x ? x : (parent[x] = find(parent[x]))
-    for b in 1:nseg, a in 1:b - 1
+    active = [b for b in 1:nn if used[b]]
+    for b in active, a in active
+        a < b || continue
         common = setdiff(intersect(refsOf[b], defsOf[a]), defsOf[b])
         isempty(common) || (parent[find(b)] = find(a))
         if !isempty(common) && get(ENV, "SPLIT_DEBUG", "") != ""
             println("join ", titles[b], "  <-  ", titles[a], "  via ", sort(collect(common)))
             for i in 1:n
-                (!repl[i] && seg[i] + 1 == b && !isempty(intersect(all_refs(items[i][2]), common))) && println("    item at line ", items[i][1])
+                (!repl[i] && node[i] == b && !isempty(intersect(all_refs(items[i][2]), common))) && println("    item at line ", items[i][1])
             end
         end
     end
@@ -296,8 +315,8 @@ function main(args)
         end
     end
     groups = Dict{Int,Vector{Int}}()
-    for s in 1:nseg
-        push!(get!(groups, find(s), Int[]), s)
+    for s in 1:nn
+        (s <= nseg || used[s]) && push!(get!(groups, find(s), Int[]), s)
     end
     order = sort(collect(values(groups)); by = minimum)
     # The text of each item. A line with several statements has no reliable line number:
@@ -342,7 +361,7 @@ function main(args)
         end
         for i in 1:n
             (repl[i] || dropIt[i]) && continue
-            (seg[i] + 1) in g || continue
+            node[i] in g || continue
             print(io, texts[i])
         end
         println(io, "println(\"PART passed: \$nPass failed: \$nFail\")")
