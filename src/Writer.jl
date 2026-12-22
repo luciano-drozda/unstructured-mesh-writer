@@ -142,10 +142,12 @@ Keys in hierarchy (a mesh hierarchy for geometric multigrid):
                         With frozen the new boundary vertices are edge
                         midpoints, so an obstacle keeps the polygon
                         (polyhedron) of level 0. With projected the
-                        midpoints of a circle or a sphere move onto it.
-                        The boundary layers move with it. Other shapes
-                        and the box sides do not move. The writer stops
-                        when a fine cell would turn inside out.
+                        midpoints of a circle, a sphere, a cylinder or
+                        an ellipsoid move onto it. The boundary layers
+                        move with it. Other shapes and the box sides do
+                        not move. A fine cell that would turn inside out
+                        gets its midpoints pulled back (3-D). The writer
+                        stops when the cell still turns inside out.
     max_cells           Limit on the cells of the finest level. The
                         writer stops with an error before it refines
                         when the estimate is above the limit.
@@ -9842,6 +9844,8 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                                          "length" => lenR, "axis" => get(obs, "axis", "z")))
         elseif obs["shape"] == "ellipsoid"
             # The reduced ellipsoid has the semi-axes r + T. Its distance to the true ellipsoid is T on the axes
+                # When the face has layers, the end stands on the reduced face, and the layers of the cylinder need the
+                # same thickness as the layers of the face.
             # and a little less between them. The column of a vertex ends at the nearest point of the true ellipsoid.
             push!(obsR, Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i]))
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
@@ -9879,7 +9883,7 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                     cT = Float64.(obs["center"])
                     lo = cT[dW] - Float64(obs["half_extents"][dW])
                     hi = cT[dW] + Float64(obs["half_extents"][dW])
-                    highW ? (hi = L[dW]; lo -= tObs[i]) : (lo = 0.0; hi += tObs[i])
+                    highW ? (hi = L[dW] - tW3; lo -= tObs[i]) : (lo = tW3; hi += tObs[i])
                     c[dW] = 0.5 * (lo + hi) - lowT[dW]
                     he[dW] = 0.5 * (hi - lo)
                 end
@@ -9892,6 +9896,7 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
     for w in walls
         if w.marker > 2 * dim && recs[w.rec].topSize !== nothing
             hBody = min(hBody, recs[w.rec].topSize)
+                    # When the face has layers, the box stands on the reduced face.
         end
     end
     return (box = Tuple(boxR), shift = lowT, obstacles = obsR, step = stepR, hBody = hBody)
@@ -11780,6 +11785,9 @@ function _refine_mesh2(res, project::Bool = false)
     nC = size(cells, 1)
     nE = size(edges, 1)
     nF = nV + nE
+    if dim == 3 && any(o -> o.shape in ("cylinder", "ellipsoid"), res.obstacles)
+        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE)
+    end
 
     ptsF = zeros(Float64, nF, 2)
     ptsF[1:nV, :] = pts
@@ -11794,6 +11802,197 @@ function _refine_mesh2(res, project::Bool = false)
     meas = zeros(Float64, 4 * nC)
     signed_measure_2d_kernel(cellsF, hcat(ptsF, zeros(Float64, nF)), 4 * nC, meas)
     if project
+# The weight of the projection of a midpoint at the distance s from a body. It is 1 up to the thickness s0
+# of the layers and falls smoothly to 0 over the width.
+function _projection_weight(s::Float64, s0::Float64, width::Float64)
+    t = min(1.0, max(0.0, (s - s0) / width))
+    return 1.0 - t * t * (3.0 - 2.0 * t)
+end
+
+# Move the midpoints in ptsF onto the bodies of a 3-D mesh with a cylinder or an ellipsoid. The rows nV + 1
+# and after hold the midpoints. Each midpoint follows the body that is nearest to it. An edge with both ends
+# on a box side stays. Return the number of moved midpoints. The rules for each shape are these.
+#   Sphere: the radius from the center becomes the mean radius of the two ends.
+#   Ellipsoid inside: the midpoint goes along the ray from the center. It gets the mean ellipsoidal radius of the ends.
+#   Ellipsoid outside: the midpoint goes along the normal of its nearest point on the ellipsoid.
+#     It gets the mean distance of the two ends. So the layers keep their columns.
+#   Cylinder: a midpoint beside the side goes along the radius from the axis.
+#     It gets the mean distance of the ends to the axis. An edge of the rim goes to the circle.
+#     The edge of a rim belongs to a cap and to the side. A cap is flat and stays.
+#     The layers of a cylinder move with it.
+# The weight is 1 up to the thickness of the layers and falls to 0 over the width of the body.
+function _project_midpoints_bodies3!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int)
+    obs = [o for o in res.obstacles if o.shape in ("sphere", "cylinder", "ellipsoid")]
+    isempty(obs) && return 0
+    hasLayers = hasproperty(res, :layers) && res.layers !== nothing
+    thick = [0.0 for _ in obs]
+    for (i, o) in enumerate(obs)
+        if hasLayers
+            for w in res.layers.walls
+                w.marker == o.marker && (thick[i] = w.T)
+            end
+        end
+    end
+    ptMk = res.ptMk
+    a = edges[:, 1]
+    b = edges[:, 2]
+    flat = [ptMk[a[e]] >= 1 && ptMk[b[e]] >= 1 && max(ptMk[a[e]], ptMk[b[e]]) < 100 for e in 1:nE]
+    mid = ptsF[nV + 1:nV + nE, :]
+    pa = ptsF[a, :]
+    pb = ptsF[b, :]
+    scale = maximum(abs, ptsF[1:nV, :])
+    tol = 1.0e-9 * scale
+    # The distance of each midpoint to each body. The nearest body owns the midpoint.
+    nO = length(obs)
+    sAll = zeros(Float64, nE, nO)
+    feetAll = [zeros(Float64, nE, 3) for _ in 1:nO]
+    for (i, o) in enumerate(obs)
+        c = Float64.(collect(o.center))
+        if o.shape == "sphere"
+            for e in 1:nE
+                sAll[e, i] = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3)) - o.radius
+            end
+        elseif o.shape == "ellipsoid"
+            r = Float64.(collect(o.half_extents))
+            closest_point_ellipsoid_kernel(nE, mid, c, r, feetAll[i], view(sAll, :, i))
+            for e in 1:nE
+                # A midpoint inside has the distance 0. Its signed distance is negative.
+                rho = sqrt(sum(((mid[e, k] - c[k]) / r[k])^2 for k in 1:3))
+                rho < 1.0 && (sAll[e, i] = (rho - 1.0) * minimum(r))
+            end
+        else
+            ax = o.axis
+            for e in 1:nE
+                rho = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3 if k != ax))
+                aa = abs(mid[e, ax] - c[ax])
+                sAll[e, i] = max(rho - o.radius, aa - o.half_length)
+            end
+        end
+    end
+    owner = [argmin(@view sAll[e, :]) for e in 1:nE]
+    # The edges of the rim of a cylinder: both ends on one cap, and the edge lies in a face of the side.
+    rimEdge = falses(nE)
+    if any(o -> o.shape == "cylinder", obs)
+        edgeIndex = Dict{Tuple{Int,Int},Int}()
+        for e in 1:nE
+            edgeIndex[(min(a[e], b[e]), max(a[e], b[e]))] = e
+        end
+        faceV, _ = _boundary_faces3(res.cells::Matrix{Int}, res.pts::Matrix{Float64})
+        pts0 = res.pts::Matrix{Float64}
+        for (i, o) in enumerate(obs)
+            o.shape == "cylinder" || continue
+            c = Float64.(collect(o.center))
+            ax = o.axis
+            onCap(v) = abs(abs(pts0[v, ax] - c[ax]) - o.half_length) < tol
+            for f in 1:size(faceV, 1)
+                v1, v2, v3 = faceV[f, 1], faceV[f, 2], faceV[f, 3]
+                (ptMk[v1] == o.marker && ptMk[v2] == o.marker && ptMk[v3] == o.marker) || continue
+                # A face of the cap has its 3 vertices on the plane of one cap. The other faces belong to the side.
+                (onCap(v1) && onCap(v2) && onCap(v3) && abs(pts0[v1, ax] - pts0[v2, ax]) < tol && abs(pts0[v1, ax] - pts0[v3, ax]) < tol) && continue
+                for (p, q) in ((v1, v2), (v1, v3), (v2, v3))
+                    onCap(p) && onCap(q) && abs(pts0[p, ax] - pts0[q, ax]) < tol || continue
+                    e = get(edgeIndex, (min(p, q), max(p, q)), 0)
+                    e > 0 && (rimEdge[e] = true)
+                end
+            end
+        end
+    end
+    moved = 0
+    newMid = copy(mid)
+    for (i, o) in enumerate(obs)
+        sel = [e for e in 1:nE if owner[e] == i && !flat[e]]
+        isempty(sel) && continue
+        c = Float64.(collect(o.center))
+        if o.shape == "sphere"
+            for e in sel
+                rm = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3))
+                rm > 0 || continue
+                target = 0.5 * (sqrt(sum((pa[e, k] - c[k])^2 for k in 1:3)) + sqrt(sum((pb[e, k] - c[k])^2 for k in 1:3)))
+                w = _projection_weight(sAll[e, i], thick[i], o.radius)
+                sc = 1.0 + w * (target / rm - 1.0)
+                newMid[e, :] = c .+ (mid[e, :] .- c) .* sc
+            end
+        elseif o.shape == "ellipsoid"
+            r = Float64.(collect(o.half_extents))
+            wid = minimum(r)
+            gauge(p) = sqrt(sum(((p[k] - c[k]) / r[k])^2 for k in 1:3))
+            dA = zeros(Float64, nE); dB = zeros(Float64, nE)
+            closest_point_ellipsoid_kernel(nE, pa, c, r, zeros(Float64, nE, 3), dA)
+            closest_point_ellipsoid_kernel(nE, pb, c, r, zeros(Float64, nE, 3), dB)
+            for e in sel
+                w = _projection_weight(sAll[e, i], thick[i], wid)
+                rho = gauge(mid[e, :])
+                if rho <= 1.0
+                    # Inside: along the ray from the center to the mean gauge of the ends.
+                    rho > 0 || continue
+                    target = 0.5 * (gauge(pa[e, :]) + gauge(pb[e, :]))
+                    sc = 1.0 + w * (target / rho - 1.0)
+                    newMid[e, :] = c .+ (mid[e, :] .- c) .* sc
+                else
+                    # Outside: along the normal from the nearest point of the ellipsoid.
+                    d = sAll[e, i]
+                    d > 0 || continue
+                    nrm = (mid[e, :] .- feetAll[i][e, :]) ./ d
+                    dt = 0.5 * (dA[e] + dB[e])
+                    newMid[e, :] = mid[e, :] .+ w .* ((feetAll[i][e, :] .+ dt .* nrm) .- mid[e, :])
+                end
+            end
+        else
+            ax = o.axis
+            for e in sel
+                rm = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3 if k != ax))
+                rm > 0 || continue
+                # A midpoint beside the side (below the plane of the caps) and the rim edges move. A midpoint on a cap
+                # stays. Above a cap only the midpoints outside the radius move.
+                dz = abs(mid[e, ax] - c[ax]) - o.half_length
+                (rimEdge[e] || dz < -tol || rm > o.radius) || continue
+                # A vertex on the wall counts as exactly on the cylinder. The mesher puts the vertices of a flat facet
+                # inside the true cylinder, and the projection must not keep that gap.
+                dA = ptMk[a[e]] == o.marker ? 0.0 : sqrt(sum((pa[e, k] - c[k])^2 for k in 1:3 if k != ax)) - o.radius
+                dB = ptMk[b[e]] == o.marker ? 0.0 : sqrt(sum((pb[e, k] - c[k])^2 for k in 1:3 if k != ax)) - o.radius
+                target = o.radius + 0.5 * (dA + dB)
+                # The distance to the cylinder, and a ramp that switches the move off near the axis.
+                sOut = sqrt(max(rm - o.radius, 0.0)^2 + max(dz, 0.0)^2)
+                ramp = min(1.0, max(0.0, (rm - 0.2 * o.radius) / (0.3 * o.radius)))
+                w = rimEdge[e] ? 1.0 : _projection_weight(sOut, thick[i], o.radius) * ramp * ramp * (3.0 - 2.0 * ramp)
+                sc = 1.0 + w * (target / rm - 1.0)
+                for k in 1:3
+                    k == ax || (newMid[e, k] = c[k] + (mid[e, k] - c[k]) * sc)
+                end
+            end
+        end
+    end
+    for e in 1:nE
+        if newMid[e, :] != mid[e, :]
+            moved += 1
+            ptsF[nV + e, :] = newMid[e, :]
+        end
+    end
+    return moved
+end
+
+# Pull the projected midpoints of the flipped fine cells back toward their straight places. A sliver cell on
+# a curved wall can flip when its midpoints move by more than its thickness. Each round halves the move of
+# every midpoint of a flipped cell. The vertices of the coarse mesh never move. The rounds stop when no cell is
+# flipped or after 8 rounds. The arrays ptsF and meas are updated. Return the number of rounds that were needed.
+function _damp_flipped_children3!(ptsF::Matrix{Float64}, ptsStraight::Matrix{Float64}, cellsF::Matrix{Int}, nV::Int,
+                                  meas::Vector{Float64}, measStraight::Vector{Float64})
+    nChild = length(meas)
+    for round in 1:8
+        flipped = Int[c for c in 1:nChild if meas[c] * measStraight[c] <= 0.0]
+        isempty(flipped) && return round - 1
+        for c in flipped, k in 1:4
+            v = cellsF[c, k]
+            v > nV || continue
+            for d in 1:3
+                ptsF[v, d] = 0.5 * (ptsF[v, d] + ptsStraight[v, d])
+            end
+        end
+        signed_measure_3d_kernel(cellsF, ptsF, nChild, meas)
+    end
+    return 8
+end
+
         measStraight = zeros(Float64, 4 * nC)
         signed_measure_2d_kernel(cellsF, hcat(ptsStraight, zeros(Float64, nF)), 4 * nC, measStraight)
         _check_projected_children(meas, measStraight, 2)
@@ -12120,6 +12319,7 @@ function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64
     for obs in obstacles
         if obs.shape == "circle"
             # A circle on a wall is a half disk.
+        _damp_flipped_children3!(ptsF, ptsStraight, cellsF, nV, meas, measStraight)
             exact += (hasproperty(obs, :wall) ? 0.5 : 1.0) * pi * obs.radius^2
         elseif obs.shape in _polygon_shapes_2d()
             exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))

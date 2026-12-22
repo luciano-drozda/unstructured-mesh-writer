@@ -5160,6 +5160,105 @@ let
     check("ellipsoid layers: an ellipsoid on a face is an error with a clear message", eF !== nothing && occursin("body on a wall", eF))
 end
 
+println("Projected hierarchy on cylinders and ellipsoids (3-D)")
+let
+    pbDir = joinpath(dir, "proj_bodies")
+    mkpath(pbDir)
+    head = "mesh_type: tetra\nbox_length: [4.0, 3.0, 2.0]\nperiodic: [false, false, false]\n"
+    bodies = "obstacles:\n  - shape: cylinder\n    center: [1.5, 1.5, 1.0]\n    radius: 0.4\n    length: 0.8\n    axis: z\n" *
+             "  - shape: ellipsoid\n    center: [2.8, 1.5, 1.0]\n    radii: [0.5, 0.4, 0.3]\n"
+    meshOpt = "mesh_options:\n  mesh_size: 0.6\n  mesh_size_obstacle: 0.18\n"
+    lay = "boundary_layers:\n  - walls: [100, 101]\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n"
+    exactFluid = 24.0 - pi * 0.4^2 * 0.8 - 4.0 / 3.0 * pi * 0.5 * 0.4 * 0.3
+    function cellVolumes(m)
+        P, C = m.pts, m.cells
+        v = zeros(size(C, 1))
+        for c in 1:size(C, 1)
+            a = P[C[c, 1], :]
+            v[c] = abs((P[C[c, 2], :] - a)' * cross(P[C[c, 3], :] - a, P[C[c, 4], :] - a)) / 6
+        end
+        return v
+    end
+    for (name, layers, nLev) in (("no layers", false, 3), ("with layers", true, 2))
+        res = Dict{String,Any}()
+        for b in ("frozen", "projected")
+            yf = joinpath(pbDir, "$(replace(name, ' ' => '_'))_$b.yaml")
+            write(yf, head * bodies * (layers ? lay : "") * meshOpt * "hierarchy:\n  levels: $nLev\n  boundary: $b\n")
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            levels = W.load_hierarchy(yf)
+            check("projected bodies $name $b: the hierarchy has $nLev levels", length(levels) == nLev)
+            n0 = size(levels[1].pts, 1)
+            errV = Float64[]
+            ellDev = Float64[]
+            cylNew = Float64[]
+            cylFrac = Float64[]
+            for (k, m) in enumerate(levels)
+                v = cellVolumes(m)
+                push!(errV, abs(sum(v) - exactFluid))
+                check("projected bodies $name $b level $(k - 1): every cell has a positive volume", minimum(v) > 0)
+                check("projected bodies $name $b level $(k - 1): the box sides do not move",
+                      abs(minimum(m.pts[:, 1])) < 1e-9 && abs(maximum(m.pts[:, 1]) - 4.0) < 1e-9 &&
+                      abs(minimum(m.pts[:, 2])) < 1e-9 && abs(maximum(m.pts[:, 2]) - 3.0) < 1e-9 &&
+                      abs(minimum(m.pts[:, 3])) < 1e-9 && abs(maximum(m.pts[:, 3]) - 2.0) < 1e-9)
+                ell = [i for i in 1:size(m.pts, 1) if m.ptMk[i] == 101]
+                push!(ellDev, maximum(abs(sqrt(((m.pts[i, 1] - 2.8) / 0.5)^2 + ((m.pts[i, 2] - 1.5) / 0.4)^2 + ((m.pts[i, 3] - 1.0) / 0.3)^2) - 1.0) for i in ell))
+                side = [i for i in n0 + 1:size(m.pts, 1) if m.ptMk[i] == 100 && abs(m.pts[i, 3] - 1.0) < 0.4 - 1e-9]
+                push!(cylNew, isempty(side) ? 0.0 : maximum(abs(hypot(m.pts[i, 1] - 1.5, m.pts[i, 2] - 1.5) - 0.4) for i in side))
+                push!(cylFrac, isempty(side) ? 1.0 : count(i -> abs(hypot(m.pts[i, 1] - 1.5, m.pts[i, 2] - 1.5) - 0.4) < 1e-6, side) / length(side))
+            end
+            res[b] = (errV = errV, ellDev = ellDev, cylNew = cylNew, cylFrac = cylFrac, pts0 = levels[1].pts)
+        end
+        check("projected bodies $name: level 0 is the same as with frozen", res["projected"].pts0 == res["frozen"].pts0)
+        check("projected bodies $name: with projected every vertex of the ellipsoid lies on it on every level", maximum(res["projected"].ellDev) < 1e-9)
+        check("projected bodies $name: with frozen the vertices of the ellipsoid leave it on the finer levels", res["frozen"].ellDev[end] > 1e-3)
+        check("projected bodies $name: with projected the new vertices of the cylinder side lie on the cylinder", maximum(res["projected"].cylNew) < (layers ? 1e-4 : 1.1e-2))
+        check("projected bodies $name: with projected 90 percent of the new vertices of the cylinder side lie on the cylinder", minimum(res["projected"].cylFrac) > 0.9)
+        check("projected bodies $name: with frozen the new vertices of the cylinder side are off the cylinder", res["frozen"].cylNew[end] > 1e-3)
+        check("projected bodies $name: the volume error falls on every level", issorted(res["projected"].errV; rev = true))
+        check("projected bodies $name: the last level is at least 2 times closer to the exact volume than with frozen",
+              res["projected"].errV[end] < 0.5 * res["frozen"].errV[end])
+    end
+
+    # A cylinder that stands on the floor.
+    exactWall = 24.0 - pi * 0.4^2 * 0.8
+    errW = Dict{String,Vector{Float64}}()
+    for b in ("frozen", "projected")
+        yf = joinpath(pbDir, "wall_$b.yaml")
+        write(yf, head * "obstacles:\n  - shape: cylinder\n    center: [1.5, 1.5, 0.4]\n    radius: 0.4\n    length: 0.8\n    axis: z\n" * meshOpt *
+                  "hierarchy:\n  levels: 3\n  boundary: $b\n")
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        lv = W.load_hierarchy(yf)
+        errW[b] = [abs(sum(cellVolumes(m)) - exactWall) for m in lv]
+        check("projected cylinder on the floor $b: every cell has a positive volume", all(minimum(cellVolumes(m)) > 0 for m in lv))
+        check("projected cylinder on the floor $b: the floor stays flat", all(maximum(abs.(m.pts[m.pts[:, 3] .< 1e-9, 3])) < 1e-9 for m in lv))
+    end
+    check("projected cylinder on the floor: the volume error falls on every level", issorted(errW["projected"]; rev = true))
+    check("projected cylinder on the floor: the last level is closer to the exact volume than with frozen", errW["projected"][end] < 0.5 * errW["frozen"][end])
+
+    # The damping of a flipped child: the midpoint is pulled back toward its straight place.
+    straight = [0.0 0.0 0.0; 1.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 1.0]
+    bent = copy(straight)
+    bent[4, 3] = -1.0
+    cellsT = reshape([1, 2, 3, 4], 1, 4)
+    measB = zeros(1)
+    measS = zeros(1)
+    WCore.signed_measure_3d_kernel(cellsT, bent, 1, measB)
+    WCore.signed_measure_3d_kernel(cellsT, straight, 1, measS)
+    check("damping: the bent child is flipped before", measB[1] * measS[1] < 0)
+    rounds = W._damp_flipped_children3!(bent, straight, cellsT, 3, measB, measS)
+    check("damping: two rounds bring the midpoint to half of its height", rounds == 2 && abs(bent[4, 3] - 0.5) < 1e-14)
+    check("damping: the vertices of the coarse mesh do not move", bent[1:3, :] == straight[1:3, :])
+    check("damping: the child has the sign of the straight child after", measB[1] * measS[1] > 0)
+    stay = copy(straight)
+    measT = zeros(1)
+    WCore.signed_measure_3d_kernel(cellsT, stay, 1, measT)
+    check("damping: a child that is not flipped needs 0 rounds", W._damp_flipped_children3!(stay, straight, cellsT, 3, measT, measS) == 0 && stay == straight)
+end
+
 println()
 println("passed: $nPass   failed: $nFail")
 exit(nFail == 0 ? 0 : 1)
