@@ -2329,13 +2329,17 @@ begin
     elsewhere = mktempdir()
     for n in ("kuhn", "triangle")
         prog = joinpath(standDir, "$n-writer-gen", "$n.jl")
-        proc = cd(elsewhere) do
-            run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$envDir $prog`); stdout = devnull, stderr = devnull))
+        # WRITER_SKIP_STANDALONE=1 skips the run, for a machine without the network, where the
+        # environment cannot install the packages of the Manifest.
+        if isempty(get(ENV, "WRITER_SKIP_STANDALONE", ""))
+            proc = cd(elsewhere) do
+                run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$envDir $prog`); stdout = devnull, stderr = devnull))
+            end
+            check("standalone $n: the program runs in an environment with HDF5 only", proc.exitcode == 0)
+            check("standalone $n: the default stem puts the files next to the YAML file",
+                  isfile(joinpath(standDir, "$n.h5")) && isfile(joinpath(standDir, "$n.xdmf")))
+            check("standalone $n: the run writes no file in the current folder", isempty(readdir(elsewhere)))
         end
-        check("standalone $n: the program runs in an environment with HDF5 only", proc.exitcode == 0)
-        check("standalone $n: the default stem puts the files next to the YAML file",
-              isfile(joinpath(standDir, "$n.h5")) && isfile(joinpath(standDir, "$n.xdmf")))
-        check("standalone $n: the run writes no file in the current folder", isempty(readdir(elsewhere)))
     end
 
     # ── Derivative files (step 3 of the plan) ────────────────────────
@@ -4183,6 +4187,13 @@ begin
     if !isempty(refDir) && isdir(refDir)
         println("Regression against $refDir")
         nCmp = Ref(0)
+        # WRITER_REF_SLICE="i/K" runs the configs number i, i + K, i + 2K, ... of the list of all
+        # configs. The tool tools/split_suite.jl uses it to run the regression in several parts.
+        sliceI, sliceK = 0, 1
+        if haskey(ENV, "WRITER_REF_SLICE")
+            sliceI, sliceK = parse.(Int, split(ENV["WRITER_REF_SLICE"], "/"))
+        end
+        nCfg = Ref(0)
         for group in readdir(refDir)
             gdir = joinpath(refDir, group)
             isdir(gdir) || continue
@@ -4192,6 +4203,8 @@ begin
                 endswith(f, ".yaml") && cp(joinpath(gdir, f), joinpath(work, f))
             end
             for f in sort(readdir(work))
+                nCfg[] += 1
+                mod(nCfg[] - 1, sliceK) == sliceI || continue
                 redirect_stdout(devnull) do
                     genmain(joinpath(work, f))
                 end

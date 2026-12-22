@@ -5,6 +5,7 @@
 #
 # PARTSDIR: the folder with part_NN.jl (default JOBS: number of cores).
 # PROJECT: the Julia project folder (default: the folder of the package).
+# The text "none" starts Julia without the flag --project. Then the variable JULIA_LOAD_PATH decides.
 # Each part writes PARTSDIR/part_NN.log. The script prints one line for each part
 # with its counts and its time, and then the total in the same form as test_writer.jl:
 # "passed: N   failed: M". The script returns 1 when a part fails or does not finish.
@@ -14,11 +15,19 @@ dir="${1:?usage: run_parts.sh PARTSDIR [JOBS] [PROJECT]}"
 jobs="${2:-$(nproc)}"
 project="${3:-$(cd "$(dirname "$0")/.." && pwd)}"
 export JULIA_PROJECT_DIR="$project"
-export WRITER_REPO="${WRITER_REPO:-$project}"
+if [ "$project" = "none" ]; then
+    [ -z "$WRITER_REPO" ] && { echo "set WRITER_REPO when PROJECT is none"; exit 2; }
+else
+    export WRITER_REPO="${WRITER_REPO:-$project}"
+fi
 run_one() {
     f="$1"
     t0=$(date +%s)
-    julia --project="$JULIA_PROJECT_DIR" "$f" > "${f%.jl}.log" 2>&1
+    if [ "$JULIA_PROJECT_DIR" = "none" ]; then
+        julia "$f" > "${f%.jl}.log" 2>&1
+    else
+        julia --project="$JULIA_PROJECT_DIR" "$f" > "${f%.jl}.log" 2>&1
+    fi
     echo "$(basename "$f") exit $? $(( $(date +%s) - t0 )) s" > "${f%.jl}.done"
 }
 export -f run_one
@@ -49,6 +58,7 @@ for f in "$dir"/part_*.jl; do
         pass=$((pass + p)); fail=$((fail + q))
     fi
 done
-grep -a "outputs compared" "$dir"/part_*.log
+cmp=$(grep -ah "outputs compared" "$dir"/part_*.log | awk '{s+=$1} END {print s+0}')
+[ "$cmp" -gt 0 ] && echo "$cmp outputs compared"
 echo "passed: $pass   failed: $fail"
 [ "$fail" -eq 0 ] && [ "$bad" -eq 0 ]

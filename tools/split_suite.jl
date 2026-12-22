@@ -22,7 +22,16 @@
 const FORCED = [["End-to-end tests", "Generator"]]
 
 # Sections that are split item by item. The names that an item defines and uses still join items.
-const SPLIT_SECTIONS = ["Hierarchy"]
+const SPLIT_SECTIONS = ["Hierarchy", "Bodies on a wall (3-D)"]
+
+# Sections that are one block "let ... end" without bindings. The statements of the block are
+# items. A part holds the block again, with the statements of the part and the data statements.
+const UNWRAP_SECTIONS = ["Bodies on a wall (3-D)"]
+
+# A part with an item that holds this text is made K times. Part i of K sets
+# WRITER_REF_SLICE to "i/K" (see the regression in test_writer.jl).
+const SLICE_MARK = "WRITER_REF_SLICE"
+const SLICE_COUNT = 6
 
 function flatten!(out, a, last)
     for x in a.args
@@ -213,6 +222,26 @@ function main(args)
         seg[i] = cur
     end
     nseg = cur + 1
+    # Unwrap the blocks "let ... end" of some sections: one item for each statement of the block.
+    scope = zeros(Int, n)
+    items2 = Tuple{Int,Any}[]
+    seg2 = Int[]
+    scope2 = Int[]
+    for i in 1:n
+        a = items[i][2]
+        if titles[seg[i] + 1] in UNWRAP_SECTIONS && a isa Expr && a.head == :let && a.args[1] isa Expr && isempty(a.args[1].args)
+            last = Ref(items[i][1])
+            body = Tuple{Int,Any}[]
+            flatten!(body, a.args[2], last)
+            for (ln, x) in body
+                push!(items2, (ln, x)); push!(seg2, seg[i]); push!(scope2, i)
+            end
+        else
+            push!(items2, items[i]); push!(seg2, seg[i]); push!(scope2, 0)
+        end
+    end
+    items, seg, scope = items2, seg2, scope2
+    n = length(items)
     # Items that every part holds: set-up, functions, imports and data.
     base = [is_function(items[i][2]) || is_using(items[i][2]) || items[i][1] < 45 for i in 1:n]
     defsAll = [Set{Symbol}() for _ in 1:n]
@@ -306,6 +335,32 @@ function main(args)
             end
         end
     end
+    # Items of an unwrapped block that use the same path name, or a name made from it, write or
+    # read the same files. They stay together. A path name is a pure assignment with joinpath.
+    for i in 1:n
+        (pure[i] && scope[i] != 0) || continue
+        occursin("joinpath", string(items[i][2].args[2])) || continue
+        # The names made from this name, with the name itself.
+        fam = Set{Symbol}([items[i][2].args[1]])
+        for _ in 1:3
+            for j in 1:n
+                (pure[j] && scope[j] == scope[i]) || continue
+                r = Set{Symbol}()
+                collect_syms!(r, items[j][2].args[2])
+                isempty(intersect(r, fam)) || push!(fam, items[j][2].args[1])
+            end
+        end
+        users = Int[]
+        for j in 1:n
+            (!repl[j] && scope[j] == scope[i]) || continue
+            r = Set{Symbol}()
+            collect_syms!(r, items[j][2])
+            isempty(intersect(r, fam)) || push!(users, node[j])
+        end
+        for k in 2:length(users)
+            parent[find(users[k])] = find(users[1])
+        end
+    end
     # A section can read files that another section wrote. A name analysis cannot see that.
     for pair in FORCED
         idx = [findfirst(==(t), titles) for t in pair]
@@ -342,13 +397,24 @@ function main(args)
         startswith(f, "part_") && rm(joinpath(outDir, f))
     end
     index = String[]
-    for (k, g) in enumerate(order)
+    # A group with the regression is made SLICE_COUNT times.
+    isSliced(g) = any(!repl[i] && node[i] in g && occursin(SLICE_MARK, texts[i]) for i in 1:n)
+    plan = Tuple{Vector{Int},Int}[]
+    for g in order
+        if isSliced(g)
+            for q in 1:SLICE_COUNT
+                push!(plan, (g, q))
+            end
+        else
+            push!(plan, (g, 0))
+        end
+    end
+    for (k, (g, sliceIdx)) in enumerate(plan)
         io = IOBuffer()
         println(io, "# Part $k of the test suite. Made by tools/split_suite.jl. Do not edit.")
         includeWriter && println(io, "repoRoot0 = get(ENV, \"WRITER_REPO\", \"$(repoDefault)\")")
         println(io, "# Sections: ", join([isempty(titles[s]) ? "set-up" : titles[s] for s in g], " / "))
-        for i in 1:n
-            repl[i] || continue
+        function emit_replicable(i)
             t = texts[i]
             if starts[i] < 45
                 # The folder of the package comes from WRITER_REPO, because the part is not in it.
@@ -360,17 +426,38 @@ function main(args)
             print(io, t)
         end
         for i in 1:n
+            (repl[i] && scope[i] == 0) && emit_replicable(i)
+        end
+        sliceLine = sliceIdx == 0 ? "" : "ENV[\"$(SLICE_MARK)\"] = \"$(sliceIdx - 1)/$(SLICE_COUNT)\"\n"
+        print(io, sliceLine)
+        done = Set{Int}()
+        for i in 1:n
             (repl[i] || dropIt[i]) && continue
             node[i] in g || continue
-            print(io, texts[i])
+            if scope[i] == 0
+                print(io, texts[i])
+            elseif !(scope[i] in done)
+                # The block again: the data statements and the statements of this part, in order.
+                push!(done, scope[i])
+                println(io, "let")
+                for j in 1:n
+                    scope[j] == scope[i] || continue
+                    if repl[j]
+                        emit_replicable(j)
+                    elseif node[j] in g
+                        print(io, texts[j])
+                    end
+                end
+                println(io, "end")
+            end
         end
         println(io, "println(\"PART passed: \$nPass failed: \$nFail\")")
         name = "part_" * lpad(k, 2, '0') * ".jl"
         write(joinpath(outDir, name), String(take!(io)))
-        push!(index, "$name\t" * join([isempty(titles[s]) ? "set-up" : titles[s] for s in g], " / "))
+        push!(index, "$name\t" * join([isempty(titles[s]) ? "set-up" : titles[s] for s in g], " / ") * (sliceIdx == 0 ? "" : " [slice $sliceIdx of $SLICE_COUNT]"))
     end
     write(joinpath(outDir, "parts.txt"), join(index, "\n") * "\n")
-    println("wrote ", length(order), " parts to ", outDir)
+    println("wrote ", length(plan), " parts to ", outDir)
     return nothing
 end
 
