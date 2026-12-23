@@ -7058,7 +7058,7 @@ function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
         wallCoord = side == 0 ? 0.0 : ax[a][end]
         rim = rd.kind == 3 ?
               _build_cylinder_plc3!(M, rd.cx, rd.cy, rd.cz, a, rd.R, rd.HL, rd.h, bx.label, side == 0 ? -1 : 1, bx.face, wallCoord) :
-              _build_half_ellipsoid_plc3!(M, rd.cx, rd.cy, rd.cz, a, side, rd.ra, rd.h, bx.label, bx.face, wallCoord)
+              _build_half_ellipsoid_plc3!(M, rd.cx, rd.cy, rd.cz, a, side, rd.ra, rd.h, bx.label, bx.face, wallCoord, rd.off)
         b, c = _plane_axes(a)
         ia = side * nn[a]
         # The ring of lattice vertices around the footprint, in the angular frame of the cylinder.
@@ -7422,10 +7422,12 @@ end
 # the rim moves along the rim only. The mesher needs triangles without an angle below 35 degrees,
 # so the function stops with an error for a body that is too stretched. Only a sphere is tested and
 # released, because a stretched half ellipsoid can give cells with no volume. The vertices of the rim lie
-# on the wall. They have the label rimLabel and the exact wall coordinate. Return the angles and the
+# on the wall. They have the label rimLabel and the exact wall coordinate. A positive capOffset turns a half
+# sphere into a cap with its center that distance outside the wall. Return the angles and the
 # numbers of the rim vertices, in the order of increasing angle.
 function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int, side::Int,
-                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64)
+                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64,
+                                     capOffset::Float64 = 0.0)
     c = (cx, cy, cz)
     a1 = axis == 1 ? 2 : 1
     a2 = axis == 3 ? 2 : 3
@@ -7518,6 +7520,18 @@ function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz
         rn = onRim[k] ? 0.0 : pn[k] + jitter * (2.0 * u[2n + k] - 1.0)
         rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
         r1 /= rr; r2 /= rr; rn /= rr
+        if capOffset > 0.0
+            # A cap of a sphere with the center outside the face. The polar angle of a vertex of the half sphere
+            # is scaled so that the rim reaches the face. The lateral coordinates follow.
+            Rc = q1
+            thMax = acos(capOffset / Rc)
+            th = acos(min(1.0, max(-1.0, rn / Rc)))
+            thNew = th * thMax / (0.5 * pi)
+            sinOld = sin(th)
+            sc = sinOld > 1.0e-12 ? sin(thNew) / sinOld : thMax / (0.5 * pi)
+            r1 *= sc; r2 *= sc
+            rn = Rc * cos(thNew) - capOffset
+        end
         p = [c[1], c[2], c[3]]
         p[a1] += r1
         p[a2] += r2
@@ -8144,9 +8158,11 @@ function _wall_contacts3(obs, box::Tuple)
     faces = Int[]
     if shape == "sphere" || shape == "ellipsoid"
         # The center lies on a face. The body is a half sphere or a half ellipsoid.
+        # A reduced sphere on a face with layers has its center outside the box by wall_offset. It is a cap.
+        off = shape == "sphere" ? Float64(get(obs, "wall_offset", 0.0)) : 0.0
         for d in 1:3
-            abs(c[d]) <= tol && push!(faces, 2 * d - 1)
-            abs(c[d] - box[d]) <= tol && push!(faces, 2 * d)
+            abs(c[d] + off) <= tol && push!(faces, 2 * d - 1)
+            abs(c[d] - box[d] - off) <= tol && push!(faces, 2 * d)
         end
         return faces
     end
@@ -8663,6 +8679,8 @@ const _WALL_SEED = Ref(0)
 #   half length in obsHy and the axis number in obsHz. Kind 4 is an
 #   ellipsoid with the semi-axes in obsHx, obsHy and obsHz.
 # hMax, hObs, grading, ratioBound, sweeps, maxVertices: the mesh options
+# obsOff: for a sphere on a face, the distance of its center outside the face. 0 is a half sphere.
+#   A positive value is a cap, for the reduced domain of a face with layers.
 # minDihedral: goal for the smallest dihedral angle, in degrees. The flip
 #   pass runs when it is above 0.
 # maxDihedral: goal for the largest dihedral angle, in degrees. 0 is off.
@@ -8675,7 +8693,8 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
-                              touch::Vector{Int} = zeros(Int, length(obsKind)))
+                              touch::Vector{Int} = zeros(Int, length(obsKind)),
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
     nTry = any(!=(0), touch) ? 6 : 1
     try
         for t in 0:nTry - 1
@@ -8683,7 +8702,7 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
             try
                 return _triangulate_domain3_once(logBuf, L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
                                                  hMax, hObs, grading, ratioBound, sweeps, maxVertices, minDihedral, maxDihedral,
-                                                 stepL, stepH, touch)
+                                                 stepL, stepH, touch, obsOff)
             catch err
                 msg = err isa ErrorException ? err.msg : ""
                 retry = startswith(msg, "internal error") || startswith(msg, "two vertices coincide")
@@ -8704,7 +8723,8 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
-                              touch::Vector{Int} = zeros(Int, length(obsKind)))
+                              touch::Vector{Int} = zeros(Int, length(obsKind)),
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -8750,16 +8770,23 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
                 half = [sq, sq, sq]
                 half[axis] = obsHy[i]
                 rounds[i] = (kind = 3, cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = obsHx[i], HL = obsHy[i], h = hObsUsed,
-                             ra = (0.0, 0.0, 0.0))
+                             ra = (0.0, 0.0, 0.0), off = 0.0)
             else
                 # A half sphere or a half ellipsoid with its center on the face. The lattice sees the box of the half body.
+                # A cap has its center outside the face. Its height is R - off and its footprint has the radius sqrt(R^2 - off^2).
                 ra = obsKind[i] == 1 ? (obsHx[i], obsHx[i], obsHx[i]) : (obsHx[i], obsHy[i], obsHz[i])
+                off = obsKind[i] == 1 ? obsOff[i] : 0.0
+                foot = off > 0.0 ? sqrt(ra[1]^2 - off^2) : ra[1]
+                hCap = ra[dC] - off
                 half = [ra[1] + hObsUsed, ra[2] + hObsUsed, ra[3] + hObsUsed]
-                half[dC] = 0.5 * ra[dC]
+                if off > 0.0
+                    half = [foot + hObsUsed, foot + hObsUsed, foot + hObsUsed]
+                end
+                half[dC] = 0.5 * hCap
                 ctr = [obsCx[i], obsCy[i], obsCz[i]]
-                ctr[dC] = touch[i] % 2 == 1 ? 0.5 * ra[dC] : L[dC] - 0.5 * ra[dC]
+                ctr[dC] = touch[i] % 2 == 1 ? 0.5 * hCap : L[dC] - 0.5 * hCap
                 latCx[i] = ctr[1]; latCy[i] = ctr[2]; latCz[i] = ctr[3]
-                rounds[i] = (kind = obsKind[i], cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = 0.0, HL = 0.0, h = hObsUsed, ra = ra)
+                rounds[i] = (kind = obsKind[i], cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = 0.0, HL = 0.0, h = hObsUsed, ra = ra, off = off)
             end
             latHx[i] = half[1]; latHy[i] = half[2]; latHz[i] = half[3]
         end
@@ -9865,11 +9892,13 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
             sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
-            if dim == 3
+            if dim == 3 && obs["shape"] == "sphere"
+                # A half sphere on a face with layers: the reduced sphere is a cap. Its center is outside the reduced face.
                 for f3 in _wall_contacts3(obs, Tuple(L))
                     axS, hiS = _side_axis_high(3, f3)
-                    (hiS ? highT[axS] : lowT[axS]) > 0 &&
-                        error("obstacle $(i - 1): the box side $f3 has layers and a half sphere stands on it. This is not possible yet in 3-D.")
+                    tS = hiS ? highT[axS] : lowT[axS]
+                    _check_body_on_layered_face3(i - 1, f3, tS, tObs[i], "half sphere")
+                    tS > 0 && (rec["wall_offset"] = tS)
                 end
             end
             if !isempty(sidesC)
@@ -9920,6 +9949,31 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         end
     end
     return (box = Tuple(boxR), shift = lowT, obstacles = obsR, step = stepR, hBody = hBody)
+end
+
+# Find how far a vertex of the rim of a round body on a face can lie inside the circle of the layer tops.
+# The body is a sphere with the center on the true face. The rim vertices that lie exactly on the circle
+# have one coordinate in common. That is the axis normal to the face. The sag is found from the largest
+# angle between two of them about this axis. Return at least 10 percent of the thickness.
+function _round_rim_band(pts::Matrix{Float64}, ptMk, dist::Vector{Float64}, center, outerR::Float64, T::Float64)
+    band = 0.1 * T
+    ids = Int[i for i in 1:size(pts, 1) if 1 <= ptMk[i] <= 6 && abs(dist[i] - T) < 1.0e-6 * T]
+    length(ids) >= 3 || return band
+    axis = 0
+    for a in 1:3
+        vals = pts[ids, a]
+        maximum(vals) - minimum(vals) < 1.0e-9 * max(1.0, outerR) && (axis = a)
+    end
+    axis == 0 && return band
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    angs = sort(Float64[atan(pts[i, a2] - center[a2], pts[i, a1] - center[a1]) for i in ids])
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    rho = sqrt(max(outerR^2 - (pts[ids[1], axis] - center[axis])^2, 0.0))
+    return max(band, 1.05 * rho * (1.0 - cos(0.5 * gap)))
 end
 
 # Find how far a vertex of the rim of a cylinder on a face can lie inside the circle of the layer tops.
@@ -9987,8 +10041,11 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
                 # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.
-                # A vertex that splits a segment of the rim lies a little inside the circle, so the band is 10 percent of T.
-                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < 0.1 * w.T)
+                # A vertex that splits a segment of the rim lies inside the circle by the sag of the segment.
+                if rimBand < 0.0
+                    rimBand = dim == 3 ? _round_rim_band(pts, ptMk, dist, w.center, w.radius + w.T, w.T) : 0.1 * w.T
+                end
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && dist[i] > w.T - rimBand && dist[i] < 1.1 * w.T)
             elseif w.kind == :ellipsoid
                 # The top vertices lie on the reduced ellipsoid. A half ellipsoid on a face also has its rim on the face.
                 # A rim vertex has the marker of the face. A vertex that splits a segment of the rim lies a little inside
@@ -10043,10 +10100,12 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             jBox = 0
             jCirc = 0
             jPoly = 0
+            jSph = 0
             for j in js
                 walls[j].kind == :plane || (walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 3 && walls[j].kind == :cylinder && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
+                    (dim == 3 && walls[j].kind == :sphere && jSph == 0 && (jSph = j) > 0) ||
                     (dim == 2 && walls[j].kind == :polygon && jPoly == 0 && (jPoly = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
@@ -10054,7 +10113,27 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             end
             feet[i, 1:3] = jBox == 0 ? pts[i, 1:3] : feetW[jBox][i, 1:3]
             for j in js
-                j == jBox || j == jCirc || j == jPoly || (feet[i, walls[j].axis] = walls[j].coord)
+                j == jBox || j == jCirc || j == jPoly || j == jSph || (feet[i, walls[j].axis] = walls[j].coord)
+            end
+            if jSph > 0
+                # A half sphere on a plane in 3-D: the foot is the point of the circle where the sphere meets the plane.
+                # It lies in the plane, on the line from the axis of the sphere through the vertex.
+                ws = walls[jSph]
+                jPl = first(j for j in js if j != jSph)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a sphere and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                hGap = walls[jPl].coord - ws.center[aN]
+                abs(hGap) < ws.radius || error("boundary_layers: the layer tops of a sphere and of a plane meet at a vertex, and the sphere does not reach the plane.")
+                lat = 0.0
+                for a in 1:3
+                    a == aN || (lat += (pts[i, a] - ws.center[a])^2)
+                end
+                lat = sqrt(lat)
+                lat > 0 || error("boundary_layers: a vertex on the axis of a sphere has the layer tops of the sphere and of a plane.")
+                sc = sqrt(ws.radius^2 - hGap^2) / lat
+                for a in 1:3
+                    feet[i, a] = a == aN ? walls[jPl].coord : ws.center[a] + (pts[i, a] - ws.center[a]) * sc
+                end
             end
             if jPoly > 0
                 # A polygon on a plane: the foot is the corner of the polygon on the plane that is nearest to the vertex.
@@ -11367,6 +11446,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     end
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
+    obsOffR = zeros(Float64, nObs)
     obsCx = zeros(Float64, nObs); obsCy = zeros(Float64, nObs); obsCz = zeros(Float64, nObs)
     obsHx = zeros(Float64, nObs); obsHy = zeros(Float64, nObs); obsHz = zeros(Float64, nObs)
     for (i, obs) in enumerate(red.obstacles)
@@ -11374,6 +11454,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         if obs["shape"] == "sphere"
             obsKind[i] = 1
             obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]; obsHz[i] = obs["radius"]
+            obsOffR[i] = Float64(get(obs, "wall_offset", 0.0))
         elseif obs["shape"] == "cylinder"
             cdR = _cylinder_data3(obs, i - 1)
             obsKind[i] = 3
@@ -11391,7 +11472,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR)
     nR = size(ptsR0, 1)
     ptsR = zeros(Float64, nR, 3)
     for a in 1:3

@@ -4983,8 +4983,24 @@ let
     check("wall3 face layers: a face with layers and a cylinder without layers is an error", eF1 !== nothing && occursin("needs layers of the same thickness", eF1))
     eF2 = wallErr3("e_two_rec", cyl3("[1.5, 1.0, 0.3]", 0.3, 0.6, "z") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n")
     check("wall3 face layers: layers of different thickness on the face and on the cylinder are an error", eF2 !== nothing && occursin("same thickness", eF2))
-    eF3 = wallErr3("e_half_sph", sph3("[1.5, 1.0, 0.0]", 0.4) * "boundary_layers:\n  - walls: [5, 100]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n")
-    check("wall3 face layers: a half sphere on a face with layers is an error", eF3 !== nothing && occursin("half sphere stands on it", eF3))
+    eF3 = wallErr3("e_half_sph", sph3("[1.5, 1.0, 0.0]", 0.4) * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 face layers: a face with layers and a half sphere without layers is an error", eF3 !== nothing && occursin("needs layers of the same thickness", eF3))
+    # A half sphere on a face with layers. The reduced body is a cap with its center outside the reduced face.
+    exS = 2.0 / 3.0 * pi * 0.4^3
+    rSF = runWall3("blf_sph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]"))
+    check("wall3 face layers: a half sphere on the floor, the body takes between 95 and 100 percent of its volume", 0.95 * exS < 9.0 - rSF.volume <= exS)
+    check("wall3 face layers: a half sphere on the floor, every cell has a positive volume and the boundary is closed", rSF.minVol > 0 && rSF.over2 == 0 && rSF.nFaces == rSF.nBnd)
+    check("wall3 face layers: a half sphere on the floor, every face has a marker", rSF.allMarked && rSF.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+    check("wall3 face layers: a half sphere on the floor, the vertices of the floor lie on z = 0", all(abs(rSF.pts[3, i]) < 1e-12 for i in eachindex(rSF.ptMk) if rSF.ptMk[i] == 5 && rSF.pts[1, i] > 0 && rSF.pts[1, i] < 3 && rSF.pts[2, i] > 0 && rSF.pts[2, i] < 2))
+    sphV = [i for i in eachindex(rSF.ptMk) if rSF.ptMk[i] == 100]
+    check("wall3 face layers: a half sphere on the floor, the vertices of the body lie on the sphere", !isempty(sphV) && all(abs(sqrt((rSF.pts[1, i] - 1.5)^2 + (rSF.pts[2, i] - 1.0)^2 + rSF.pts[3, i]^2) - 0.4) < 1e-9 for i in sphV))
+    check("wall3 face layers: a half sphere on the floor, the layers reach the height 0.1197 and the radius 0.4 + 0.1197 on the top", any(abs.(rSF.pts[3, :] .- 0.1197) .< 1e-9) && any(abs.(rSF.pts[3, :] .- 0.5197) .< 1e-9))
+    sphDev(r) = maximum(abs(sqrt((r.pts[1, i] - 1.5)^2 + (r.pts[2, i] - 1.0)^2 + r.pts[3, i]^2) - 0.4) for i in eachindex(r.ptMk) if r.ptMk[i] == 100)
+    rSP1 = runWall3("blf_sph_hp", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("projected"), out = "blf_sph_hp_L1")
+    rSF1 = runWall3("blf_sph_hf", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("frozen"), out = "blf_sph_hf_L1")
+    check("wall3 face layers: a half sphere, hierarchy level 1 with projected, the vertices of the body lie on the sphere", sphDev(rSP1) < 1e-9)
+    check("wall3 face layers: a half sphere, hierarchy level 1 with frozen, the vertices of the body leave the sphere", sphDev(rSF1) > 1e-3)
+    check("wall3 face layers: a half sphere, hierarchy level 1, positive volumes and a closed boundary", rSP1.minVol > 0 && rSF1.minVol > 0 && rSP1.over2 == 0 && rSP1.nFaces == rSP1.nBnd && rSP1.allMarked)
 
 end
 
