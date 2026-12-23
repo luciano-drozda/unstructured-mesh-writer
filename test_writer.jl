@@ -4746,8 +4746,91 @@ let
     check("wall: a body on a periodic side is an error", e6 !== nothing && occursin("periodic", e6))
     e7 = wallErr("e_near", "  - shape: rectangle\n    center: [0.52, 0.4]\n    half_extents: [0.5, 0.4]\n")
     check("wall: a body too close to a corner is an error", e7 !== nothing && occursin("too close to a corner", e7))
-    e8 = wallErr("e_step", "  - shape: rectangle\n    center: [4.0, 0.4]\n    half_extents: [0.5, 0.4]\n"; extra = "step:\n  length: 1.0\n  height: 0.5\n")
-    check("wall: a body on a wall in a box with a step is an error", e8 !== nothing && occursin("step", e8))
+    # A box with a step: the step floor is the wall 5 and the step face is the wall 6.
+    stepY = "step:\n  length: 2.0\n  height: 1.0\n"
+    disk(x, y, r) = "  - shape: circle\n    center: [$x, $y]\n    radius: $r\n"
+    box2(x, y, a, b) = "  - shape: rectangle\n    center: [$x, $y]\n    half_extents: [$a, $b]\n"
+    poly(p) = "  - shape: polygon\n    points: $p\n"
+    full = 16.0
+    # The points of the walls 5 and 6 lie on the step floor y = 1 and on the step face x = 2.
+    function onStepWalls(name, pm)
+        pts = HDF5.h5open(f -> HDF5.read(f["points"]), joinpath(wallDir, name * ".h5"), "r")
+        i5 = [i for i in eachindex(pm) if pm[i] == 5]
+        i6 = [i for i in eachindex(pm) if pm[i] == 6]
+        return !isempty(i5) && !isempty(i6) && all(i -> abs(pts[2, i] - 1.0) < 1e-12 && pts[1, i] < 2.0 + 1e-12, i5) &&
+               all(i -> abs(pts[1, i] - 2.0) < 1e-12 && pts[2, i] < 1.0 + 1e-12, i6)
+    end
+    stepCases = (("floor_disk", disk(0.9, 1.0, 0.4), full - 0.08pi, 5, 1e-3),
+                 ("face_disk", disk(2.0, 0.5, 0.3), full - 0.045pi, 6, 1e-3),
+                 ("floor_rect", box2(1.0, 1.25, 0.4, 0.25), full - 0.4, 5, 1e-12),
+                 ("face_rect", box2(2.2, 0.5, 0.2, 0.2), full - 0.16, 6, 1e-12),
+                 ("floor_poly", poly("[[0.4,1.0],[1.4,1.0],[0.9,1.5]]"), full - 0.25, 5, 1e-12),
+                 ("face_poly", poly("[[2.0,0.2],[2.5,0.4],[2.0,0.8]]"), full - 0.15, 6, 1e-12))
+    for (name, body, area, side, rtol) in stepCases
+        r = runWall("step_" * name, body; extra = stepY)
+        check("wall: step, $name, the area and the number of the wall", abs(r.area - area) < rtol * area && r.obs["wall"] == side)
+        check("wall: step, $name, the boundary is closed, marked and the cells are positive", r.closed && r.allMarked && r.minVol > 0 && r.minAngle >= 20.0)
+        check("wall: step, $name, the points of the step walls stay on them", onStepWalls("step_" * name, r.ptMk))
+    end
+    # One body on each of the six walls.
+    six = disk(0.9, 1.0, 0.4) * disk(2.0, 0.5, 0.25) * box2(4.0, 0.2, 0.3, 0.2) * disk(6.0, 1.5, 0.4) * box2(3.0, 2.8, 0.3, 0.2) * box2(0.2, 2.0, 0.2, 0.3)
+    r6 = runWall("step_six", six; extra = stepY)
+    check("wall: step, one body on each of the six walls", r6.closed && r6.allMarked && r6.minVol > 0 && all(m -> count(==(m), r6.edgeMk) > 0, vcat(1:6, 10:15)))
+    exact6 = full - 0.5pi * (0.16 + 0.0625 + 0.16) - 3 * 0.24
+    check("wall: step, six bodies, the area is within 0.1 percent of the exact area", abs(r6.area - exact6) < 1e-3 * exact6)
+    walls6 = HDF5.h5open(joinpath(wallDir, "step_six.h5"), "r") do f
+        [HDF5.read_attribute(f["obstacles/obstacle_$k"], "wall") for k in 0:5]
+    end
+    check("wall: step, six bodies, the records have the numbers of the walls", walls6 == [5, 6, 1, 2, 3, 4])
+    # Bodies that do not fit on one face of the step.
+    for (name, body, word) in (("floor_past", disk(1.8, 1.0, 0.4), "edge of the step"), ("floor_near", disk(1.56, 1.0, 0.4), "too close to a corner"),
+                               ("face_past", disk(2.0, 0.8, 0.3), "edge of the step"), ("face_near", box2(2.2, 0.77, 0.2, 0.2), "too close to a corner"),
+                               ("face_bottom", box2(2.2, 0.2, 0.2, 0.2), "more than one side"), ("floor_inlet", box2(0.3, 1.2, 0.3, 0.2), "more than one side"),
+                               ("over_edge", box2(2.0, 1.1, 0.3, 0.1), "overlaps or touches the step"),
+                               ("two_floor", disk(0.6, 1.0, 0.3) * disk(1.23, 1.0, 0.3), "two bodies on the step floor"))
+        e = wallErr("e_step_" * name, body; extra = stepY)
+        check("wall: step, the error for $name", e !== nothing && occursin(word, e))
+    end
+    # Layers on the bodies of the step walls.
+    bl(w...) = "boundary_layers:\n  - walls: [$(join(w, ", "))]\n    first_height: 0.01\n    growth: 1.3\n    layers: 5\n"
+    layerCases = (("floor_disk", disk(0.9, 1.0, 0.4), bl(5, 6, 10), full - 0.08pi, 1e-3),
+                  ("face_disk", disk(2.0, 0.5, 0.25), bl(5, 6, 10), full - 0.03125pi, 1e-3),
+                  ("floor_rect", box2(1.0, 1.25, 0.4, 0.25), bl(5, 6, 10), full - 0.4, 1e-9),
+                  ("face_rect", box2(2.2, 0.5, 0.2, 0.2), bl(5, 6, 10), full - 0.16, 1e-9),
+                  ("face_rect_nobody", box2(2.2, 0.5, 0.2, 0.2), bl(5, 6), full - 0.16, 1e-9),
+                  ("floor_body_only", disk(0.9, 1.0, 0.4), bl(10), full - 0.08pi, 1e-3),
+                  ("floor_poly", poly("[[0.4,1.0],[1.4,1.0],[1.2,1.4],[0.6,1.4]]"), bl(5, 6, 10), full - 0.32, 1e-9),
+                  ("face_poly", poly("[[2.0,0.25],[2.4,0.35],[2.4,0.65],[2.0,0.75]]"), bl(5, 6, 10), full - 0.16, 1e-9))
+    for (name, body, lay, area, rtol) in layerCases
+        r = runWall("step_L_" * name, body; extra = stepY * lay)
+        check("wall: step with layers, $name, the area", abs(r.area - area) < rtol * area)
+        check("wall: step with layers, $name, the boundary is closed, marked and the cells are positive", r.closed && r.allMarked && r.minVol > 0)
+        check("wall: step with layers, $name, the points of the step walls stay on them", onStepWalls("step_L_" * name, r.ptMk))
+    end
+    for (name, body, lay, word) in (("no_body_layers", disk(0.9, 1.0, 0.4), bl(5, 6), "needs layers of the same thickness"),
+                                    ("one_face", disk(0.9, 1.0, 0.4), bl(5, 10), "same record"),
+                                    ("past_edge", disk(1.7, 1.0, 0.4), bl(5, 6, 10), "edge of the step"))
+        e = wallErr("e_step_L_" * name, body; extra = stepY * lay)
+        check("wall: step with layers, the error for $name", e !== nothing && occursin(word, e))
+    end
+    # A hierarchy: the refined points of the half disks reach the circles, and the step walls stay straight.
+    ySh = joinpath(wallDir, "h_step.yaml")
+    write(ySh, hdr((6.0, 3.0)) * stepY * "boundary_layers:\n  - walls: [5, 6, 10, 11]\n    first_height: 0.005\n    growth: 1.2\n    layers: 5\n" *
+               "obstacles:\n" * disk(0.9, 1.0, 0.4) * disk(2.0, 0.5, 0.25) * "mesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\nhierarchy:\n  levels: 2\n  boundary: projected\n")
+    redirect_stdout(devnull) do
+        genmain(ySh)
+    end
+    HDF5.h5open(joinpath(wallDir, "h_step_L1.h5"), "r") do f
+        pts = HDF5.read(f["points"]); pm = HDF5.read(f["boundary/point_markers"])
+        dev(mk, x, y, r) = maximum(abs(hypot(pts[1, i] - x, pts[2, i] - y) - r) for i in eachindex(pm) if pm[i] == mk)
+        check("wall: step, hierarchy projected, the points of the half disks are on the circles", dev(10, 0.9, 1.0, 0.4) < 1e-12 && dev(11, 2.0, 0.5, 0.25) < 1e-12)
+        check("wall: step, hierarchy projected, the points of the step walls stay on them",
+              all(abs(pts[2, i] - 1.0) < 1e-12 for i in eachindex(pm) if pm[i] == 5) && all(abs(pts[1, i] - 2.0) < 1e-12 for i in eachindex(pm) if pm[i] == 6))
+    end
+    st = (length = 2.0, height = 1.0)
+    check("wall: the contact finder gives the step floor and the step face",
+          W._wall_contacts2(Dict("shape" => "circle", "center" => [0.9, 1.0], "radius" => 0.4), 0, 0.1, (6.0, 3.0), st) == [5] &&
+          W._wall_contacts2(Dict("shape" => "rectangle", "center" => [2.2, 0.5], "half_extents" => [0.2, 0.2]), 0, 0.1, (6.0, 3.0), st) == [6])
     # Kernel level: the contact finder and the ring builder.
     check("wall: the contact finder gives the side of a flush rectangle", W._wall_contacts2(Dict("shape" => "rectangle", "center" => [2.0, 0.4], "half_extents" => [0.5, 0.4]), 0, 0.1, (6.0, 3.0)) == [1])
     check("wall: the contact finder gives nothing for a body inside the box", isempty(W._wall_contacts2(Dict("shape" => "circle", "center" => [2.0, 1.0], "radius" => 0.5), 0, 0.1, (6.0, 3.0))))

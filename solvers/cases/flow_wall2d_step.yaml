@@ -1,0 +1,31 @@
+mesh_type: triangle
+box_length: [6.0, 3.0]
+periodic: [false, false]
+step:
+  length: 2.0
+  height: 1.0
+obstacles:
+  - shape: circle
+    center: [0.9, 1.0]
+    radius: 0.4
+  - shape: rectangle
+    center: [2.2, 0.5]
+    half_extents: [0.2, 0.2]
+  - shape: circle
+    center: [3.8, 0.0]
+    radius: 0.3
+boundary_layers:
+  - walls: [1, 5, 6, 10, 11, 12]
+    first_height: 0.004
+    growth: 1.25
+    layers: 4
+  - walls: [3]
+    first_height: 0.01
+    growth: 1.25
+    layers: 4
+mesh_options:
+  mesh_size: 0.2
+  mesh_size_obstacle: 0.06
+hierarchy:
+  levels: 3
+  boundary: projected

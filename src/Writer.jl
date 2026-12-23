@@ -5065,10 +5065,11 @@ end
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
 # Return the box side that a 2-D body touches, or 0 for a body with no contact. The sides are
-# 1 bottom, 2 right, 3 top and 4 left. A body may touch one side only. A circle touches a side
-# when its center lies on the side. It is then a half disk. Every other shape touches a side
-# when its bounding box reaches the side. The function returns the sides in a Vector.
-function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple)
+# 1 bottom, 2 right, 3 top and 4 left. With a step, 5 is the step floor and 6 is the step face.
+# A body may touch one side only. A circle touches a side when its center lies on the side. It
+# is then a half disk. Every other shape touches a side when its bounding box reaches the side.
+# The function returns the sides in a Vector.
+function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple, step = nothing)
     shape = get(obs, "shape", nothing)
     tol = 1.0e-9 * max(box[1], box[2])
     sides = Int[]
@@ -5080,6 +5081,11 @@ function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple)
         for d in 1:2
             abs(c[d] + off) <= tol && push!(sides, d == 1 ? 4 : 1)
             abs(c[d] - box[d] - off) <= tol && push!(sides, d == 1 ? 2 : 3)
+        end
+        # The floor and the face of the step end at the edge of the step.
+        if step !== nothing
+            abs(c[2] + off - step.height) <= tol && c[1] < step.length && push!(sides, 5)
+            abs(c[1] + off - step.length) <= tol && c[2] < step.height && push!(sides, 6)
         end
         return sides
     end
@@ -5097,8 +5103,26 @@ function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple)
         abs(lo[d]) <= tol && push!(sides, d == 1 ? 4 : 1)
         abs(hi[d] - box[d]) <= tol && push!(sides, d == 1 ? 2 : 3)
     end
+    if step !== nothing
+        abs(lo[2] - step.height) <= tol && 0.5 * (lo[1] + hi[1]) < step.length && push!(sides, 5)
+        abs(lo[1] - step.length) <= tol && 0.5 * (lo[2] + hi[2]) < step.height && push!(sides, 6)
+    end
     return sides
 end
+
+# The walls 1 to 6 of a 2-D domain. Return the axis normal to the wall, whether the domain lies on
+# the high side of the wall, and the coordinate of the wall. Without a step, sL and sH are 0.
+_wall_axis2(side::Int) = side == 1 || side == 3 || side == 5 ? 2 : 1
+_wall_low2(side::Int) = !(side == 2 || side == 3)
+function _wall_coord2(side::Int, Lx::Float64, Ly::Float64, sL::Float64, sH::Float64)
+    side == 2 && return Lx
+    side == 3 && return Ly
+    side == 5 && return sH
+    side == 6 && return sL
+    return 0.0
+end
+_wall_name2(side::Int) = side == 5 ? "the step floor (5)" : side == 6 ? "the step face (6)" : "the box side $side"
+
 
 # Check the bodies of a 2-D mesh. Return a Vector with the box side that each body touches (0 for
 # none). per tells which box directions are periodic.
@@ -5135,26 +5159,26 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             half = Float64.(he)
         end
         end
-        sides = _wall_contacts2(obs, idx, hObs, box)
+        sides = _wall_contacts2(obs, idx, hObs, box, step)
         length(sides) > 1 && error("obstacle $idx: touches more than one side of the box (sides $(join(sides, ", "))). A body may touch one side only")
         if length(sides) == 1
             side = sides[1]
-            step === nothing || error("obstacle $idx: a body on a wall does not work in a box with a step yet")
-            (side in (1, 3) ? per[2] : per[1]) && error("obstacle $idx: touches the box side $side, which is periodic")
+            per[_wall_axis2(side)] && error("obstacle $idx: touches the box side $side, which is periodic")
             touch[i] = side
             # The box side cuts the body. A circle becomes a half disk. Use the bounding box of the part in the box.
-            dW = side in (1, 3) ? 2 : 1
+            dW = _wall_axis2(side)
             if shape == "circle"
                 # A circle with its center outside the side (wall_offset) is a cap. Its height is r - offset.
                 off = Float64(get(obs, "wall_offset", 0.0))
                 off < half[dW] || error("obstacle $idx: the circle does not reach into the box")
                 half[3 - dW] = sqrt(half[3 - dW]^2 - off^2)
                 half[dW] = 0.5 * (half[dW] - off)
-                c[dW] = side in (1, 4) ? half[dW] : box[dW] - half[dW]
+                wc = _wall_coord2(side, box[1], box[2], step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+                c[dW] = _wall_low2(side) ? wc + half[dW] : wc - half[dW]
             end
         end
         # The axis of the contact: the body ends on the side, which is allowed.
-        dContact = touch[i] == 0 ? 0 : (touch[i] in (1, 3) ? 2 : 1)
+        dContact = touch[i] == 0 ? 0 : _wall_axis2(touch[i])
         for d in 1:2
             d == dContact && continue
             if c[d] - half[d] <= 0 || c[d] + half[d] >= box[d]
@@ -5165,11 +5189,16 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
         end
         if touch[i] != 0
             # A body on a wall must not cross the wall. The other end must stay inside the box.
-            dW = touch[i] in (1, 3) ? 2 : 1
+            dW = _wall_axis2(touch[i])
             tol = 1.0e-9 * max(box[1], box[2])
             (c[dW] - half[dW] < -tol || c[dW] + half[dW] > box[dW] + tol) && error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dW])")
-            far = touch[i] in (1, 4) ? c[dW] + half[dW] : box[dW] - (c[dW] - half[dW])
+            far = _wall_low2(touch[i]) ? c[dW] + half[dW] : box[dW] - (c[dW] - half[dW])
             far >= box[dW] && error("obstacle $idx: the body reaches the opposite side of the box")
+            # A body on the floor or on the face of the step must not reach past the edge of the step.
+            if touch[i] >= 5
+                reach = touch[i] == 5 ? c[1] + half[1] - step.length : c[2] + half[2] - step.height
+                reach < 0 || error("obstacle $idx: the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+            end
         end
         push!(lo, c .- half)
         push!(hi, c .+ half)
@@ -5186,6 +5215,8 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
     # The step block [0, length] x [0, height] is one more bounding box.
     if step !== nothing
         for i in 1:n
+            # A body on a face of the step touches it. The check above keeps it on the face.
+            touch[i] >= 5 && continue
             separation = max(lo[i][1] - step.length, lo[i][2] - step.height)
             if separation <= 0
                 error("obstacle $(i-1): the bounding box overlaps or touches the step")
@@ -5239,29 +5270,27 @@ end
 # boundary of the domain then runs along the side, up the body, over it, and down to the
 # side again. The body is open to the outside, so the flood fill reaches its inside.
 
-# Return true when the point lies on the box side. The sides are 1 bottom, 2 right, 3 top and 4 left.
-function _on_wall2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, tol::Float64)
-    side == 1 && return abs(y) <= tol
-    side == 2 && return abs(x - Lx) <= tol
-    side == 3 && return abs(y - Ly) <= tol
-    return abs(x) <= tol
+# Return true when the point lies on the line of the wall. The walls are the box sides 1 to 4, the
+# step floor 5 and the step face 6. The step has the length sL and the height sH.
+function _on_wall2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, tol::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0)
+    return abs((_wall_axis2(side) == 1 ? x : y) - _wall_coord2(side, Lx, Ly, sL, sH)) <= tol
 end
 
-# Return the position of a point along the side, in the direction of the box ring. The ring runs
-# along the sides 1, 2, 3 and 4 with the domain on its left.
-function _wall_u2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64)
+# Return the position of a point along the wall, in the direction of the box ring. The ring runs
+# along the walls 1 to 4, or 1 to 6 with a step, with the domain on its left.
+function _wall_u2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, sH::Float64 = 0.0)
     side == 1 && return x
     side == 2 && return y
     side == 3 && return Lx - x
+    side == 5 && return x
+    side == 6 && return sH - y
     return Ly - y
 end
 
-# Return the point moved exactly onto the box side.
-function _wall_snap2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64)
-    side == 1 && return (x, 0.0)
-    side == 2 && return (Lx, y)
-    side == 3 && return (x, Ly)
-    return (0.0, y)
+# Return the point moved exactly onto the wall.
+function _wall_snap2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0)
+    w = _wall_coord2(side, Lx, Ly, sL, sH)
+    return _wall_axis2(side) == 1 ? (w, y) : (x, w)
 end
 
 # Return the angle of the domain at the vertex pv. The domain lies on the left when one goes from pa
@@ -5279,15 +5308,16 @@ end
 # Return the chain of a body that has a flat footprint on the box side. The loop (lx, ly) is the
 # closed outline of the body, and the first point is not repeated. The chain starts at the end of
 # the footprint with the lower position along the side and ends at the other end.
-function _loop_chain2(lx::Vector{Float64}, ly::Vector{Float64}, side::Int, Lx::Float64, Ly::Float64, tol::Float64, idx::Int)
+function _loop_chain2(lx::Vector{Float64}, ly::Vector{Float64}, side::Int, Lx::Float64, Ly::Float64, tol::Float64, idx::Int,
+                      sL::Float64 = 0.0, sH::Float64 = 0.0)
     n = length(lx)
-    on = [_on_wall2(side, lx[i], ly[i], Lx, Ly, tol) for i in 1:n]
+    on = [_on_wall2(side, lx[i], ly[i], Lx, Ly, tol, sL, sH) for i in 1:n]
     cnt = count(on)
-    (cnt >= 2 && cnt < n) || error("obstacle $idx: touches the box side $side at a point. The body needs a flat edge on the side")
+    (cnt >= 2 && cnt < n) || error("obstacle $idx: touches $(_wall_name2(side)) at a point. The body needs a flat edge on the side")
     prev(i) = i == 1 ? n : i - 1
     nxt(i) = i == n ? 1 : i + 1
     starts = [i for i in 1:n if on[i] && !on[prev(i)]]
-    length(starts) == 1 || error("obstacle $idx: the points on the box side $side are not one edge")
+    length(starts) == 1 || error("obstacle $idx: the points on $(_wall_name2(side)) are not one edge")
     s0 = starts[1]
     e0 = s0
     while on[nxt(e0)]
@@ -5298,59 +5328,72 @@ function _loop_chain2(lx::Vector{Float64}, ly::Vector{Float64}, side::Int, Lx::F
     i = e0
     while true
         x, y = lx[i], ly[i]
-        on[i] && ((x, y) = _wall_snap2(side, x, y, Lx, Ly))
+        on[i] && ((x, y) = _wall_snap2(side, x, y, Lx, Ly, sL, sH))
         push!(cx, x); push!(cy, y)
         i == s0 && break
         i = nxt(i)
     end
-    u1 = _wall_u2(side, cx[1], cy[1], Lx, Ly)
-    u2 = _wall_u2(side, cx[end], cy[end], Lx, Ly)
-    u1 == u2 && error("obstacle $idx: the footprint on the box side $side has no length")
+    u1 = _wall_u2(side, cx[1], cy[1], Lx, Ly, sH)
+    u2 = _wall_u2(side, cx[end], cy[end], Lx, Ly, sH)
+    u1 == u2 && error("obstacle $idx: the footprint on $(_wall_name2(side)) has no length")
     u1 > u2 && (reverse!(cx); reverse!(cy))
     return cx, cy
 end
 
 # Return the half disk of a circle with its center on the box side, as a chain. The chain starts
 # at the end of the footprint with the lower position. m is the number of pieces.
-function _half_disk_chain2(cx::Float64, cy::Float64, r::Float64, m::Int, side::Int, Lx::Float64, Ly::Float64)
-    tdir = side == 1 ? (1.0, 0.0) : side == 2 ? (0.0, 1.0) : side == 3 ? (-1.0, 0.0) : (0.0, -1.0)
-    ndir = side == 1 ? (0.0, 1.0) : side == 2 ? (-1.0, 0.0) : side == 3 ? (0.0, -1.0) : (1.0, 0.0)
+function _half_disk_chain2(cx::Float64, cy::Float64, r::Float64, m::Int, side::Int, Lx::Float64, Ly::Float64,
+                           sL::Float64 = 0.0, sH::Float64 = 0.0)
+    # The step floor runs like the bottom side. The step face runs like the left side.
+    like = side == 5 ? 1 : side == 6 ? 4 : side
+    tdir = like == 1 ? (1.0, 0.0) : like == 2 ? (0.0, 1.0) : like == 3 ? (-1.0, 0.0) : (0.0, -1.0)
+    ndir = like == 1 ? (0.0, 1.0) : like == 2 ? (-1.0, 0.0) : like == 3 ? (0.0, -1.0) : (1.0, 0.0)
     xs = zeros(Float64, m + 1); ys = zeros(Float64, m + 1)
     # The center may lie outside the side (a cap, in a domain with boundary layers). Then the arc starts at phi0.
-    off = side == 1 ? -cy : side == 2 ? cx - Lx : side == 3 ? cy - Ly : -cx
+    wc = _wall_coord2(side, Lx, Ly, sL, sH)
+    cn = _wall_axis2(side) == 1 ? cx : cy
+    off = _wall_low2(side) ? wc - cn : cn - wc
     phi0 = off > 1.0e-9 * max(Lx, Ly) ? asin(min(1.0, off / r)) : 0.0
     for i in 0:m
         phi = phi0 + (pi - 2.0 * phi0) * i / m
         x = cx - r * cos(phi) * tdir[1] + r * sin(phi) * ndir[1]
         y = cy - r * cos(phi) * tdir[2] + r * sin(phi) * ndir[2]
-        (i == 0 || i == m) && ((x, y) = _wall_snap2(side, x, y, Lx, Ly))
+        (i == 0 || i == m) && ((x, y) = _wall_snap2(side, x, y, Lx, Ly, sL, sH))
         xs[i + 1] = x; ys[i + 1] = y
     end
     return xs, ys
 end
 
 # Build the box ring with the bodies on the walls. The arrays bx and by hold the plain ring.
-# The plain ring is in their first 2 nx + 2 ny entries. Return the new ring as a cycle of vertices.
+# The plain ring is in their first sum(counts) entries. counts has the number of segments of each
+# wall: 4 walls, or 6 with a step of length sL and height sH. Return the new ring as a cycle of vertices.
 # Each vertex has the data of the segment that leaves it. These data are the axis, the curve
 # number, and the box side (0 for a body). The list apex has the vertices with an acute corner.
 function _wall_ring2(Lx::Float64, Ly::Float64, nx::Int, ny::Int, bx::Vector{Float64}, by::Vector{Float64},
                      obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64},
                      obsHx::Vector{Float64}, obsHy::Vector{Float64}, mxs::Vector{Int}, mys::Vector{Int},
                      polyStart::Vector{Int}, polyX::Vector{Float64}, polyY::Vector{Float64},
-                     touch::Vector{Int}, hObs::Float64)
-    nBox = 2 * nx + 2 * ny
+                     touch::Vector{Int}, hObs::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0,
+                     counts::Vector{Int} = [nx, ny, nx, ny])
+    nBox = sum(counts)
+    nSides = length(counts)
     tol = 1.0e-9 * max(Lx, Ly)
     g = 0.5 * hObs
-    bodies = [NamedTuple[] for _ in 1:4]
+    # The positions along each wall where it starts and ends. With a step, the bottom side starts at the step.
+    uStart = [sL, 0.0, 0.0, 0.0, 0.0, 0.0]
+    uEnd = [Lx, Ly, Lx, Ly - sH, sL, sH]
+    bodies = [NamedTuple[] for _ in 1:nSides]
     for k in eachindex(touch)
         side = touch[k]
         side == 0 && continue
         local xs, ys, curve
         if obsKind[k] == 1
-            offK = side == 1 ? -obsCy[k] : side == 2 ? obsCx[k] - Lx : side == 3 ? obsCy[k] - Ly : -obsCx[k]
+            wc = _wall_coord2(side, Lx, Ly, sL, sH)
+            cn = _wall_axis2(side) == 1 ? obsCx[k] : obsCy[k]
+            offK = _wall_low2(side) ? wc - cn : cn - wc
             phiK = offK > tol ? asin(min(1.0, offK / obsHx[k])) : 0.0
             m = max(4, ceil(Int, (pi - 2.0 * phiK) * obsHx[k] / hObs))
-            xs, ys = _half_disk_chain2(obsCx[k], obsCy[k], obsHx[k], m, side, Lx, Ly)
+            xs, ys = _half_disk_chain2(obsCx[k], obsCy[k], obsHx[k], m, side, Lx, Ly, sL, sH)
             curve = k
         else
             if obsKind[k] == 3
@@ -5362,26 +5405,27 @@ function _wall_ring2(Lx::Float64, Ly::Float64, nx::Int, ny::Int, bx::Vector{Floa
                 lx = zeros(Float64, n); ly = zeros(Float64, n)
                 rectangle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], obsHy[k], mxs[k], mys[k], 0, lx, ly)
             end
-            xs, ys = _loop_chain2(lx, ly, side, Lx, Ly, tol, k - 1)
+            xs, ys = _loop_chain2(lx, ly, side, Lx, Ly, tol, k - 1, sL, sH)
             curve = 0
         end
-        uF = _wall_u2(side, xs[1], ys[1], Lx, Ly)
-        uL = _wall_u2(side, xs[end], ys[end], Lx, Ly)
-        len = side in (1, 3) ? Lx : Ly
-        (uF >= g && len - uL >= g) || error("obstacle $(k - 1): the body is too close to a corner of the box. The distance must be at least half of mesh_size_obstacle")
+        uF = _wall_u2(side, xs[1], ys[1], Lx, Ly, sH)
+        uL = _wall_u2(side, xs[end], ys[end], Lx, Ly, sH)
+        (uF - uStart[side] >= g && uEnd[side] - uL >= g) ||
+            error("obstacle $(k - 1): the body is too close to a corner of the box$(sL > 0 ? " or of the step" : ""). The distance must be at least half of mesh_size_obstacle")
         push!(bodies[side], (uF = uF, uL = uL, xs = xs, ys = ys, curve = curve))
     end
-    for side in 1:4
+    for side in 1:nSides
         sort!(bodies[side], by = b -> b.uF)
         for i in 2:length(bodies[side])
-            bodies[side][i].uF - bodies[side][i - 1].uL >= g || error("two bodies on the box side $side are closer than half of mesh_size_obstacle")
+            bodies[side][i].uF - bodies[side][i - 1].uL >= g || error("two bodies on $(_wall_name2(side)) are closer than half of mesh_size_obstacle")
         end
     end
-    startOf = (1, nx + 1, nx + ny + 1, 2 * nx + ny + 1)
-    endOf = (nx, nx + ny, 2 * nx + ny, nBox)
+    endOf = cumsum(counts)
+    startOf = endOf .- counts .+ 1
     cx = Float64[]; cy = Float64[]
     axisOf = Int[]; curveOf = Int[]; sideOf = Int[]; tagOf = Int[]
-    emitRing(x, y, side) = (push!(cx, x); push!(cy, y); push!(axisOf, side in (1, 3) ? 1 : 2); push!(curveOf, 0); push!(sideOf, side); push!(tagOf, 0))
+    # The axis of a segment is the axis along which it runs.
+    emitRing(x, y, side) = (push!(cx, x); push!(cy, y); push!(axisOf, 3 - _wall_axis2(side)); push!(curveOf, 0); push!(sideOf, side); push!(tagOf, 0))
     function emitChain(b, side)
         m = length(b.xs)
         for j in 1:m
@@ -5389,18 +5433,18 @@ function _wall_ring2(Lx::Float64, Ly::Float64, nx::Int, ny::Int, bx::Vector{Floa
             if j < m
                 push!(axisOf, 0); push!(curveOf, b.curve); push!(sideOf, 0)
             else
-                push!(axisOf, side in (1, 3) ? 1 : 2); push!(curveOf, 0); push!(sideOf, side)
+                push!(axisOf, 3 - _wall_axis2(side)); push!(curveOf, 0); push!(sideOf, side)
             end
             push!(tagOf, b.curve > 0 ? 0 : ((j == 1 || j == m) ? 2 : 1))
         end
     end
-    for side in 1:4
+    for side in 1:nSides
         bi = 1
         nb = length(bodies[side])
         for k in startOf[side]:endOf[side]
             x = bx[k]; y = by[k]
             if k != startOf[side]
-                u = _wall_u2(side, x, y, Lx, Ly)
+                u = _wall_u2(side, x, y, Lx, Ly, sH)
                 while bi <= nb && u > bodies[side][bi].uF
                     emitChain(bodies[side][bi], side)
                     bi += 1
@@ -5504,9 +5548,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     # A body on a wall takes the place of a part of the box ring.
     wallRing = nothing
     if any(!=(0), touch)
-        hasStep && error("internal error: a body on a wall does not work with a step")
         wallRing = _wall_ring2(Lx, Ly, nx, ny, bx, by, obsKind, obsCx, obsCy, obsHx, obsHy, mxs, mys,
-                               polyStart, polyX, polyY, touch, hObsUsed)
+                               polyStart, polyX, polyY, touch, hObsUsed, hasStep ? stepL : 0.0, hasStep ? stepH : 0.0,
+                               hasStep ? [nsb, ny, nx, nsl, nsf, nsh] : [nx, ny, nx, ny])
         nBox = length(wallRing.x)
         for k in 1:nObs
             touch[k] != 0 && (nPer[k] = 0)
@@ -9809,16 +9853,19 @@ function _offset_outline2(px::Vector{Float64}, py::Vector{Float64}, T::Float64, 
     return kx, ky
 end
 
-# Cut the offset outline of a body on a wall at the wall. The sides are 1 bottom, 2 right, 3 top and 4
-# left. The part of the closed outline on the domain side of the wall stays. It starts and ends on the wall
+# Cut the offset outline of a body on a wall at the wall. The sides are 1 bottom, 2 right, 3 top, 4
+# left, 5 step floor and 6 step face. The part of the closed outline on the domain side of the wall stays. It starts and ends on the wall
 # at the exact wall coordinate. The result is an open chain. The function stops with an error when the
 # outline does not cross the wall in 2 points.
 function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vector{Float64}, oy::Vector{Float64}, T::Float64,
-                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0)
+                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0, sL::Float64 = 0.0, sH::Float64 = 0.0)
     n = length(px)
     tol = 1.0e-9 * max(Lx, Ly)
     # The height above the wall, in the domain.
-    hOf(x, y) = side == 1 ? y : side == 2 ? Lx - x : side == 3 ? Ly - y : x
+    aW = _wall_axis2(side)
+    wc = _wall_coord2(side, Lx, Ly, sL, sH)
+    sgn = _wall_low2(side) ? 1.0 : -1.0
+    hOf(x, y) = sgn * ((aW == 1 ? x : y) - wc)
     # The cut is at the reduced side, which lies tW inside the box side when the side has layers.
     cutOf(x, y) = hOf(x, y) - tW
     qx = Float64[]; qy = Float64[]; qh = Float64[]
@@ -9851,7 +9898,7 @@ function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vecto
     for q in (1, length(cx))
         if tW > 0.0
             # The reduced side has layers. The end is where a straight offset edge meets the reduced side.
-            cx[q], cy[q] = side == 1 ? (cx[q], tW) : side == 2 ? (Lx - tW, cy[q]) : side == 3 ? (cx[q], Ly - tW) : (tW, cy[q])
+            cx[q], cy[q] = aW == 1 ? (wc + sgn * tW, cy[q]) : (cx[q], wc + sgn * tW)
             # The end must lie on a straight offset edge, at the distance T from the body. Else the layers of the side
             # and of the body overlap near a corner of the body, and the reduced domain would leave a gap.
             dEnd = Inf
@@ -9865,7 +9912,7 @@ function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vecto
                 error("obstacle $idx: the layers of the box side $side and of the body overlap near a corner of the body. The thickness $(round(T, sigdigits = 4)) is too large for the height of the body. Use thinner layers or a bigger body.")
             continue
         end
-        cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly)
+        cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly, sL, sH)
         # The end lies on the arc around a corner of the body on the wall. A chord of the arc cut it, so the end is
         # moved along the wall to the exact distance T from the corner. The column of the end then has the length T.
         kBest = 0
@@ -9877,7 +9924,7 @@ function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vecto
         end
         (kBest > 0 && abs(dBest - T) <= 0.1 * T) ||
             error("obstacle $idx: the body meets the box side $side at an acute angle or too far from a corner. Layers need an angle of 90 degrees or more.")
-        ex, ey = _wall_snap2(side, ox[kBest] + (cx[q] - ox[kBest]) * T / dBest, oy[kBest] + (cy[q] - oy[kBest]) * T / dBest, Lx, Ly)
+        ex, ey = _wall_snap2(side, ox[kBest] + (cx[q] - ox[kBest]) * T / dBest, oy[kBest] + (cy[q] - oy[kBest]) * T / dBest, Lx, Ly, sL, sH)
         cx[q] = ex; cy[q] = ey
     end
     return cx, cy
@@ -10055,6 +10102,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         axis, high = _side_axis_high(3, f)
         return high ? highT[axis] : lowT[axis]
     end
+    # The step, and the thickness of the layers of a wall that can carry a 2-D body.
+    sL2 = step === nothing ? 0.0 : Float64(step.length)
+    sH2 = step === nothing ? 0.0 : Float64(step.height)
+    function sideT2(s::Int)
+        s == 5 && return tFloor
+        s == 6 && return tFace
+        axis, high = _side_axis_high(2, s)
+        return high ? highT[axis] : lowT[axis]
+    end
     obsR = Dict{String,Any}[]
     for (i, obs) in enumerate(obstacles)
         # A body on the floor or on the face of the step must not reach past the edge of the step.
@@ -10068,16 +10124,23 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         end
         if dim == 2
             # A body on a wall keeps its place on the wall. The wall may have layers when the body is a rectangle.
-            sides = _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L))
+            sides = _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step)
             if !isempty(sides)
-                axisW, highW = _side_axis_high(2, sides[1])
-                tW = highW ? highT[axisW] : lowT[axisW]
+                tW = sideT2(sides[1])
+                wname = _wall_name2(sides[1])
+                # A body on the floor or on the face of the step must not reach past the edge of the step.
+                if sides[1] >= 5
+                    d = sides[1] == 5 ? 1 : 2
+                    top = obs["shape"] in _polygon_shapes_2d() ? maximum(_obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)[d]) :
+                          obs["center"][d] + (obs["shape"] == "circle" ? Float64(obs["radius"]) : Float64(obs["half_extents"][d]))
+                    top < (d == 1 ? sL2 : sH2) || error("obstacle $(i - 1): the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+                end
                 tW > 0 && !(obs["shape"] in ("rectangle", "circle", "polygon")) &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle or a polygon can do this yet.")
+                    error("obstacle $(i - 1): $wname has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle or a polygon can do this yet.")
                 tW > 0 && obs["shape"] in ("circle", "polygon") && tObs[i] == 0 &&
-                    error("obstacle $(i - 1): the box side $(sides[1]) has layers, so the $(obs["shape"] == "circle" ? "half disk" : "polygon") on it needs layers of the same thickness. Put both in one record.")
+                    error("obstacle $(i - 1): $wname has layers, so the $(obs["shape"] == "circle" ? "half disk" : "polygon") on it needs layers of the same thickness. Put both in one record.")
                 tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
-                    error("obstacle $(i - 1): the layers of the body and of the box side $(sides[1]) need the same thickness. Put both in one record.")
+                    error("obstacle $(i - 1): the layers of the body and of $wname need the same thickness. Put both in one record.")
                 tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) && !(obs["shape"] in _polygon_shapes_2d()) &&
                     error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle, a rectangle or a polygon.")
             end
@@ -10088,10 +10151,9 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             if tObs[i] > 0
                 trueX, trueY = px, py
                 px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
-                sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+                sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
                 if !isempty(sidesP)
-                    axisP, highP = _side_axis_high(2, sidesP[1])
-                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, highP ? highT[axisP] : lowT[axisP])
+                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, sideT2(sidesP[1]), sL2, sH2)
                 end
             end
             push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
@@ -10133,7 +10195,7 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             push!(obsR, rec)
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
-            sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+            sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
             if dim == 3 && obs["shape"] == "sphere"
                 # A half sphere on a face with layers: the reduced sphere is a cap. Its center is outside the reduced face.
                 for f3 in _wall_contacts3(obs, Tuple(L), step)
@@ -10144,21 +10206,22 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             end
             if !isempty(sidesC)
                 # A half disk on a side with layers: the reduced circle has its center outside the reduced side.
-                axisC, highC = _side_axis_high(2, sidesC[1])
-                tC = highC ? highT[axisC] : lowT[axisC]
+                tC = sideT2(sidesC[1])
                 tC > 0 && (rec["wall_offset"] = tC)
             end
             push!(obsR, rec)
         else
             he = Float64.(obs["half_extents"]) .+ tObs[i]
-            sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
+            sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
             if !isempty(sides)
                 # A body on a wall grows along the wall and away from it. The end on the wall stays on the reduced wall.
-                dW = sides[1] in (1, 3) ? 2 : 1
+                dW = _wall_axis2(sides[1])
                 cT = Float64.(obs["center"])
                 lo = cT[dW] - Float64(obs["half_extents"][dW])
                 hi = cT[dW] + Float64(obs["half_extents"][dW])
-                sides[1] in (1, 4) ? (lo = lowT[dW]; hi += tObs[i]) : (hi = L[dW] - highT[dW]; lo -= tObs[i])
+                wc = _wall_coord2(sides[1], L[1], L[2], sL2, sH2)
+                tW2 = sideT2(sides[1])
+                _wall_low2(sides[1]) ? (lo = wc + tW2; hi += tObs[i]) : (hi = wc - tW2; lo -= tObs[i])
                 c[dW] = 0.5 * (lo + hi) - lowT[dW]
                 he[dW] = 0.5 * (hi - lo)
             end
@@ -10305,7 +10368,7 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 # The reduced body is the offset outline. Its vertices have the marker of the body.
                 ptMk === nothing && error("internal error: a polygon wall needs the markers of the vertices")
                 # A body on a wall also has the end of its offset outline on the box side. That vertex has the marker of the side.
-                mask[i, j] = ptMk[i] == w.marker || (dim == 2 && 1 <= ptMk[i] <= 4 && abs(dist[i] - w.T) < tol)
+                mask[i, j] = ptMk[i] == w.marker || (dim == 2 && 1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < tol)
             elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
                 # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.

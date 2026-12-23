@@ -379,6 +379,18 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T44: bodies on the step floor and step face of a 2-D box, with layers (v0.0.94)
+
+The case `flow_wall2d_step` has a box of 6.0 by 3.0 with a step of length 2.0 and height 1.0. A half disk (radius 0.4) stands on the step floor. A rectangle (0.4 by 0.4) stands on the step face. A half disk (radius 0.3) stands on the bottom behind the step. The bottom, the two step walls and the three bodies are in one record with 4 layers, the first height 0.004 and the growth 1.25. The top side has its own record. The hierarchy has 3 levels with a projected boundary. The job (2139607) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 3344, 13376 and 53504 cells. Every boundary edge of every level has a marker. The fluid areas are 15.449522, 15.447858 and 15.447440, and the exact value is 15.447301.
+
+| Level | Cells | CPU and GPU, largest relative difference after 20 steps | Momentum iterations (CPU / GPU) | Pressure iterations (CPU / GPU) |
+|---|---|---|---|---|
+| 0 | 3344 | 2.3e-12 (pressure) | 26, 26 / 26, 26 | 385 / 385 |
+| 1 | 13376 | 1.1e-12 (pressure) | 63, 65 / 63, 65 | 30 / 30 |
+| 2 | 53504 | 2.6e-11 (velocity y) | 153, 145 / 153, 154 | 38 / 38 |
+
+The iteration counts are equal on levels 0 and 1. On level 2 they differ in one momentum solve. The finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 0.59980, the largest speed 0.54708 and the change 2.4e-3. The flow is not steady after 60 steps. The march took 12.5 s.
+
 ## T43: bodies on the faces of a box with a step, with layers (v0.0.93)
 
 The case `flow_wall3d_step` has a box of 5.0 by 2.4 by 2.0 with a step of length 1.5 and height 0.9. A half sphere (radius 0.3) stands on the step floor. A cylinder (radius 0.15, length 0.5) stands on the step face. A box stands on the bottom behind the step. The bottom, the two step faces and the three bodies are in one record with 3 layers, the first height 0.01 and the growth 1.3. The hierarchy has 2 levels with a projected boundary. The job (2139532) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 46676 and 373408 cells.
@@ -722,6 +734,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 36. **Round bodies on a face without layers on the GPU (v0.0.92).** A half sphere, a cylinder and a half ellipsoid stand on a floor, with a projected hierarchy and rims on the true curves. The GPU and the CPU agree to 3.0e-11 or better. The iteration counts are equal, except for one pressure iteration on level 0 (T42).
 
 37. **Bodies on the faces of a step on the GPU (v0.0.93).** A box with a step, with bodies on the step floor, on the step face and on the bottom, all with layers, runs on the A30. The GPU and the CPU agree to 3.3e-10 or better. On level 1 the iteration counts differ by a few iterations (T43).
+
+38. **2-D bodies on the step walls on the GPU (v0.0.94).** A box with a step, with bodies on the step floor, on the step face and on the bottom, all with layers, works with the flow solver. The solver reads the markers of the step walls and of the bodies with no change. The CPU and the GPU agree on all three levels (T44).
 
 ## Reproduce
 

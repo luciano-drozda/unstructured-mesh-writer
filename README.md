@@ -490,7 +490,7 @@ mesh_options:
 - A step needs `periodic` false along x and y, because the inlet and the outlet have different heights. In 3-D, z can be periodic. The block spans the full width along z.
 - `gridsplit` and `kuhn` need `length` and `height` on grid lines. A value off the grid gives an error that names the value, the axis and the two nearest grid lines. The writer never moves the step. On a stretched grid, use the grid values.
 - `triangle` and `tetra` accept any value. `tetra` moves the step corner to a lattice point. The change is smaller than 1e-10 of the box length, and the file keeps the moved value.
-- An obstacle that overlaps or touches the step gives an error. A gap below `mesh_size_obstacle` gives a warning. In 3-D a body can stand on the step floor or on the step face (see "A body in a box with a step (3-D)").
+- An obstacle that overlaps or touches the step gives an error. A gap below `mesh_size_obstacle` gives a warning. A body can also stand on the step floor or on the step face (see "A body in a box with a step (2-D)" and "A body in a box with a step (3-D)").
 - With `boundary_layers`, the step floor and the step face are in the same record, or neither has layers. The two faces meet at the edge of the step, and the layers cannot end there. Before v0.0.93 the writer accepted one face alone, or two records of different thickness, and made a broken mesh with boundary faces without a marker inside the flow. Make such a mesh again.
 
 ### Step markers
@@ -617,7 +617,7 @@ Some rules:
 - The side that carries the body cannot be periodic. The other direction can be periodic, and the bodies on a side keep the periodic pairs of the sides.
 - If the body has an obtuse corner on the wall, the domain has an acute corner there. The mesher refines it in rings. A corner of 20 degrees meshes, as the tests show.
 - Hierarchies work. With `boundary: projected` the points of a half disk go to the circle, and the points on the side stay on the side.
-- `boundary_layers` work with a circle or a rectangle on a wall (see "Layers on a body on a wall"). In 2-D a step does not work with a body on a wall yet. The writer stops with an error. In 3-D it works (see "A body in a box with a step (3-D)").
+- `boundary_layers` work with a circle, a rectangle or a polygon on a wall (see "Layers on a body on a wall"). A step works too (see "A body in a box with a step (2-D)").
 - `naca4` and `ellipse` bodies cannot touch the side, because their outline has no flat edge.
 
 **3-D.** A `box` body stands on a face of the box when one face of the body lies on the face of the box, for example a cube on a floor.
@@ -631,7 +631,7 @@ obstacles:
     half_extents: [0.4, 0.4, 0.4]
 ```
 
-The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only, no periodic face, no step. The body can have `boundary_layers` (see "Layers on a body on a wall (3-D)"). The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
+The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only and no periodic face. A step works too (see "A body in a box with a step (3-D)"). The body can have `boundary_layers` (see "Layers on a body on a wall (3-D)"). The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
 
 A `cylinder` stands on a face of the box when one end of the cylinder lies on the face and its axis is normal to the face. The footprint is a disk.
 
@@ -704,6 +704,39 @@ A vertex that splits a segment of the rim lies inside the circle by the sag of t
 The tests give a closed boundary with a marker on every face, positive volumes, vertices of the floor on z = 0 and vertices of the side on the cylinder within 1e-9. The volume of a box on the floor is exact. A cylinder on the floor, on the top and on a side face works, and a box works with layers on all 6 sides. A hierarchy works. With `boundary: projected` the vertices of the side lie on the cylinder on level 1 (within 1e-9), against 5e-3 with `frozen` in the example of 3 layers.
 
 
+### A body in a box with a step (2-D)
+
+A circle, a rectangle or a polygon can stand on any wall of a box with a step. The walls are the 4 sides of the box, the step floor (marker 5) and the step face (marker 6). A body sees the contact from its shape, as for a side of the box.
+
+```yaml
+mesh_type: triangle
+box_length: [6.0, 3.0]
+periodic: [false, false]
+step:
+  length: 2.0
+  height: 1.0
+obstacles:
+  - shape: circle              # a half disk on the step floor
+    center: [0.9, 1.0]
+    radius: 0.4
+  - shape: rectangle           # a block on the step face
+    center: [2.2, 0.5]
+    half_extents: [0.2, 0.2]
+mesh_options:
+  mesh_size: 0.3
+  mesh_size_obstacle: 0.1
+```
+
+The group of the obstacle has the attribute `wall` with the value 5 or 6. A vertex on the step wall and on the body has the marker of the step wall.
+
+Rules:
+
+- A body stays on one wall. A body that reaches past the edge of the step is an error.
+- A body needs a gap of at least `0.5 * mesh_size_obstacle` to the edge of the step, to the corners and to the other bodies on the same wall.
+- A body that is not on a step wall must not touch or cross the step.
+- With layers, put the body and its wall in one record with one thickness. When a step wall is in the record, the other step wall is in it too. A rectangle without layers can stand on a step wall with layers. A circle or a polygon cannot.
+- A hierarchy with `boundary: projected` moves the new vertices of a half disk onto the circle, also on the step walls.
+
 ### A body in a box with a step (3-D)
 
 A box, a cylinder, a half sphere or a half ellipsoid can stand on any face of a box with a step. The faces are the 6 sides of the box, the step floor (marker 7) and the step face (marker 8). A body sees the contact from its shape, as for a side of the box.
@@ -736,7 +769,6 @@ Rules:
 - On the front or the back, a body can cross the line of the step face or the line of the step floor. A round body across the one line and another round body across the other line, on the same side, are an error.
 - With layers, put the body and its face in one record with one thickness. When a step face is in the record, the other step face is in it too.
 - A hierarchy with `boundary: projected` moves the new vertices of the rims onto the true circle or ellipse, also on the step faces.
-- In 2-D a body on a wall does not work with a step yet.
 
 ### Layers on a cylinder (3-D)
 
@@ -810,7 +842,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4595 checks and no failure (v0.0.93, 112 parts, 82 outputs compared, on 2 cores in about 75 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4653 checks and no failure (v0.0.94, 112 parts, 82 outputs compared, on 2 cores in about 75 minutes). See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -819,7 +851,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 112 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 75 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2139527, v0.0.93) all 112 parts took 628 s (10 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (623 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.93 has 4597 checks, and the sandbox run has 4595. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 112 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 75 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2139606, v0.0.94) all 112 parts took 703 s (12 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (698 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.94 has 4655 checks, and the sandbox run has 4653. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
