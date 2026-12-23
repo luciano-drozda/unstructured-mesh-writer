@@ -7273,9 +7273,11 @@ end
 # triangle is one facet with the given label. The mesher needs triangles
 # without an angle below 45 degrees, because a smaller angle can start a
 # refinement that does not end near its corner. The function takes the
-# next subdivision level, up to 5, when the angle is smaller.
+# next subdivision level, up to 5, when the angle is smaller. A fine level can still be too small. Then,
+# if the first level is above 3, the surface of level 3 is split up to the first level.
 function _build_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64,
                                 ax::Float64, ay::Float64, az::Float64, level::Int, label::Int)
+    startLevel = level
     dirs, tris = _icosphere3(level)
     pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
     while minAngle < 45.0 && level < 5
@@ -7283,10 +7285,28 @@ function _build_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Flo
         dirs, tris = _icosphere3(level)
         pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
     end
+    if minAngle < 45.0 && startLevel > 3
+        # The springs distort a fine surface of a long body. Relax at level 3 and split each triangle in 4.
+        coarseDirs, coarseTris = _icosphere3(3)
+        coarsePos, _ = _relax_ellipsoid3(coarseDirs, coarseTris, ax, ay, az)
+        p1 = coarsePos[:, 1]; p2 = coarsePos[:, 2]; p3 = coarsePos[:, 3]
+        splitTris = NTuple{3,Int}[Tuple(t) for t in coarseTris]
+        for _ in 4:startLevel
+            splitTris = _split_surface3!(p1, p2, p3, splitTris, ax, ay, az)
+        end
+        splitAngle = _smallest_angle_surface3(p1, p2, p3, splitTris)
+        if splitAngle >= 45.0
+            level = startLevel
+            pos = hcat(p1, p2, p3)
+            tris = splitTris
+            dirs = pos
+            minAngle = splitAngle
+        end
+    end
     minAngle >= 45.0 ||
         error("the ellipsoid is too stretched for the writer. " *
               (minAngle == 0.0 ? "A triangle of its surface turns over." : "The smallest angle of a surface triangle is $(round(minAngle, digits = 1)) degrees and the limit is 45.") *
-              " Use radii that differ by a factor of 1.7 or less.")
+              " Use radii that differ by a factor of 1.5 or less.")
     n = size(dirs, 1)
     # The jitter is 0.2 percent of the mean edge, and the same for every run.
     jitter = 0.002 * 1.0515 / 2^level * max(ax, ay, az)
@@ -7488,11 +7508,11 @@ function _relax_half3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Floa
         nz = (p1[b] - p1[a]) * (p2[c] - p2[a]) - (p2[b] - p2[a]) * (p1[c] - p1[a])
         nx * (p1[a] + p1[b] + p1[c]) + ny * (p2[a] + p2[b] + p2[c]) + nz * (pn[a] + pn[b] + pn[c]) > 0 || return 0.0
     end
-    return _smallest_angle_half3(p1, p2, pn, tris)
+    return _smallest_angle_surface3(p1, p2, pn, tris)
 end
 
 # Return the smallest angle of the triangles of a surface, in degrees.
-function _smallest_angle_half3(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}})
+function _smallest_angle_surface3(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}})
     maxCos = 0.0
     for (ia, ib, ic) in tris, (i, j, k) in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib))
         ux = p1[j] - p1[i]; uy = p2[j] - p2[i]; uz = pn[j] - pn[i]
@@ -7502,10 +7522,10 @@ function _smallest_angle_half3(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vec
     return rad2deg(acos(maxCos))
 end
 
-# Split each triangle of a half ellipsoid surface in 4. A new vertex is the midpoint of an edge. It
+# Split each triangle of the surface of an ellipsoid, or of a half of it, in 4. A new vertex is the midpoint of an edge. It
 # moves along the ray from the center onto the ellipsoid with the semi-axes q1, q2 and qn. Append the new
 # vertices to p1, p2 and pn. Return the new triangles. An edge of the rim gives a vertex of the rim.
-function _split_half3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}},
+function _split_surface3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}},
                        q1::Float64, q2::Float64, qn::Float64)
     cache = Dict{Tuple{Int,Int},Int}()
     function midpoint(i::Int, j::Int)
@@ -7598,11 +7618,11 @@ function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz
             onRim = BitVector([d[3] == 0.0 for d in dirs])
             minAngle = _relax_half3!(p1, p2, pn, onRim, tris, q1, q2, qn)
             for _ in level0 + 1:level
-                tris = _split_half3!(p1, p2, pn, tris, q1, q2, qn)
+                tris = _split_surface3!(p1, p2, pn, tris, q1, q2, qn)
             end
             if level > level0
                 onRim = BitVector([v == 0.0 for v in pn])
-                minAngle = min(minAngle, _smallest_angle_half3(p1, p2, pn, tris))
+                minAngle = min(minAngle, _smallest_angle_surface3(p1, p2, pn, tris))
             end
             (minAngle >= 45.0 || level >= 5) && break
             level += 1
@@ -12031,7 +12051,7 @@ end
 # and after hold the midpoints. Return the number of moved midpoints.
 function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int, dim::Int)
     if dim == 3 && any(o -> o.shape in ("cylinder", "ellipsoid"), res.obstacles)
-        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE)
+        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE) + _project_rim_midpoints3!(ptsF, res, edges, nV, nE)
     end
     table = _curved_obstacle_table(res, dim)
     size(table, 1) == 0 && return 0
@@ -12044,6 +12064,7 @@ function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV:
             break
         end
     end
+    dim == 3 && (moved += _project_rim_midpoints3!(ptsF, res, edges, nV, nE))
     return moved
 end
 
@@ -12211,6 +12232,49 @@ function _project_midpoints_bodies3!(ptsF::Matrix{Float64}, res, edges::Matrix{I
         if newMid[e, :] != mid[e, :]
             moved += 1
             ptsF[nV + e, :] = newMid[e, :]
+        end
+    end
+    return moved
+end
+
+# Move the midpoint of each edge of the rim of a round body that stands on a box side, in 3-D. The rim is
+# the circle or the ellipse where the body meets the side. Both ends of such an edge have the marker of the
+# side, so the other rules of the projection keep the edge straight. The side has a hole inside the rim.
+# So an edge on the side with both ends on the rim, or a little inside it, is an edge of the rim. The
+# midpoint moves onto the rim along the ray from the center of the rim. A vertex of level 0 that lies
+# inside the rim stays there. The rows nV + 1 and after of ptsF hold the midpoints. Return the number of
+# moved midpoints.
+function _project_rim_midpoints3!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int)
+    lo = [minimum(view(ptsF, 1:nV, d)) for d in 1:3]
+    hi = [maximum(view(ptsF, 1:nV, d)) for d in 1:3]
+    tol = 1.0e-9 * max(maximum(abs, lo), maximum(abs, hi))
+    moved = 0
+    for o in res.obstacles
+        o.shape in ("sphere", "cylinder", "ellipsoid") || continue
+        c = Float64.(collect(o.center))
+        r = o.shape == "ellipsoid" ? Float64.(collect(o.half_extents)) : fill(Float64(o.radius), 3)
+        # A cylinder stands on a side with one of its caps. A half body has its center on the side.
+        dirs = o.shape == "cylinder" ? (o.axis:o.axis) : (1:3)
+        height = o.shape == "cylinder" ? Float64(o.half_length) : 0.0
+        for d in dirs, coord in (lo[d], hi[d])
+            abs(abs(c[d] - coord) - height) < tol || continue
+            k1 = d == 1 ? 2 : 1
+            k2 = d == 3 ? 2 : 3
+            # The radius of a point relative to the rim. It is 1 on the rim.
+            gauge(i) = sqrt(((ptsF[i, k1] - c[k1]) / r[k1])^2 + ((ptsF[i, k2] - c[k2]) / r[k2])^2)
+            for e in 1:nE
+                a = edges[e, 1]
+                b = edges[e, 2]
+                (abs(ptsF[a, d] - coord) < tol && abs(ptsF[b, d] - coord) < tol) || continue
+                ga = gauge(a)
+                gb = gauge(b)
+                (0.7 <= ga <= 1.0 + 1.0e-8 && 0.7 <= gb <= 1.0 + 1.0e-8) || continue
+                gm = gauge(nV + e)
+                gm > 0 || continue
+                ptsF[nV + e, k1] = c[k1] + (ptsF[nV + e, k1] - c[k1]) / gm
+                ptsF[nV + e, k2] = c[k2] + (ptsF[nV + e, k2] - c[k2]) / gm
+                moved += 1
+            end
         end
     end
     return moved

@@ -5044,6 +5044,28 @@ let
     check("wall3 face layers: a face with layers and a half ellipsoid without layers is an error", eH1 !== nothing && occursin("needs layers of the same thickness", eH1))
     eH2 = wallErr3("e_hel_two_rec", elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
     check("wall3 face layers: layers of different thickness on the face and on the half ellipsoid are an error", eH2 !== nothing && occursin("same thickness", eH2))
+    # The rim of a round body on a face, on level 1 of a hierarchy. The rim lies on the face d at coord.
+    # Its relative radius is 1 on the true circle or ellipse, and below 1 only for a vertex of the rim.
+    function rimRadii(pts, d, coord, c, r1, r2)
+        k1, k2 = d == 1 ? (2, 3) : (d == 2 ? (1, 3) : (1, 2))
+        g = [abs(pts[d, i] - coord) < 1e-9 ? sqrt(((pts[k1, i] - c[1]) / r1)^2 + ((pts[k2, i] - c[2]) / r2)^2) : Inf for i in axes(pts, 2)]
+        return [(i, g[i]) for i in eachindex(g) if 0.7 < g[i] < 1.0 + 1e-8]
+    end
+    rimCases = (("rim_sph", sph3("[1.5, 1.0, 0.0]", 0.4), "a half sphere", 3, 0.0, (1.5, 1.0), 0.4, 0.4),
+                ("rim_cyl", cyl3("[1.5, 1.0, 0.3]", 0.35, 0.6, "z"), "a cylinder", 3, 0.0, (1.5, 1.0), 0.35, 0.35),
+                ("rim_elx", elp3("[3.0, 1.0, 0.75]", "[0.3, 0.45, 0.4]"), "a half ellipsoid on the xmax face", 1, 3.0, (1.0, 0.75), 0.45, 0.4))
+    for (name, body, what, d, coord, c, r1, r2) in rimCases
+        rR1 = runWall3(name, body; L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.16, extra = hyF("projected"), out = name * "_L1")
+        pts0 = HDF5.h5open(f -> HDF5.read(f["points"]), joinpath(wall3Dir, name * "_L0.h5"), "r")
+        rim0 = rimRadii(pts0, d, coord, c, r1, r2)
+        rim1 = rimRadii(rR1.pts, d, coord, c, r1, r2)
+        new1 = [g for (i, g) in rim1 if i > size(pts0, 2)]
+        check("wall3 rim: $what, level 1 splits each rim edge of level 0", length(rim0) >= 12 && length(rim1) == 2 * length(rim0) && length(new1) == length(rim0))
+        check("wall3 rim: $what, each new rim vertex lies on the true rim", all(g -> abs(g - 1.0) < 1e-9, new1))
+        check("wall3 rim: $what, level 1 has positive volumes and a closed boundary with all markers", rR1.minVol > 0 && rR1.over2 == 0 && rR1.nFaces == rR1.nBnd && rR1.allMarked)
+    end
+    rFz = runWall3("rim_frozen", cyl3("[1.5, 1.0, 0.3]", 0.35, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.16, extra = hyF("frozen"), out = "rim_frozen_L1")
+    check("wall3 rim: with frozen, a rim vertex stays on its straight edge", any(g -> g < 1.0 - 1e-3, [g for (i, g) in rimRadii(rFz.pts, 3, 0.0, (1.5, 1.0), 0.35, 0.35)]))
 end
 
 println("Cylinder and ellipsoid bodies (3-D)")
@@ -5126,6 +5148,19 @@ let
     check("ellipsoid: radii with a ratio above 3 are an error", e6 !== nothing && occursin("3 times", e6))
     e7 = bodyError("stretched", "  - shape: ellipsoid\n    center: [2, 1.5, 1.5]\n    radii: [0.8, 0.5, 0.4]\n")
     check("ellipsoid: a surface with an angle below 45 degrees is an error with the limit", e7 !== nothing && occursin("too stretched", e7))
+    # A fine mesh. The springs distort the surface of level 5, so the writer splits the surface of level 3.
+    yFine = joinpath(bodyDir, "ell_fine.yaml")
+    write(yFine, "mesh_type: tetra\nbox_length: [1.0, 1.0, 1.0]\nperiodic: [false, false, false]\nobstacles:\n  - shape: ellipsoid\n    center: [0.5, 0.5, 0.5]\n    radii: [0.2, 0.2, 0.3]\nmesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.019\n")
+    redirect_stdout(devnull) do
+        genmain(yFine)
+    end
+    HDF5.h5open(joinpath(bodyDir, "ell_fine.h5"), "r") do f
+        vol = HDF5.read(f["cell_vol"]); pm = HDF5.read(f["boundary/point_markers"]); pts = HDF5.read(f["points"])
+        wall = [i for i in eachindex(pm) if pm[i] == 100]
+        check("ellipsoid: a fine mesh of radii 0.2, 0.2, 0.3 has positive volumes and 10242 surface vertices", minimum(vol) > 0 && length(wall) == 10242)
+        check("ellipsoid: a fine mesh, the surface vertices lie on the ellipsoid", all(abs(sum(((pts[d, i] - 0.5) / (0.2, 0.2, 0.3)[d])^2 for d in 1:3) - 1.0) < 1e-9 for i in wall))
+        check("ellipsoid: a fine mesh, the volume is within 0.05 percent of the exact value", abs(sum(vol) - (1.0 - 4.0 / 3.0 * pi * 0.2 * 0.2 * 0.3)) < 5e-4)
+    end
 end
 
 println("Boundary layers on ellipsoids (3-D)")

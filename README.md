@@ -384,6 +384,7 @@ A cylinder and an ellipsoid move with `boundary: projected` too. The rules are t
 - **Ellipsoid.** A midpoint outside the ellipsoid goes along the normal of its nearest point on the surface. It gets the mean of the distances of the two ends. A wall vertex has the distance 0, so the midpoint of a boundary edge lies on the ellipsoid. A midpoint inside the ellipsoid goes along the ray from the center to the mean ellipsoidal radius of the ends. The nearest point comes from the same kernel as the layers (`closest_point_ellipsoid_kernel`).
 - **Cylinder.** A midpoint beside the side goes along the radius from the axis. It gets the radius plus the mean of the distances of the two ends. The vertices of a flat facet that the mesher put inside the cylinder count as on it, so the midpoints do not keep that gap. An edge of a rim goes to the circle. The caps are flat and stay. Above a cap only the midpoints outside the radius move. A ramp switches the move off near the axis.
 - **Weight.** The weight is the same as for the circle and the sphere. It is 1 up to the thickness of the layers and falls to 0 over the width of the body. So the layers on a cylinder and an ellipsoid move with the wall.
+- **Rim on a face.** The midpoint of an edge of the rim of a body on a face goes to the circle or the ellipse, along the ray from the center of the rim.
 - **Pull back.** A sliver cell at the wall can turn inside out when its midpoints move by more than its thickness. The writer halves the move of the midpoints of every flipped cell. It repeats this up to 8 times. The vertices of the coarse mesh never move. Such a midpoint keeps a part of the gap to the wall. The writer stops with the error above when a cell is still flipped after 8 rounds. The 2-D hierarchy has no pull back.
 - **Measured.** The test case has a cylinder (radius 0.4, length 0.8) and an ellipsoid (radii 0.5, 0.4, 0.3) in a box of 4 by 3 by 2. With layers all wall vertices of the ellipsoid lie on it within 1e-15 on every level, against 1.2e-2 with `frozen`. The new vertices of the cylinder side lie within 1e-4 of it, against 5e-3 with `frozen`. The volume error of the fluid falls on every level, and the last level has less than half of the error of `frozen`. A cylinder that stands on a face of the box works as well.
 
@@ -689,7 +690,7 @@ Layers work on the body alone or on the body and the face, in one record with on
 
 A coarse surface with thick layers can fail. With `mesh_size_obstacle` near two thirds of the smallest radius and a total layer thickness of half that radius or more, the writer can stop with "layer prisms overlap" or "the refinement of facet ... does not end". Use a smaller `mesh_size_obstacle`.
 
-On a refined level of a hierarchy, the rim of a round body on a face (a half sphere, a half ellipsoid or a cylinder) keeps the polygon of level 0. The midpoint of a rim edge stays on the straight edge, also with `boundary: projected`. It lies inside the true rim by up to the sag of the edge.
+On a refined level of a hierarchy with `boundary: projected`, each new vertex on the rim of a round body on a face goes onto the true circle or ellipse. This holds for a half sphere, a half ellipsoid and a cylinder. With `frozen` the rim keeps the polygon of level 0. Without layers, a vertex of level 0 can lie inside the true rim by up to the sag of an edge. Such a vertex stays, because the vertices of level 0 never move.
 
 #### A box or a cylinder on a face with layers (3-D)
 
@@ -765,8 +766,8 @@ The obstacle group in the HDF5 file has `half_extents`, the half sizes of the bo
 Limits:
 
 - The axis of a cylinder is one of the 3 coordinate axes.
-- The 3 radii of an ellipsoid must differ by a factor of 1.7 or less. The writer stops with an error when a triangle of the surface has an angle below 45 degrees. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops.
-- Both bodies must lie inside the box. A cylinder can stand on a face of the box (see "Bodies on a wall (3-D)"). An ellipsoid cannot touch a face.
+- Every surface triangle of an ellipsoid needs angles of 45 degrees or more, or the writer stops with an error. All shapes with the largest radius at most 1.5 times the smallest radius pass. Some flatter shapes also pass. A thinner ellipsoid starts a refinement that does not end. The writer tries a finer surface before it stops. On a very fine mesh it also splits the surface of a coarser level.
+- Both bodies must lie inside the box. A cylinder can stand on a face of the box (see "Bodies on a wall (3-D)"). An ellipsoid can stand on a face with its center on the face (see "A half ellipsoid on a face (3-D)"). It cannot touch a face in any other way.
 - A cylinder or an ellipsoid can have `boundary_layers` (see "Layers on a cylinder (3-D)" and "Layers on an ellipsoid (3-D)").
 - A hierarchy with `boundary: projected` moves the midpoints of circles, spheres, cylinders and ellipsoids. A box and a polygon keep the straight edges of level 0.
 
@@ -774,7 +775,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4564 checks and no failure (v0.0.91, 105 parts, 82 outputs compared, on 2 cores in about 66 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4577 checks and no failure (v0.0.92, 106 parts, 82 outputs compared, on 2 cores in about 72 minutes). See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -783,7 +784,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 105 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 66 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2138951, v0.0.91) all 105 parts took 624 s (10 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (618 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.91 has 4566 checks, and the sandbox run has 4564. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 106 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 72 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2139287, v0.0.92) all 106 parts took 620 s (10 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (615 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.92 has 4579 checks, and the sandbox run has 4577. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

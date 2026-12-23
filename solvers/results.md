@@ -379,6 +379,17 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T42: three round bodies on a floor without layers (v0.0.92)
+
+The case `flow_wall3d_rim` has a box of 5.0 by 2.4 by 2.0. A half sphere (radius 0.4), a cylinder (radius 0.35, length 0.6) and a half ellipsoid (radii 0.5, 0.4, 0.35) stand on the floor. No face has layers. The hierarchy has 2 levels with a projected boundary, so the new vertices of the three rims lie on the true circles and ellipse. The job (2139299) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 24477 and 195816 cells. Their fluid volumes are 23.5053 and 23.4992, and the exact value is 23.4884.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps | Momentum iterations (CPU and GPU) | Pressure iterations (CPU / GPU) |
+|---|---|---|---|---|
+| 0 | 24477 | 3.0e-11 (pressure) | 14, 14, 14 | 196 / 195 |
+| 1 | 195816 | 1.5e-13 (pressure) | 33, 32, 33 | 16 / 16 |
+
+The momentum iteration counts are equal on the CPU and on the GPU. The pressure solve of level 0 took one iteration less on the GPU. The finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 1.16106, the largest speed 0.55350 and the change 3.3e-4. It took 20.2 s.
+
 ## T41: a half ellipsoid on a floor with layers (v0.0.91)
 
 The case `flow_wall3d_halfelllay` has a box of 5.0 by 2.4 by 2.0. A half ellipsoid (radii 0.5, 0.4, 0.35) stands on the floor. A free ellipsoid (radii 0.4, 0.3, 0.3) is above the floor. The floor and both bodies are in one record with 3 layers, the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a projected boundary. The job (2138953) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 31930 and 255440 cells.
@@ -696,6 +707,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 34. **A half sphere on a face with layers on the GPU (v0.0.90).** A half sphere and a cylinder that stand on a floor with layers run on the A30, with a projected hierarchy. The GPU and the CPU agree to 2.5e-12 or better, with equal iteration counts (T40).
 
 35. **A half ellipsoid on a face with layers on the GPU (v0.0.91).** A half ellipsoid on a floor with layers and a free ellipsoid run on the A30, with a projected hierarchy. The GPU and the CPU agree to 6.0e-13 or better, with equal iteration counts (T41).
+
+36. **Round bodies on a face without layers on the GPU (v0.0.92).** A half sphere, a cylinder and a half ellipsoid stand on a floor, with a projected hierarchy and rims on the true curves. The GPU and the CPU agree to 3.0e-11 or better. The iteration counts are equal, except for one pressure iteration on level 0 (T42).
 
 ## Reproduce
 
