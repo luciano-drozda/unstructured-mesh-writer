@@ -4844,8 +4844,6 @@ let
     check("wall3: a body on a periodic face is an error", e4 !== nothing && occursin("periodic", e4))
     e5 = wallErr3("e_sphere", "  - shape: sphere\n    center: [1.5, 1.5, 0.4]\n    radius: 0.4\n")
     check("wall3: a sphere that touches a face is an error", e5 !== nothing && occursin("crosses or touches", e5))
-    e6 = wallErr3("e_step", box3("[3.0, 1.5, 0.4]", "[0.4, 0.4, 0.4]"); extra = "step:\n  length: 1.0\n  height: 0.5\n")
-    check("wall3: a body on a wall in a box with a step is an error", e6 !== nothing && occursin("step", e6))
     e7 = wallErr3("e_layers", box3("[1.5, 1.5, 0.4]", "[0.4, 0.4, 0.4]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
     check("wall3: boundary_layers on the face of a body on a wall without layers for the body stop with a clear error", e7 !== nothing && occursin("needs layers of the same thickness", e7))
     check("wall3: the contact finder gives the face of a flush box", W._wall_contacts3(Dict("shape" => "box", "center" => [1.5, 1.5, 0.4], "half_extents" => [0.4, 0.4, 0.4]), (4.0, 3.0, 2.0)) == [5])
@@ -5066,6 +5064,62 @@ let
     end
     rFz = runWall3("rim_frozen", cyl3("[1.5, 1.0, 0.3]", 0.35, 0.6, "z"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.16, extra = hyF("frozen"), out = "rim_frozen_L1")
     check("wall3 rim: with frozen, a rim vertex stays on its straight edge", any(g -> g < 1.0 - 1e-3, [g for (i, g) in rimRadii(rFz.pts, 3, 0.0, (1.5, 1.0), 0.35, 0.35)]))
+    # Bodies on the faces of a box with a step. The face 7 is the step floor and the face 8 is the step face.
+    stepKey = "step:\n  length: 1.5\n  height: 0.8\n"
+    stepVol = 4.0 * 2.0 * 1.5 - 1.5 * 0.8 * 1.5
+    runStep(name, body; extra = "", out = name) = runWall3(name, body; L = (4.0, 2.0, 1.5), h = 0.4, ho = 0.15, extra = stepKey * extra, out = out)
+    closed3(r) = r.minVol > 0 && r.over2 == 0 && r.nFaces == r.nBnd && r.allMarked
+    s7 = runStep("st_box7", box3("[0.7, 1.0, 0.7]", "[0.25, 0.2, 0.25]"))
+    check("wall3 step: a box on the step floor, the volume is exact and the boundary is closed", abs(s7.volume - (stepVol - 0.1)) < 1e-9 && closed3(s7))
+    check("wall3 step: a box on the step floor, the floor has the hole and the record has the number 7", abs(s7.area[7] - (2.25 - 0.25)) < 1e-9 && abs(s7.area[8] - 1.2) < 1e-9 && s7.obs["wall"] == 7)
+    s8 = runStep("st_box8", box3("[1.75, 0.4, 0.7]", "[0.25, 0.2, 0.25]"))
+    check("wall3 step: a box on the step face, the volume is exact and the boundary is closed", abs(s8.volume - (stepVol - 0.1)) < 1e-9 && closed3(s8))
+    check("wall3 step: a box on the step face, the face has the hole and the record has the number 8", abs(s8.area[8] - (1.2 - 0.2)) < 1e-9 && abs(s8.area[7] - 2.25) < 1e-9 && s8.obs["wall"] == 8)
+    s3 = runStep("st_two", box3("[2.6, 0.2, 0.7]", "[0.25, 0.2, 0.25]") * box3("[1.6, 1.4, 0.2]", "[0.3, 0.25, 0.2]"))
+    check("wall3 step: boxes on the bottom behind the step and across the corner line of the front, the volume is exact", abs(s3.volume - (stepVol - 0.1 - 0.12)) < 1e-9 && closed3(s3))
+    check("wall3 step: the bottom and the front have the holes", abs(s3.area[3] - (3.75 - 0.25)) < 1e-9 && abs(s3.area[5] - (6.8 - 0.3)) < 1e-9)
+    sE = runStep("st_elz", elp3("[1.55, 1.4, 0.0]", "[0.35, 0.3, 0.25]") * elp3("[2.3, 0.75, 1.5]", "[0.3, 0.3, 0.25]"))
+    exE = 2.0 / 3.0 * pi * (0.35 * 0.3 * 0.25 + 0.3 * 0.3 * 0.25)
+    check("wall3 step: half ellipsoids across the lines of the step on the front and the back, a closed boundary", closed3(sE))
+    check("wall3 step: half ellipsoids across the lines of the step, the bodies take between 90 and 100 percent of their volume", 0.9 * exE < stepVol - sE.volume <= exE)
+    # A half sphere on the step floor and a cylinder on the step face, with a projected hierarchy.
+    sH = runStep("st_round", sph3("[0.7, 0.8, 0.75]", 0.25) * cyl3("[1.75, 0.4, 0.75]", 0.2, 0.5, "x"); extra = hyF("projected"), out = "st_round_L1")
+    check("wall3 step: round bodies on the step faces, level 1 has positive volumes and a closed boundary", closed3(sH))
+    pts0 = HDF5.h5open(f -> HDF5.read(f["points"]), joinpath(wall3Dir, "st_round_L0.h5"), "r")
+    for (what, d, coord, c, r) in (("the half sphere on the step floor", 2, 0.8, (0.7, 0.75), 0.25), ("the cylinder on the step face", 1, 1.5, (0.4, 0.75), 0.2))
+        rim0 = rimRadii(pts0, d, coord, c, r, r)
+        rim1 = rimRadii(sH.pts, d, coord, c, r, r)
+        new1 = [g for (i, g) in rim1 if i > size(pts0, 2)]
+        check("wall3 step: $what, level 1 splits each rim edge and the new vertices lie on the rim", length(rim0) >= 8 && length(new1) == length(rim0) && all(g -> abs(g - 1.0) < 1e-9, new1))
+    end
+    # Layers. Both faces of the step are in the record.
+    layStep(w) = "boundary_layers:\n  - walls: $w\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n"
+    sL = runStep("st_lay", box3("[2.6, 0.2, 0.7]", "[0.25, 0.2, 0.25]") * sph3("[0.6, 0.8, 0.7]", 0.25); extra = layStep("[3, 7, 8, 100, 101]"))
+    check("wall3 step layers: a box on the bottom and a half sphere on the step floor, a closed boundary with all markers", closed3(sL) && sL.markers == Int32[1, 2, 3, 4, 5, 6, 7, 8, 100, 101])
+    exL = stepVol - 0.1 - 2.0 / 3.0 * pi * 0.25^3
+    check("wall3 step layers: the flat facets of the half sphere add less than 0.03 percent to the exact volume", 0.0 <= sL.volume - exL < 3e-4 * stepVol)
+    sL8 = runStep("st_lay8", box3("[1.75, 0.4, 0.7]", "[0.25, 0.2, 0.25]"); extra = layStep("[7, 8, 100]"))
+    check("wall3 step layers: a box on the step face, the volume is exact and the face has the hole", abs(sL8.volume - (stepVol - 0.1)) < 1e-9 && closed3(sL8) && abs(sL8.area[8] - 1.0) < 1e-9)
+    # Errors.
+    function stepErr(name, body, extra)
+        yf = joinpath(wall3Dir, name * ".yaml")
+        write(yf, hdr((4.0, 2.0, 1.5)) * "obstacles:\n" * body * opt(0.4, 0.15) * stepKey * extra)
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    past = box3("[1.35, 1.0, 0.7]", "[0.25, 0.2, 0.25]")
+    on7 = box3("[0.7, 1.0, 0.7]", "[0.25, 0.2, 0.25]")
+    q1 = stepErr("e_past", past, "")
+    check("wall3 step: a body that reaches past the edge of the step is an error", q1 !== nothing && occursin("edge of the step", q1))
+    q2 = stepErr("e_past_lay", past, layStep("[7, 8, 100]"))
+    check("wall3 step layers: a body that reaches past the edge of the step is an error", q2 !== nothing && occursin("edge of the step", q2))
+    q3 = stepErr("e_one_face", on7, layStep("[7, 100]"))
+    check("wall3 step layers: layers on one face of the step only are an error", q3 !== nothing && occursin("same record", q3))
+    q4 = stepErr("e_two_rec", on7, "boundary_layers:\n  - walls: [7, 100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 3\n  - walls: [8]\n    first_height: 0.01\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 step layers: the two faces of the step in two records are an error", q4 !== nothing && occursin("same record", q4))
+    y2 = joinpath(wall3Dir, "e_one_2d.yaml")
+    write(y2, "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [false, false]\n" * stepKey * "mesh_options:\n  mesh_size: 0.4\n  mesh_size_obstacle: 0.15\n" * layStep("[5]"))
+    q5 = errmsg(() -> redirect_stdout(() -> genmain(y2), devnull))
+    check("wall3 step layers: in 2-D, layers on one face of the step only are an error", q5 !== nothing && occursin("same record", q5))
 end
 
 println("Cylinder and ellipsoid bodies (3-D)")
