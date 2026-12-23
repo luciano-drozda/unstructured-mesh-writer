@@ -4899,9 +4899,9 @@ let
     rHS1 = runWall3("hiersph", sph3("[1.5, 1.0, 0.0]", 0.4); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.2, extra = hy, out = "hiersph_L1")
     check("wall3: both levels of a hierarchy with a half sphere on the floor are closed with a marker on each face", rHS0.over2 == 0 && rHS1.over2 == 0 && rHS0.allMarked && rHS1.allMarked && rHS0.nFaces == rHS0.nBnd && rHS1.nFaces == rHS1.nBnd)
     check("wall3: the contact finder gives the face of a half sphere", W._wall_contacts3(Dict("shape" => "sphere", "center" => [1.5, 1.0, 0.0], "radius" => 0.4), (3.0, 2.0, 1.5)) == [5])
-    # Errors: an ellipsoid on a face, and a sphere that is larger than the box is high.
-    eE = cylErr("e_ell", "  - shape: ellipsoid\n    center: [1.5, 1.0, 0.0]\n    radii: [0.4, 0.3, 0.25]\n")
-    check("wall3: an ellipsoid on a face is an error", eE !== nothing && occursin("cannot stand on a face", eE))
+    # Errors: a half ellipsoid that is too stretched, and a sphere that is larger than the box is high.
+    eE = cylErr("e_ell", "  - shape: ellipsoid\n    center: [1.5, 1.0, 0.0]\n    radii: [0.5, 0.25, 0.25]\n")
+    check("wall3: a half ellipsoid that is too stretched is an error", eE !== nothing && occursin("too stretched", eE))
     yfT = joinpath(wall3Dir, "e_tall.yaml")
     write(yfT, hdr((3.0, 3.0, 0.5)) * "obstacles:\n" * sph3("[1.5, 1.5, 0.0]", 0.6) * opt(0.35, 0.12))
     eT = errmsg(() -> redirect_stdout(() -> genmain(yfT), devnull))
@@ -5002,6 +5002,48 @@ let
     check("wall3 face layers: a half sphere, hierarchy level 1 with frozen, the vertices of the body leave the sphere", sphDev(rSF1) > 1e-3)
     check("wall3 face layers: a half sphere, hierarchy level 1, positive volumes and a closed boundary", rSP1.minVol > 0 && rSF1.minVol > 0 && rSP1.over2 == 0 && rSP1.nFaces == rSP1.nBnd && rSP1.allMarked)
 
+    # A half ellipsoid on a face. Its surface is one half of a scaled icosphere.
+    elp3(c, r) = "  - shape: ellipsoid\n    center: $c\n    radii: $r\n"
+    # The largest distance from 1 of the ellipsoidal radius over the vertices of the body.
+    ellDev(r, c, ra) = maximum(abs(sqrt(sum(((r.pts[k, i] - c[k]) / ra[k])^2 for k in 1:3)) - 1.0) for i in eachindex(r.ptMk) if r.ptMk[i] == 100)
+    cE = (1.5, 1.0, 0.0)
+    raE = (0.5, 0.4, 0.3)
+    exE = 2.0 / 3.0 * pi * prod(raE)
+    rHE = runWall3("half_ell", elp3("[1.5, 1.0, 0.0]", "[0.5, 0.4, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15)
+    check("wall3: a half ellipsoid on the floor, the body takes between 94 and 100 percent of its volume", 0.94 * exE < 9.0 - rHE.volume <= exE)
+    # With the octahedron surface of a half sphere this shape had cells with volumes near 1e-29.
+    check("wall3: a half ellipsoid on the floor, no cell has a volume near zero", rHE.minVol > 1e-7)
+    check("wall3: a half ellipsoid on the floor, a closed boundary with a marker on each face", rHE.over2 == 0 && rHE.nFaces == rHE.nBnd && rHE.allMarked && rHE.markers == Int32[1, 2, 3, 4, 5, 6, 100] && rHE.obs["wall"] == 5)
+    check("wall3: a half ellipsoid on the floor, the vertices of the body are near the ellipsoid and none is outside it", ellDev(rHE, cE, raE) < 0.08)
+    rHX = runWall3("half_ell_x", elp3("[3.0, 1.0, 0.75]", "[0.3, 0.45, 0.4]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15)
+    check("wall3: a half ellipsoid on the xmax face, a closed boundary, the record has the number 2", rHX.minVol > 1e-7 && rHX.over2 == 0 && rHX.nFaces == rHX.nBnd && rHX.allMarked && rHX.obs["wall"] == 2)
+    # Layers on the body only, and layers on the face and on the body.
+    for (nm, walls, what) in (("hel_body", "[100]", "the body only"), ("hel_floor", "[5, 100]", "the floor and the body"))
+        r = runWall3(nm, elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF(walls))
+        ex = 2.0 / 3.0 * pi * 0.45 * 0.35 * 0.3
+        check("wall3 face layers: a half ellipsoid, layers on $what, the body takes between 95 and 100 percent of its volume", 0.95 * ex < 9.0 - r.volume <= ex)
+        check("wall3 face layers: a half ellipsoid, layers on $what, positive volumes and a closed boundary with all markers", r.minVol > 0 && r.over2 == 0 && r.nFaces == r.nBnd && r.allMarked && r.markers == Int32[1, 2, 3, 4, 5, 6, 100])
+        check("wall3 face layers: a half ellipsoid, layers on $what, the vertices of the body lie on the ellipsoid", ellDev(r, cE, (0.45, 0.35, 0.3)) < 1e-9)
+        check("wall3 face layers: a half ellipsoid, layers on $what, the floor vertices lie on z = 0", all(abs(r.pts[3, i]) < 1e-12 for i in eachindex(r.ptMk) if r.ptMk[i] == 5 && 0 < r.pts[1, i] < 3 && 0 < r.pts[2, i] < 2))
+        check("wall3 face layers: a half ellipsoid, layers on $what, the layers reach 0.1197 above the top of the body", any(abs.(r.pts[3, :] .- (0.3 + 0.1197)) .< 2e-2))
+    end
+    # A half ellipsoid on the top face with layers.
+    rHT = runWall3("hel_top", elp3("[1.5, 1.0, 1.5]", "[0.4, 0.45, 0.35]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[6, 100]"))
+    check("wall3 face layers: a half ellipsoid on the top face, positive volumes, a closed boundary and vertices on the ellipsoid", rHT.minVol > 0 && rHT.over2 == 0 && rHT.nFaces == rHT.nBnd && rHT.allMarked && ellDev(rHT, (1.5, 1.0, 1.5), (0.4, 0.45, 0.35)) < 1e-9)
+    # The hierarchy of a half ellipsoid on a floor with layers.
+    rHP = runWall3("hel_hp", elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("projected"), out = "hel_hp_L1")
+    rHF = runWall3("hel_hf", elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]"); L = (3.0, 2.0, 1.5), h = 0.5, ho = 0.15, extra = layF("[5, 100]") * hyF("frozen"), out = "hel_hf_L1")
+    check("wall3 face layers: a half ellipsoid, hierarchy level 1 with projected, the vertices of the body lie on the ellipsoid", ellDev(rHP, cE, (0.45, 0.35, 0.3)) < 1e-9)
+    check("wall3 face layers: a half ellipsoid, hierarchy level 1 with frozen, the vertices of the body leave the ellipsoid", ellDev(rHF, cE, (0.45, 0.35, 0.3)) > 1e-3)
+    check("wall3 face layers: a half ellipsoid, hierarchy level 1, positive volumes and a closed boundary", rHP.minVol > 0 && rHF.minVol > 0 && rHP.over2 == 0 && rHP.nFaces == rHP.nBnd && rHP.allMarked)
+    # A fine surface: subdivision level 4. The springs act up to level 3, and each triangle is then split.
+    rHFi = runWall3("hel_fine", elp3("[0.8, 0.7, 0.0]", "[0.2, 0.2, 0.3]"); L = (1.6, 1.4, 1.0), h = 0.3, ho = 0.03)
+    check("wall3: a tall half ellipsoid on a fine mesh, positive volumes and a closed boundary", rHFi.minVol > 0 && rHFi.over2 == 0 && rHFi.nFaces == rHFi.nBnd && rHFi.allMarked)
+    check("wall3: a tall half ellipsoid on a fine mesh, the volume is within 0.05 percent of the exact value", abs(rHFi.volume - (2.24 - 2.0 / 3.0 * pi * 0.2 * 0.2 * 0.3)) < 5e-4 * 2.24)
+    eH1 = wallErr3("e_hel_face_only", elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n")
+    check("wall3 face layers: a face with layers and a half ellipsoid without layers is an error", eH1 !== nothing && occursin("needs layers of the same thickness", eH1))
+    eH2 = wallErr3("e_hel_two_rec", elp3("[1.5, 1.0, 0.0]", "[0.45, 0.35, 0.3]") * "boundary_layers:\n  - walls: [5]\n    first_height: 0.03\n    growth: 1.3\n    layers: 3\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n")
+    check("wall3 face layers: layers of different thickness on the face and on the half ellipsoid are an error", eH2 !== nothing && occursin("same thickness", eH2))
 end
 
 println("Cylinder and ellipsoid bodies (3-D)")
@@ -5205,12 +5247,12 @@ let
     check("ellipsoid, sphere and floor layers: the bodies take between 97 and 100 percent of their volume", 0.97 * exactB < 15.0 - sum(mB.vol) <= exactB)
     check("ellipsoid, sphere and floor layers: the layer numbers are 0 to 3", sort(unique(mB.cl)) == collect(0:3))
 
-    # A body on a face is still not possible.
+    # A half ellipsoid on a face, with layers on the body only.
     yFace = joinpath(ellDir, "face.yaml")
     write(yFace, hdrE * "obstacles:\n  - shape: ellipsoid\n    center: [1.2, 1.2, 0.0]\n    radii: [0.4, 0.3, 0.3]\n" *
                  "boundary_layers:\n  - walls: [100]\n    first_height: 0.02\n    growth: 1.3\n    layers: 2\n" * optE)
     eF = errmsg(() -> redirect_stdout(() -> genmain(yFace), devnull))
-    check("ellipsoid layers: an ellipsoid on a face is an error with a clear message", eF !== nothing && occursin("body on a wall", eF))
+    check("ellipsoid layers: a half ellipsoid on a face with layers on the body gives a mesh", eF === nothing)
 end
 
 println("Projected hierarchy on cylinders and ellipsoids (3-D)")

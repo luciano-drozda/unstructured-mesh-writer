@@ -7414,58 +7414,39 @@ function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Floa
     return (ang = sideAng[kWall], ids = sideIds[kWall], a1 = a1, a2 = a2)
 end
 
-# Build the vertices and the facets of a half ellipsoid. The center lies on the wall. The semi-axes
-# ra are in the order x, y, z. The axis number axis is normal to the wall. The value side is 0 for
-# a wall at the low end of the axis. It is 1 for the high end. The surface is an octahedron of the half space,
-# subdivided m times along each edge, with the vertices on the unit sphere and then scaled. The
-# function treats each edge as a spring with the mean length, as for the full ellipsoid. A vertex of
-# the rim moves along the rim only. The mesher needs triangles without an angle below 35 degrees,
-# so the function stops with an error for a body that is too stretched. Only a sphere is tested and
-# released, because a stretched half ellipsoid can give cells with no volume. The vertices of the rim lie
-# on the wall. They have the label rimLabel and the exact wall coordinate. A positive capOffset turns a half
-# sphere into a cap with its center that distance outside the wall. Return the angles and the
-# numbers of the rim vertices, in the order of increasing angle.
-function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int, side::Int,
-                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64,
-                                     capOffset::Float64 = 0.0)
-    c = (cx, cy, cz)
-    a1 = axis == 1 ? 2 : 1
-    a2 = axis == 3 ? 2 : 3
-    sg = side == 0 ? 1.0 : -1.0
-    q1 = ra[a1]; q2 = ra[a2]; qn = ra[axis]
-    m = max(2, ceil(Int, 0.5 * pi * max(q1, q2, qn) / h))
-    # The lattice of the octahedron: the vertex keys and the triangles.
-    index = Dict{NTuple{3,Int},Int}()
-    keysList = NTuple{3,Int}[]
-    function keyId(X::Int, Y::Int, Z::Int)
-        key = (X, Y, Z)
-        haskey(index, key) && return index[key]
-        push!(keysList, key)
-        index[key] = length(keysList)
-        return length(keysList)
+# Return the unit directions and the triangles of one half of an icosphere. The half is cut at a
+# great circle that is normal to a vertex of the icosahedron. With 1 or more subdivisions, edges
+# lie exactly on that circle, so no triangle is cut. The third component of a direction is 0 on the
+# circle and positive elsewhere.
+function _half_icosphere3(level::Int)
+    dirs, tris = _icosphere3(level)
+    t = (1.0 + sqrt(5.0)) / 2.0
+    len = sqrt(1.0 + t * t)
+    # The frame e1, e2, en. The vector en is the direction of the first vertex of the icosahedron.
+    en = (-1.0 / len, t / len, 0.0)
+    e1 = (0.0, 0.0, 1.0)
+    e2 = (en[2] * e1[3] - en[3] * e1[2], en[3] * e1[1] - en[1] * e1[3], en[1] * e1[2] - en[2] * e1[1])
+    idOf = zeros(Int, size(dirs, 1))
+    out = NTuple{3,Float64}[]
+    for k in 1:size(dirs, 1)
+        un = dirs[k, 1] * en[1] + dirs[k, 2] * en[2] + dirs[k, 3] * en[3]
+        un > -1.0e-9 || continue
+        push!(out, (dirs[k, 1] * e1[1] + dirs[k, 2] * e1[2] + dirs[k, 3] * e1[3],
+                    dirs[k, 1] * e2[1] + dirs[k, 2] * e2[2] + dirs[k, 3] * e2[3],
+                    un < 1.0e-9 ? 0.0 : un))
+        idOf[k] = length(out)
     end
-    tris = NTuple{3,Int}[]
-    for sx in (1, -1), sy in (1, -1)
-        vid(i, j) = keyId(sx * i, sy * j, m - i - j)
-        # A mirrored quadrant gets the reverse order, so every triangle has its normal on the outside.
-        for i in 0:m - 1, j in 0:m - 1 - i
-            t1 = (vid(i, j), vid(i + 1, j), vid(i, j + 1))
-            push!(tris, sx * sy > 0 ? t1 : (t1[1], t1[3], t1[2]))
-            if i + j <= m - 2
-                t2 = (vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
-                push!(tris, sx * sy > 0 ? t2 : (t2[1], t2[3], t2[2]))
-            end
-        end
-    end
-    n = length(keysList)
-    p1 = zeros(Float64, n); p2 = zeros(Float64, n); pn = zeros(Float64, n)
-    onRim = falses(n)
-    for k in 1:n
-        X, Y, Z = keysList[k]
-        len = sqrt(Float64(X * X + Y * Y + Z * Z))
-        p1[k] = q1 * X / len; p2[k] = q2 * Y / len; pn[k] = qn * Z / len
-        onRim[k] = Z == 0
-    end
+    half = NTuple{3,Int}[(idOf[a], idOf[b], idOf[c]) for (a, b, c) in tris if idOf[a] != 0 && idOf[b] != 0 && idOf[c] != 0]
+    return out, half
+end
+
+# Relax the surface of a half ellipsoid with the semi-axes q1, q2 (along the wall) and qn (normal
+# to the wall). Each edge is a spring with the mean length. A vertex of the rim stays on the wall.
+# Change p1, p2 and pn in place. Return the smallest angle of the triangles in degrees. A triangle
+# that turns over gives the angle 0.
+function _relax_half3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, onRim::AbstractVector{Bool},
+                       tris::Vector{NTuple{3,Int}}, q1::Float64, q2::Float64, qn::Float64)
+    n = length(p1)
     edgeA = Int[]; edgeB = Int[]
     seen = Set{Tuple{Int,Int}}()
     for (ia, ib, ic) in tris, (i, j) in ((ia, ib), (ib, ic), (ic, ia))
@@ -7501,17 +7482,140 @@ function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz
             p1[k] = r1 / rr; p2[k] = r2 / rr; pn[k] = rn / rr
         end
     end
-    # The smallest angle of the triangles.
+    for (a, b, c) in tris
+        nx = (p2[b] - p2[a]) * (pn[c] - pn[a]) - (pn[b] - pn[a]) * (p2[c] - p2[a])
+        ny = (pn[b] - pn[a]) * (p1[c] - p1[a]) - (p1[b] - p1[a]) * (pn[c] - pn[a])
+        nz = (p1[b] - p1[a]) * (p2[c] - p2[a]) - (p2[b] - p2[a]) * (p1[c] - p1[a])
+        nx * (p1[a] + p1[b] + p1[c]) + ny * (p2[a] + p2[b] + p2[c]) + nz * (pn[a] + pn[b] + pn[c]) > 0 || return 0.0
+    end
+    return _smallest_angle_half3(p1, p2, pn, tris)
+end
+
+# Return the smallest angle of the triangles of a surface, in degrees.
+function _smallest_angle_half3(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}})
     maxCos = 0.0
     for (ia, ib, ic) in tris, (i, j, k) in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib))
         ux = p1[j] - p1[i]; uy = p2[j] - p2[i]; uz = pn[j] - pn[i]
         wx = p1[k] - p1[i]; wy = p2[k] - p2[i]; wz = pn[k] - pn[i]
         maxCos = max(maxCos, (ux * wx + uy * wy + uz * wz) / (sqrt(ux * ux + uy * uy + uz * uz) * sqrt(wx * wx + wy * wy + wz * wz)))
     end
-    rad2deg(acos(maxCos)) >= 35.0 ||
-        error("the half ellipsoid is too stretched for the writer. The smallest angle of a surface triangle is $(round(rad2deg(acos(maxCos)), digits = 1)) degrees and the limit is 35. Use radii that differ by a factor of 1.5 or less.")
+    return rad2deg(acos(maxCos))
+end
+
+# Split each triangle of a half ellipsoid surface in 4. A new vertex is the midpoint of an edge. It
+# moves along the ray from the center onto the ellipsoid with the semi-axes q1, q2 and qn. Append the new
+# vertices to p1, p2 and pn. Return the new triangles. An edge of the rim gives a vertex of the rim.
+function _split_half3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}},
+                       q1::Float64, q2::Float64, qn::Float64)
+    cache = Dict{Tuple{Int,Int},Int}()
+    function midpoint(i::Int, j::Int)
+        return get!(cache, i < j ? (i, j) : (j, i)) do
+            m1 = 0.5 * (p1[i] + p1[j]); m2 = 0.5 * (p2[i] + p2[j]); mn = 0.5 * (pn[i] + pn[j])
+            r = sqrt((m1 / q1)^2 + (m2 / q2)^2 + (mn / qn)^2)
+            push!(p1, m1 / r); push!(p2, m2 / r); push!(pn, mn / r)
+            length(p1)
+        end
+    end
+    out = NTuple{3,Int}[]
+    for (a, b, c) in tris
+        ab = midpoint(a, b); bc = midpoint(b, c); ca = midpoint(c, a)
+        push!(out, (a, ab, ca)); push!(out, (b, bc, ab))
+        push!(out, (c, ca, bc)); push!(out, (ab, bc, ca))
+    end
+    return out
+end
+
+# Build the vertices and the facets of a half ellipsoid. The center lies on the wall. The semi-axes
+# ra are in the order x, y, z. The axis number axis is normal to the wall. The value side is 0 for
+# a wall at the low end of the axis. It is 1 for the high end. For a half sphere the surface is an
+# octahedron of the half space. Each edge has m parts. The vertices go on the unit sphere and are
+# then scaled. For unequal radii the surface is one half of a scaled icosphere. The mesher
+# needs triangles without small angles. A half sphere needs 35 degrees. A half ellipsoid needs 45
+# degrees, because with smaller angles the refinement made cells with no volume near the top. The
+# function takes the next subdivision level, up to 5, when the angle is smaller. The vertices of the
+# rim lie on the wall. They have the label rimLabel and the exact wall coordinate. A positive
+# capOffset turns the half body into a cap with its center that distance outside the wall. Return the
+# angles and the numbers of the rim vertices, in the order of increasing angle.
+function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int, side::Int,
+                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64,
+                                     capOffset::Float64 = 0.0)
+    c = (cx, cy, cz)
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    sg = side == 0 ? 1.0 : -1.0
+    q1 = ra[a1]; q2 = ra[a2]; qn = ra[axis]
+    isSphere = ra[1] == ra[2] == ra[3]
+    tris = NTuple{3,Int}[]
+    p1 = Float64[]; p2 = Float64[]; pn = Float64[]
+    onRim = falses(0)
+    edgeSize = 0.0
+    if isSphere
+        m = max(2, ceil(Int, 0.5 * pi * max(q1, q2, qn) / h))
+        # The lattice of the octahedron: the vertex keys and the triangles.
+        index = Dict{NTuple{3,Int},Int}()
+        keysList = NTuple{3,Int}[]
+        function keyId(X::Int, Y::Int, Z::Int)
+            key = (X, Y, Z)
+            haskey(index, key) && return index[key]
+            push!(keysList, key)
+            index[key] = length(keysList)
+            return length(keysList)
+        end
+        for sx in (1, -1), sy in (1, -1)
+            vid(i, j) = keyId(sx * i, sy * j, m - i - j)
+            # A mirrored quadrant gets the reverse order, so every triangle has its normal on the outside.
+            for i in 0:m - 1, j in 0:m - 1 - i
+                t1 = (vid(i, j), vid(i + 1, j), vid(i, j + 1))
+                push!(tris, sx * sy > 0 ? t1 : (t1[1], t1[3], t1[2]))
+                if i + j <= m - 2
+                    t2 = (vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
+                    push!(tris, sx * sy > 0 ? t2 : (t2[1], t2[3], t2[2]))
+                end
+            end
+        end
+        n = length(keysList)
+        p1 = zeros(Float64, n); p2 = zeros(Float64, n); pn = zeros(Float64, n)
+        onRim = falses(n)
+        for k in 1:n
+            X, Y, Z = keysList[k]
+            len = sqrt(Float64(X * X + Y * Y + Z * Z))
+            p1[k] = q1 * X / len; p2[k] = q2 * Y / len; pn[k] = qn * Z / len
+            onRim[k] = Z == 0
+        end
+        minAngle = _relax_half3!(p1, p2, pn, onRim, tris, q1, q2, qn)
+        minAngle >= 35.0 ||
+            error("the half sphere surface has an angle of $(round(minAngle, digits = 1)) degrees and the limit is 35.")
+        edgeSize = 0.5 * pi / m * max(q1, q2, qn)
+    else
+        level = _sphere_level3(max(q1, q2, qn), h)
+        minAngle = 0.0
+        while true
+            # The springs distort a fine surface of a long body. So they act up to level 3 only. A finer
+            # surface comes from splitting each triangle of the relaxed surface in 4.
+            level0 = min(level, 3)
+            dirs, tris = _half_icosphere3(level0)
+            p1 = Float64[q1 * d[1] for d in dirs]; p2 = Float64[q2 * d[2] for d in dirs]; pn = Float64[qn * d[3] for d in dirs]
+            onRim = BitVector([d[3] == 0.0 for d in dirs])
+            minAngle = _relax_half3!(p1, p2, pn, onRim, tris, q1, q2, qn)
+            for _ in level0 + 1:level
+                tris = _split_half3!(p1, p2, pn, tris, q1, q2, qn)
+            end
+            if level > level0
+                onRim = BitVector([v == 0.0 for v in pn])
+                minAngle = min(minAngle, _smallest_angle_half3(p1, p2, pn, tris))
+            end
+            (minAngle >= 45.0 || level >= 5) && break
+            level += 1
+        end
+        minAngle >= 45.0 ||
+            error("the half ellipsoid is too stretched for the writer. " *
+                  (minAngle == 0.0 ? "A triangle of its surface turns over." : "The smallest angle of a surface triangle is $(round(minAngle, digits = 1)) degrees and the limit is 45.") *
+                  " Use radii with a largest to smallest ratio of 1.5 or less.")
+        edgeSize = 1.0515 / 2^level * max(q1, q2, qn)
+    end
+    n = length(p1)
     # The jitter is 0.2 percent of the mean edge, and the same for every run.
-    jitter = 0.002 * 0.5 * pi / m * max(q1, q2, qn)
+    jitter = 0.002 * edgeSize
     u = _uniform_stream(3000 + label + 7 * _WALL_SEED[], 3 * n)
     ids = zeros(Int, n)
     for k in 1:n
@@ -7521,9 +7625,9 @@ function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz
         rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
         r1 /= rr; r2 /= rr; rn /= rr
         if capOffset > 0.0
-            # A cap of a sphere with the center outside the face. The polar angle of a vertex of the half sphere
-            # is scaled so that the rim reaches the face. The lateral coordinates follow.
-            Rc = q1
+            # A cap with its center outside the face. Scale the polar angle of each vertex so that the rim
+            # reaches the face. Use the frame where the body is a unit sphere. The lateral coordinates follow.
+            Rc = qn
             thMax = acos(capOffset / Rc)
             th = acos(min(1.0, max(-1.0, rn / Rc)))
             thNew = th * thMax / (0.5 * pi)
@@ -8158,8 +8262,8 @@ function _wall_contacts3(obs, box::Tuple)
     faces = Int[]
     if shape == "sphere" || shape == "ellipsoid"
         # The center lies on a face. The body is a half sphere or a half ellipsoid.
-        # A reduced sphere on a face with layers has its center outside the box by wall_offset. It is a cap.
-        off = shape == "sphere" ? Float64(get(obs, "wall_offset", 0.0)) : 0.0
+        # A reduced sphere or ellipsoid on a face with layers has its center outside the box by wall_offset. It is a cap.
+        off = Float64(get(obs, "wall_offset", 0.0))
         for d in 1:3
             abs(c[d] + off) <= tol && push!(faces, 2 * d - 1)
             abs(c[d] - box[d] - off) <= tol && push!(faces, 2 * d)
@@ -8214,8 +8318,6 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             half = Float64.(ra)
             maximum(half) / minimum(half) <= 3.0 ||
                 error("obstacle $idx: the largest radius is more than 3 times the smallest radius. The writer does not mesh such a thin ellipsoid.")
-            isempty(_wall_contacts3(obs, box)) ||
-                error("obstacle $idx: an ellipsoid cannot stand on a face of the box yet. Use a sphere, or move the ellipsoid away from the face.")
         else
             he = get(obs, "half_extents", nothing)
             (he === nothing || length(he) != 3 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 3 positive entries")
@@ -8775,12 +8877,13 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
                 # A half sphere or a half ellipsoid with its center on the face. The lattice sees the box of the half body.
                 # A cap has its center outside the face. Its height is R - off and its footprint has the radius sqrt(R^2 - off^2).
                 ra = obsKind[i] == 1 ? (obsHx[i], obsHx[i], obsHx[i]) : (obsHx[i], obsHy[i], obsHz[i])
-                off = obsKind[i] == 1 ? obsOff[i] : 0.0
-                foot = off > 0.0 ? sqrt(ra[1]^2 - off^2) : ra[1]
+                off = obsOff[i]
                 hCap = ra[dC] - off
                 half = [ra[1] + hObsUsed, ra[2] + hObsUsed, ra[3] + hObsUsed]
                 if off > 0.0
-                    half = [foot + hObsUsed, foot + hObsUsed, foot + hObsUsed]
+                    # The footprint of a cap is the section of the ellipsoid by the face.
+                    shrink = sqrt(1.0 - (off / ra[dC])^2)
+                    half = [ra[1] * shrink + hObsUsed, ra[2] * shrink + hObsUsed, ra[3] * shrink + hObsUsed]
                 end
                 half[dC] = 0.5 * hCap
                 ctr = [obsCx[i], obsCy[i], obsCz[i]]
@@ -9888,7 +9991,15 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         elseif obs["shape"] == "ellipsoid"
             # The reduced ellipsoid has the semi-axes r + T. Its distance to the true ellipsoid is T on the axes
             # and a little less between them. The column of a vertex ends at the nearest point of the true ellipsoid.
-            push!(obsR, Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i]))
+            rec = Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i])
+            # A half ellipsoid on a face with layers: the reduced ellipsoid is a cap, as for a half sphere.
+            for f3 in _wall_contacts3(obs, Tuple(L))
+                axE, hiE = _side_axis_high(3, f3)
+                tE = hiE ? highT[axE] : lowT[axE]
+                _check_body_on_layered_face3(i - 1, f3, tE, tObs[i], "half ellipsoid")
+                tE > 0 && (rec["wall_offset"] = tE)
+            end
+            push!(obsR, rec)
         elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
             rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
             sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L)) : Int[]
@@ -9976,6 +10087,32 @@ function _round_rim_band(pts::Matrix{Float64}, ptMk, dist::Vector{Float64}, cent
     return max(band, 1.05 * rho * (1.0 - cos(0.5 * gap)))
 end
 
+# Find how far a vertex of the rim of a half ellipsoid on a face can lie inside the rim of the layer tops.
+# The method is that of _round_rim_band, in the frame where the reduced ellipsoid is a unit sphere. The
+# result is a length along the smallest semi-axis. Return at least 10 percent of the thickness.
+function _ellipsoid_rim_band(pts::Matrix{Float64}, ptMk, w)
+    band = 0.1 * w.T
+    r = w.half .+ w.T
+    norm2(i) = sum(((pts[i, a] - w.center[a]) / r[a])^2 for a in 1:3)
+    ids = Int[i for i in 1:size(pts, 1) if 1 <= ptMk[i] <= 6 && abs(sqrt(norm2(i)) - 1.0) < 1.0e-9]
+    length(ids) >= 3 || return band
+    axis = 0
+    for a in 1:3
+        vals = pts[ids, a]
+        maximum(vals) - minimum(vals) < 1.0e-9 * max(1.0, maximum(r)) && (axis = a)
+    end
+    axis == 0 && return band
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    angs = sort(Float64[atan((pts[i, a2] - w.center[a2]) / r[a2], (pts[i, a1] - w.center[a1]) / r[a1]) for i in ids])
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    rho = sqrt(max(1.0 - ((pts[ids[1], axis] - w.center[axis]) / r[axis])^2, 0.0))
+    return max(band, 1.05 * rho * (1.0 - cos(0.5 * gap)) * minimum(r))
+end
+
 # Find how far a vertex of the rim of a cylinder on a face can lie inside the circle of the layer tops.
 # The mesher splits a long segment of the rim and puts the new vertex on the chord. The distance is the sag of
 # the longest segment. The segments are found from the vertices on the face that lie exactly on the circle.
@@ -10048,15 +10185,18 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && dist[i] > w.T - rimBand && dist[i] < 1.1 * w.T)
             elseif w.kind == :ellipsoid
                 # The top vertices lie on the reduced ellipsoid. A half ellipsoid on a face also has its rim on the face.
-                # A rim vertex has the marker of the face. A vertex that splits a segment of the rim lies a little inside
-                # the reduced ellipsoid. So the band is 10 percent of T, measured along the smallest semi-axis.
+                # A rim vertex has the marker of the face. A vertex that splits a segment of the rim lies inside
+                # the reduced ellipsoid by the sag of the segment. The band is at least 10 percent of T.
                 ptMk === nothing && error("internal error: an ellipsoid wall needs the markers of the vertices")
+                if rimBand < 0.0
+                    rimBand = _ellipsoid_rim_band(pts, ptMk, w)
+                end
                 sq = 0.0
                 for a in 1:3
                     sq += ((pts[i, a] - w.center[a]) / (w.half[a] + w.T))^2
                 end
-                offR = abs(sqrt(sq) - 1.0) * (minimum(w.half) + w.T)
-                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && offR < 0.1 * w.T)
+                offR = (sqrt(sq) - 1.0) * (minimum(w.half) + w.T)
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 6 && offR < 0.1 * w.T && offR > -rimBand)
             elseif w.kind == :cylinder
                 # The 3-D mesher puts some vertices on the flat facets of the cylinder. A cylinder on a face
                 # has its rim on the box face. A rim vertex has the marker of the face.
@@ -10105,7 +10245,7 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
                 walls[j].kind == :plane || (walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 3 && walls[j].kind == :cylinder && jBox == 0 && (jBox = j) > 0) ||
                     (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
-                    (dim == 3 && walls[j].kind == :sphere && jSph == 0 && (jSph = j) > 0) ||
+                    (dim == 3 && (walls[j].kind == :sphere || walls[j].kind == :ellipsoid) && jSph == 0 && (jSph = j) > 0) ||
                     (dim == 2 && walls[j].kind == :polygon && jPoly == 0 && (jPoly = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
@@ -10115,7 +10255,30 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             for j in js
                 j == jBox || j == jCirc || j == jPoly || j == jSph || (feet[i, walls[j].axis] = walls[j].coord)
             end
-            if jSph > 0
+            if jSph > 0 && walls[jSph].kind == :ellipsoid
+                # A half ellipsoid on a plane in 3-D: the foot is the point of the ellipse where the ellipsoid meets
+                # the plane. It is the point nearest to the vertex, as for the other columns of the ellipsoid.
+                we = walls[jSph]
+                jPl = first(j for j in js if j != jSph)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of an ellipsoid and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                abs(walls[jPl].coord - we.center[aN]) < 1.0e-9 * maximum(we.half) || error("boundary_layers: the layer tops of an ellipsoid and of a plane meet at a vertex, and the center of the ellipsoid is not on the plane.")
+                q = reshape(Float64[pts[i, 1], pts[i, 2], pts[i, 3]], 1, 3)
+                q[1, aN] = we.center[aN]
+                f = zeros(Float64, 1, 3); d = zeros(Float64, 1)
+                closest_point_ellipsoid_kernel(1, q, we.center, we.half, f, d)
+                if d[1] == 0.0
+                    # The vertex is inside the true ellipse in the plane. The foot is on the ray from the axis.
+                    sq = sqrt(sum(((q[1, a] - we.center[a]) / we.half[a])^2 for a in 1:3))
+                    sq > 0 || error("boundary_layers: a vertex on the axis of an ellipsoid has the layer tops of the ellipsoid and of a plane.")
+                    for a in 1:3
+                        f[1, a] = we.center[a] + (q[1, a] - we.center[a]) / sq
+                    end
+                end
+                for a in 1:3
+                    feet[i, a] = a == aN ? walls[jPl].coord : f[1, a]
+                end
+            elseif jSph > 0
                 # A half sphere on a plane in 3-D: the foot is the point of the circle where the sphere meets the plane.
                 # It lies in the plane, on the line from the axis of the sphere through the vertex.
                 ws = walls[jSph]
@@ -11426,7 +11589,7 @@ end
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     for (i, obs) in enumerate(cfg["obstacles"])
-        isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere", "cylinder") ||
+        isempty(_wall_contacts3(obs, cfg["box_length"])) || obs["shape"] in ("box", "sphere", "cylinder", "ellipsoid") ||
             error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
     end
     per = cfg["periodic"]
@@ -11462,6 +11625,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         elseif obs["shape"] == "ellipsoid"
             obsKind[i] = 4
             obsHx[i], obsHy[i], obsHz[i] = Float64.(obs["radii"])
+            obsOffR[i] = Float64(get(obs, "wall_offset", 0.0))
         else
             obsKind[i] = 2
             obsHx[i], obsHy[i], obsHz[i] = obs["half_extents"]

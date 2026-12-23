@@ -642,7 +642,7 @@ obstacles:
     axis: z
 ```
 
-The face of the box has a round hole. The lattice has a square around the footprint. The square is larger than the disk by one cell of size `mesh_size_obstacle`, so the body needs a gap of that size to the other sides of the box and to the other bodies. The writer fills the ring between the square and the rim with triangles. The side and the top of the cylinder have the marker 100 + i. A vertex of the rim has the marker of the face. A cylinder that lies along a face is not a contact and is an error. A sphere can stand on a face: its center lies on the face (for example `center: [1.5, 1.0, 0.0]` with `radius: 0.4`), and the body is a half sphere with a round footprint, handled like the cylinder. The rest of the sphere must stay inside the box. An ellipsoid on a face is an error, because a stretched half ellipsoid can give cells with no volume. Hierarchies work with `boundary: frozen`. A cylinder on a face can have `boundary_layers` (see "Layers on a cylinder (3-D)").
+The face of the box has a round hole. The lattice has a square around the footprint. The square is larger than the disk by one cell of size `mesh_size_obstacle`, so the body needs a gap of that size to the other sides of the box and to the other bodies. The writer fills the ring between the square and the rim with triangles. The side and the top of the cylinder have the marker 100 + i. A vertex of the rim has the marker of the face. A cylinder that lies along a face is not a contact and is an error. A sphere can stand on a face: its center lies on the face (for example `center: [1.5, 1.0, 0.0]` with `radius: 0.4`), and the body is a half sphere with a round footprint, handled like the cylinder. The rest of the sphere must stay inside the box. An ellipsoid can also stand on a face (see "A half ellipsoid on a face (3-D)" below). Hierarchies work with `boundary: frozen` and `boundary: projected`. A cylinder on a face can have `boundary_layers` (see "Layers on a cylinder (3-D)").
 
 ### Layers on a body on a wall (2-D)
 
@@ -654,7 +654,7 @@ The side that carries the body can have layers too. The body can be a rectangle,
 
 ### Layers on a body on a wall (3-D)
 
-A box, a half sphere or a cylinder on a face of the box can have layers (for the cylinder see the next section). Name its marker (100, 101, …) in a record of `boundary_layers`, as for a free body. The face that carries the body can have layers for all three bodies (see "A box or a cylinder on a face with layers (3-D)" below). The writer meshes a reduced domain. The reduced box grows by T on all sides, except at the face, where it stays flush. The reduced half sphere has the radius r + T and its center on the face. The layers fill the space between the reduced body and the true body. The columns of the layers end on the true body, so the markers, the volume and the boundary area are exact for a box. The dome of a half sphere has the usual facet error. The face of the box keeps the hole of the footprint, and the footprint does not change with the layers. The vertices of the rim of a half sphere have the marker of the box face.
+A box, a half sphere, a half ellipsoid or a cylinder on a face of the box can have layers (for the cylinder see the next section). Name its marker (100, 101, …) in a record of `boundary_layers`, as for a free body. The face that carries the body can have layers for all these bodies (see "A box or a cylinder on a face with layers (3-D)" below). The writer meshes a reduced domain. The reduced box grows by T on all sides, except at the face, where it stays flush. The reduced half sphere has the radius r + T and its center on the face. The layers fill the space between the reduced body and the true body. The columns of the layers end on the true body, so the markers, the volume and the boundary area are exact for a box. The dome of a half sphere has the usual facet error. The face of the box keeps the hole of the footprint, and the footprint does not change with the layers. The vertices of the rim of a half sphere have the marker of the box face.
 
 ```yaml
 obstacles:
@@ -668,13 +668,32 @@ boundary_layers:
     layers: 3
 ```
 
-Keep the bodies apart by more than two layer thicknesses plus a few cells of `mesh_size_obstacle`. Two bodies that are closer give cells with a dihedral angle below 1 degree. An ellipsoid on a face is an error. Hierarchies work with `boundary: frozen`.
+Keep the bodies apart by more than two layer thicknesses plus a few cells of `mesh_size_obstacle`. Two bodies that are closer give cells with a dihedral angle below 1 degree. Hierarchies work with `boundary: frozen` and `boundary: projected`.
 
 A half sphere can need more than one try in some cases. The refinement of a facet of the body can run without end for some radius and size combinations. The writer then stops this try and meshes again with another jitter of the half sphere, up to six times. The log shows a `[warn]` line for each failed try.
 
+#### A half ellipsoid on a face (3-D)
+
+An ellipsoid with its center on a face of the box is a half ellipsoid. Give the three radii as for a free ellipsoid:
+
+```yaml
+obstacles:
+  - shape: ellipsoid
+    center: [1.5, 1.0, 0.0]
+    radii: [0.45, 0.35, 0.3]
+```
+
+The surface is one half of a scaled icosphere. Every surface triangle needs angles of 45 degrees or more. All shapes with the largest radius at most 1.5 times the smallest radius pass. Some flatter shapes also pass. The writer stops with an error for a shape that is too stretched. A half ellipsoid with three equal radii gets the surface of a half sphere.
+
+Layers work on the body alone or on the body and the face, in one record with one thickness. For a face with layers the reduced body is a cap: its radii are r + T, and its center lies outside the reduced face at the distance T. A junction column ends on the ellipse where the true body meets the face.
+
+A coarse surface with thick layers can fail. With `mesh_size_obstacle` near two thirds of the smallest radius and a total layer thickness of half that radius or more, the writer can stop with "layer prisms overlap" or "the refinement of facet ... does not end". Use a smaller `mesh_size_obstacle`.
+
+On a refined level of a hierarchy, the rim of a round body on a face (a half sphere, a half ellipsoid or a cylinder) keeps the polygon of level 0. The midpoint of a rim edge stays on the straight edge, also with `boundary: projected`. It lies inside the true rim by up to the sag of the edge.
+
 #### A box or a cylinder on a face with layers (3-D)
 
-A box, a cylinder or a half sphere can stand on a face that has layers. Put the face and the body in one record of `boundary_layers`, for example `walls: [5, 100]`. The face and the body need the same thickness. The writer stops with an error when the body has no layers or when the record of the body has another thickness. With a hierarchy and `first_height_at: finest`, level 0 has a first height of 2^(levels - 1) times the value of the config. Two bodies then need a larger gap, because the grown bodies of level 0 must not overlap. For a half sphere the reduced body is a cap. Its center lies outside the reduced face, at the distance T, and its radius is r + T. The layers of the dome and the layers of the face meet in a junction column. The foot of this column is on the face, on the rim of the half sphere. The vertices of the dome stay exactly on the sphere, and the floor stays exactly on the plane. With `boundary: projected`, the hierarchy keeps the vertices of the dome on the sphere.
+A box, a cylinder, a half sphere or a half ellipsoid can stand on a face that has layers. Put the face and the body in one record of `boundary_layers`, for example `walls: [5, 100]`. The face and the body need the same thickness. The writer stops with an error when the body has no layers or when the record of the body has another thickness. With a hierarchy and `first_height_at: finest`, level 0 has a first height of 2^(levels - 1) times the value of the config. Two bodies then need a larger gap, because the grown bodies of level 0 must not overlap. For a half sphere the reduced body is a cap. Its center lies outside the reduced face, at the distance T, and its radius is r + T. The layers of the dome and the layers of the face meet in a junction column. The foot of this column is on the face, on the rim of the half sphere. The vertices of the dome stay exactly on the sphere, and the floor stays exactly on the plane. With `boundary: projected`, the hierarchy keeps the vertices of the dome on the sphere.
 
 The reduced domain has the reduced face at the distance T from the true face. The reduced body stands on the reduced face. A box grows by T along the face and away from it. A cylinder has the radius r + T and is T longer at the free end. The two walls meet at the circle (or the rectangle) where the reduced body touches the reduced face. A vertex on this line is on the layer tops of both walls. Its column goes to the corner of the true body and the true face. This is the mitre of a concave corner, as in 2-D. The column makes 45 degrees with both walls and is the square root of 2 times T long. The columns of the vertices on the face go straight down. The columns of the vertices on the body go straight in. So the prisms of the corner fill the space between the true corner and the reduced corner without a gap.
 
@@ -705,7 +724,7 @@ The volume of the body is the one of the flat facets, as without layers.
 
 ### Layers on an ellipsoid (3-D)
 
-An ellipsoid can have layers. It must not stand on a face of the box (an ellipsoid cannot do that, with or without layers). Name its marker in a record of `boundary_layers`:
+An ellipsoid can have layers. For an ellipsoid on a face of the box see "A half ellipsoid on a face (3-D)". Name its marker in a record of `boundary_layers`:
 
 ```yaml
 obstacles:
@@ -755,7 +774,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4541 checks and no failure (v0.0.90, 97 parts, 82 outputs compared, on 2 cores in about 55 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4564 checks and no failure (v0.0.91, 105 parts, 82 outputs compared, on 2 cores in about 66 minutes). See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -764,7 +783,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 97 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 55 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2138908, v0.0.90) all 97 parts took 609 s (10 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (604 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.90 has 4543 checks, and the sandbox run has 4541. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 105 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 66 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2138951, v0.0.91) all 105 parts took 624 s (10 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Boundary layers on bodies on a wall (2-D)" (618 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.91 has 4566 checks, and the sandbox run has 4564. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

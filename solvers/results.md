@@ -379,6 +379,17 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T41: a half ellipsoid on a floor with layers (v0.0.91)
+
+The case `flow_wall3d_halfelllay` has a box of 5.0 by 2.4 by 2.0. A half ellipsoid (radii 0.5, 0.4, 0.35) stands on the floor. A free ellipsoid (radii 0.4, 0.3, 0.3) is above the floor. The floor and both bodies are in one record with 3 layers, the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a projected boundary. The job (2138953) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 31930 and 255440 cells.
+
+| Level | Cells | CPU and GPU, largest relative difference after 10 steps | Momentum iterations (CPU and GPU) | Pressure iterations (CPU and GPU) |
+|---|---|---|---|---|
+| 0 | 31930 | 6.0e-13 (pressure) | 16, 17, 15 | 206 |
+| 1 | 255440 | 2.3e-14 (pressure) | 35, 37, 39 | 18 |
+
+The iteration counts are equal on the CPU and on the GPU, and the finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 1.08943, the largest speed 0.51676 and the change 2.4e-4. It took 21.0 s.
+
 ## T40: a half sphere and a cylinder on a floor with layers (v0.0.90)
 
 The case `flow_wall3d_halfsphlay` has a box of 5.0 by 2.4 by 2.0. A half sphere (radius 0.45) and a cylinder (radius 0.3, length 0.8) stand on the floor. The floor and both bodies are in one record with 3 layers, the first height 0.03 and the growth 1.3. The hierarchy has 2 levels with a projected boundary. The job (2138914) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 29749 and 237992 cells.
@@ -683,6 +694,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 33. **Bodies on a face with layers on the GPU (v0.0.89).** A cylinder and a box that stand on a floor with layers run on the A30, with a projected hierarchy. The GPU and the CPU agree to 4.0e-12 or better, with equal iteration counts (T39). The mitre columns at the junction are ordinary columns for the solver.
 
 34. **A half sphere on a face with layers on the GPU (v0.0.90).** A half sphere and a cylinder that stand on a floor with layers run on the A30, with a projected hierarchy. The GPU and the CPU agree to 2.5e-12 or better, with equal iteration counts (T40).
+
+35. **A half ellipsoid on a face with layers on the GPU (v0.0.91).** A half ellipsoid on a floor with layers and a free ellipsoid run on the A30, with a projected hierarchy. The GPU and the CPU agree to 6.0e-13 or better, with equal iteration counts (T41).
 
 ## Reproduce
 
