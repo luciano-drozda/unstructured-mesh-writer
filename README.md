@@ -590,7 +590,7 @@ The writer stops with an error when the offset line crosses itself, for example 
 
 ### Bodies on a wall (2-D and 3-D)
 
-A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box` or `cylinder` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
+A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box`, `cylinder`, `sphere` or `ellipsoid` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
 
 | Shape | Contact |
 |---|---|
@@ -631,7 +631,7 @@ obstacles:
     half_extents: [0.4, 0.4, 0.4]
 ```
 
-The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only and no periodic face. A step works too (see "A body in a box with a step (3-D)"). The body can have `boundary_layers` (see "Layers on a body on a wall (3-D)"). The other 3-D shapes (`sphere`, `cylinder`, `ellipsoid`) cannot touch a face yet. Hierarchies work with `boundary: frozen`.
+The face of the box has a hole at the footprint. The body has its 5 other faces with the marker 100 + i. The writer builds one lattice for the box and puts lines on the faces of every body on a wall. So the footprint needs no special size. The cells of the lattice that lie in the extent of a body have the size `mesh_size_obstacle`, and the other cells have the size `mesh_size`. A vertex on the box face and on the body has the marker of the box face. The face markers in `boundary/face_markers` follow the faces. The group of the obstacle has the attribute `wall`, the number of the box face (1 and 2 for x, 3 and 4 for y, 5 and 6 for z, low then high). The rules of the 2-D case hold: one face only and no periodic face. A step works too (see "A body in a box with a step (3-D)"). The body can have `boundary_layers` (see "Layers on a body on a wall (3-D)"). The shapes `cylinder`, `sphere` and `ellipsoid` can also touch a face, as the next paragraphs say. Hierarchies work.
 
 A `cylinder` stands on a face of the box when one end of the cylinder lies on the face and its axis is normal to the face. The footprint is a disk.
 
