@@ -80,11 +80,21 @@ structured types.
 
 An obstacle record has the keys shape, center, and one more key.
     triangle: shape circle with radius, or shape rectangle with
-              half_extents (2 entries).
+              half_extents (2 entries). Three more shapes give a body
+              with a polygon outline: polygon with points (and an
+              optional transform), naca4 with code and chord, and
+              ellipse with radii. See the README, section "Bodies with
+              a polygon outline".
     tetra:    shape sphere with radius, or shape box with
-              half_extents (3 entries).
-An obstacle that crosses or touches the box is an error. Two obstacles
-with overlapping bounding boxes are an error.
+              half_extents (3 entries). Two more shapes: cylinder
+              with radius, length and axis (x, y or z), and ellipsoid
+              with radii (3 entries). See the README, section "Cylinders
+              and ellipsoids (3-D)".
+An obstacle that crosses the box is an error. Two obstacles with
+overlapping bounding boxes are an error. In a triangle mesh, a body can
+stand on one side of the box (see the README, section "Bodies on a wall
+(2-D)"). A box in a tetra mesh can stand on one face of the box. A body
+that touches two sides, or only one point of a side, is an error.
 
 The key step makes a backward-facing step. It has the keys length (xs)
 and height (h). The step is the block [0, xs] x [0, h] of the box. In 3-D
@@ -132,10 +142,12 @@ Keys in hierarchy (a mesh hierarchy for geometric multigrid):
                         With frozen the new boundary vertices are edge
                         midpoints, so an obstacle keeps the polygon
                         (polyhedron) of level 0. With projected the
-                        midpoints of a circle or a sphere move onto it.
-                        The boundary layers move with it. Other shapes
-                        and the box sides do not move. The writer stops
-                        when a fine cell would turn inside out.
+                        midpoints of a circle, a sphere, a cylinder or
+                        an ellipsoid move onto it. The boundary layers
+                        move with it. Other shapes and the box sides do
+                        not move. A fine cell that would turn inside out
+                        gets its midpoints pulled back (3-D). The writer
+                        stops when the cell still turns inside out.
     max_cells           Limit on the cells of the finest level. The
                         writer stops with an error before it refines
                         when the estimate is above the limit.
@@ -246,8 +258,8 @@ _diff_modes() = ("adjoint", "tangent")
 _gpu_backends() = ("cuda", "amdgpu", "metal", "jacc")
 
 # The obstacle shapes that each dimension accepts.
-_obstacle_shapes_2d() = ("circle", "rectangle")
-_obstacle_shapes_3d() = ("sphere", "box")
+_obstacle_shapes_2d() = ("circle", "rectangle", "polygon", "naca4", "ellipse")
+_obstacle_shapes_3d() = ("sphere", "box", "cylinder", "ellipsoid")
 
 # The vertex pairs of the edges of one triangle and of one tetrahedron,
 # as local vertex numbers.
@@ -1036,6 +1048,7 @@ end
 # ── 2-D Delaunay kernels ──────────────────────────────────────────────
 
 # size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy,
+#                      polyStart, polyX, polyY,
 #                      nObs, stepL, stepH, hMax, hObs, grading, h)
 #
 # Compute the target size at each query point. The target size is hObs
@@ -1045,11 +1058,15 @@ end
 # px: x coordinate of each query point
 # py: y coordinate of each query point
 # n: number of query points
-# obsKind: length-nObs array. 1 means circle. 2 means rectangle.
-# obsCx: x coordinate of each obstacle center
-# obsCy: y coordinate of each obstacle center
-# obsHx: radius of a circle, or half the x extent of a rectangle
-# obsHy: radius of a circle, or half the y extent of a rectangle
+# obsKind: length-nObs array. 1 means circle. 2 means rectangle. 3 means polygon.
+# obsCx: x coordinate of each obstacle center (a point inside a polygon)
+# obsCy: y coordinate of each obstacle center (a point inside a polygon)
+# obsHx: radius of a circle, or half the x extent of a rectangle (0 for a polygon)
+# obsHy: radius of a circle, or half the y extent of a rectangle (0 for a polygon)
+# polyStart: length nObs+1. Obstacle k has its polygon points in polyX and
+#   polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
@@ -1057,7 +1074,7 @@ end
 # hObs: target size on obstacle boundaries and on the step
 # grading: growth of the target size per unit of distance
 # h: length-n output array
-function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, hMax, hObs, grading, h)
+function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, hMax, hObs, grading, h)
     for i = 1:n
         x = px[i]
         y = py[i]
@@ -1073,6 +1090,19 @@ function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, nO
                 ox = max(qx, 0.0)
                 oy = max(qy, 0.0)
                 dk = abs(sqrt(ox * ox + oy * oy) + min(max(qx, qy), 0.0))
+            end
+            if obsKind[k] == 3
+                # Distance to the closed polygon: the minimum over its segments.
+                dk = 1.0e30
+                for sg = polyStart[k]:polyStart[k + 1] - 2
+                    ex = polyX[sg + 1] - polyX[sg]
+                    ey = polyY[sg + 1] - polyY[sg]
+                    t = ((x - polyX[sg]) * ex + (y - polyY[sg]) * ey) / max(ex * ex + ey * ey, 1.0e-300)
+                    t = max(0.0, min(1.0, t))
+                    fx = x - polyX[sg] - t * ex
+                    fy = y - polyY[sg] - t * ey
+                    dk = min(dk, sqrt(fx * fx + fy * fy))
+                end
             end
             d = min(d, dk)
         end
@@ -1322,12 +1352,16 @@ function segment_encroach_2d_kernel(segV, vx, vy, ids, tx, ty, nIds, flag)
     return nothing
 end
 
-# segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, ids, nIds, sx, sy)
+# segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx,
+#                               apexList, nApex, ids, nIds, sx, sy)
 #
 # Compute the split point of each listed segment. A straight segment
 # splits at its midpoint. A segment of a circle splits at its midpoint
 # moved onto the circle. The refined boundary then stays an inscribed
-# polygon.
+# polygon. A straight segment with an acute apex at one end splits at a
+# power of two from the apex. The power is the one nearest to half the
+# length. The two sides of an acute tip then get points on the same
+# concentric circles, and the refinement near the tip ends.
 #
 # segV: segment-to-vertex array with 2 columns
 # segCurve: for each segment, 0 if the segment is straight, or the
@@ -1337,11 +1371,13 @@ end
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of each circle
+# apexList: vertex numbers of the acute tips of the input
+# nApex: number of entries in apexList
 # ids: list of segment numbers
 # nIds: number of entries in ids
 # sx: output array for the x coordinate of the split point
 # sy: output array for the y coordinate of the split point
-function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, ids, nIds, sx, sy)
+function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obsHx, apexList, nApex, ids, nIds, sx, sy)
     for k = 1:nIds
         s = ids[k]
         a = segV[s, 1]
@@ -1362,12 +1398,42 @@ function segment_split_point_2d_kernel(segV, segCurve, vx, vy, obsCx, obsCy, obs
             sx[k] = cx + dx * scale
             sy[k] = cy + dy * scale
         end
+        if curve == 0
+            # Find out whether an end of the segment is an acute tip. The loop carries a value.
+            apexSide = 0
+            for q = 1:nApex
+                if apexList[q] == a
+                    apexSide = 1
+                end
+                if apexList[q] == b
+                    apexSide = 2
+                end
+            end
+            if apexSide > 0
+                ox = vx[a]
+                oy = vy[a]
+                ex = vx[b] - vx[a]
+                ey = vy[b] - vy[a]
+                if apexSide == 2
+                    ox = vx[b]
+                    oy = vy[b]
+                    ex = vx[a] - vx[b]
+                    ey = vy[a] - vy[b]
+                end
+                len = sqrt(ex * ex + ey * ey)
+                # The power of two nearest to half the length, on a logarithmic scale.
+                d = exp(0.6931471805599453 * floor(log(0.5 * len) / 0.6931471805599453 + 0.5))
+                sx[k] = ox + ex * d / len
+                sy[k] = oy + ey * d / len
+            end
+        end
     end
     return nothing
 end
 
 # point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx,
-#                                obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+#                                obsCy, obsHx, obsHy, polyStart, polyX,
+#                                polyY, nObs, stepL, stepH, ptMk)
 #
 # Set the marker of each vertex from its coordinates. The markers are
 # 1 bottom, 2 right, 3 top, 4 left, 5 step floor and 6 step face.
@@ -1381,16 +1447,20 @@ end
 # Lx: box length along x
 # Ly: box length along y
 # tol: distance below which a vertex lies on a boundary
-# obsKind: 1 means circle. 2 means rectangle.
+# obsKind: 1 means circle. 2 means rectangle. 3 means polygon.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
+# polyStart: length nObs+1. The polygon of obstacle k has its points in
+#   polyX and polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
 # ptMk: length-n output array
-function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, ptMk)
     for v = 1:n
         x = pts[v, 1]
         y = pts[v, 2]
@@ -1404,6 +1474,19 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
             val = abs(sqrt(dx * dx + dy * dy) - obsHx[i])
             if obsKind[i] == 2
                 val = abs(max(abs(dx) - obsHx[i], abs(dy) - obsHy[i]))
+            end
+            if obsKind[i] == 3
+                # Distance to the closed polygon: the minimum over its segments.
+                val = 1.0e30
+                for sg = polyStart[i]:polyStart[i + 1] - 2
+                    ex = polyX[sg + 1] - polyX[sg]
+                    ey = polyY[sg + 1] - polyY[sg]
+                    t = ((x - polyX[sg]) * ex + (y - polyY[sg]) * ey) / max(ex * ex + ey * ey, 1.0e-300)
+                    t = max(0.0, min(1.0, t))
+                    fx = x - polyX[sg] - t * ex
+                    fy = y - polyY[sg] - t * ey
+                    val = min(val, sqrt(fx * fx + fy * fy))
+                end
             end
             if val < tol
                 mk = 9 + i
@@ -1437,7 +1520,8 @@ function point_markers_2d_domain_kernel(pts, n, Lx, Ly, tol, obsKind, obsCx, obs
 end
 
 # edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol,
-#                               obsKind, obsCx, obsCy, obsHx, obsHy, nObs,
+#                               obsKind, obsCx, obsCy, obsHx, obsHy,
+#                               polyStart, polyX, polyY, nObs,
 #                               stepL, stepH, edgeMk)
 #
 # Set the marker of each boundary edge. An edge gets the marker of an
@@ -1452,16 +1536,20 @@ end
 # Lx: box length along x
 # Ly: box length along y
 # tol: distance below which a vertex lies on a boundary
-# obsKind: 1 means circle. 2 means rectangle.
+# obsKind: 1 means circle. 2 means rectangle. 3 means polygon.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsHx: radius of a circle, or half the x extent of a rectangle
 # obsHy: radius of a circle, or half the y extent of a rectangle
+# polyStart: length nObs+1. The polygon of obstacle k has its points in
+#   polyX and polyY from polyStart[k] to polyStart[k+1]-1. The first point is repeated at the end.
+# polyX: x coordinate of the polygon points
+# polyY: y coordinate of the polygon points
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
 # edgeMk: length-nEdges output array
-function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
+function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, edgeMk)
     for e = 1:nEdges
         u = edges[e, 1]
         w = edges[e, 2]
@@ -1483,6 +1571,24 @@ function edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, o
                 if obsKind[i] == 2
                     valU = abs(max(abs(dxu) - obsHx[i], abs(dyu) - obsHy[i]))
                     valW = abs(max(abs(dxw) - obsHx[i], abs(dyw) - obsHy[i]))
+                end
+                if obsKind[i] == 3
+                    # Distance of both end vertices to the closed polygon.
+                    valU = 1.0e30
+                    valW = 1.0e30
+                    for sg = polyStart[i]:polyStart[i + 1] - 2
+                        ex = polyX[sg + 1] - polyX[sg]
+                        ey = polyY[sg + 1] - polyY[sg]
+                        den = max(ex * ex + ey * ey, 1.0e-300)
+                        tu = max(0.0, min(1.0, ((xu - polyX[sg]) * ex + (yu - polyY[sg]) * ey) / den))
+                        tw = max(0.0, min(1.0, ((xw - polyX[sg]) * ex + (yw - polyY[sg]) * ey) / den))
+                        fxu = xu - polyX[sg] - tu * ex
+                        fyu = yu - polyY[sg] - tu * ey
+                        fxw = xw - polyX[sg] - tw * ex
+                        fyw = yw - polyY[sg] - tw * ey
+                        valU = min(valU, sqrt(fxu * fxu + fyu * fyu))
+                        valW = min(valW, sqrt(fxw * fxw + fyw * fyw))
+                    end
                 end
                 # Both end vertices must lie on the obstacle.
                 if max(valU, valW) < tol
@@ -1530,13 +1636,13 @@ end
 # py: y coordinate of each query point
 # pz: z coordinate of each query point
 # n: number of query points
-# obsKind: length-nObs array. 1 means sphere. 2 means box.
+# obsKind: length-nObs array. 1 means sphere. 2 means box. 3 means cylinder. 4 means ellipsoid.
 # obsCx: x coordinate of each obstacle center
 # obsCy: y coordinate of each obstacle center
 # obsCz: z coordinate of each obstacle center
-# obsHx: radius of a sphere, or half the x extent of a box
-# obsHy: radius of a sphere, or half the y extent of a box
-# obsHz: radius of a sphere, or half the z extent of a box
+# obsHx: radius of a sphere, half the x extent of a box, radius of a cylinder, or x radius of an ellipsoid
+# obsHy: radius of a sphere, half the y extent of a box, half length of a cylinder, or y radius of an ellipsoid
+# obsHz: radius of a sphere or half the z extent of a box. For a cylinder it is the axis (1, 2 or 3). For an ellipsoid it is the z radius.
 # nObs: number of obstacles
 # stepL: length of the step block along x, or 0 for a domain without step
 # stepH: height of the step block along y
@@ -1564,6 +1670,39 @@ function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx
                 oy = max(qy, 0.0)
                 oz = max(qz, 0.0)
                 dk = abs(sqrt(ox * ox + oy * oy + oz * oz) + min(max(max(qx, qy), qz), 0.0))
+            end
+            # Cylinder: the offsets along the axis (da) and across it (d1, d2).
+            if obsKind[k] == 3
+                da = dz
+                d1 = dx
+                d2 = dy
+                if obsHz[k] == 1.0
+                    da = dx
+                    d1 = dy
+                    d2 = dz
+                end
+                if obsHz[k] == 2.0
+                    da = dy
+                    d1 = dx
+                    d2 = dz
+                end
+                qr = sqrt(d1 * d1 + d2 * d2) - obsHx[k]
+                ql = abs(da) - obsHy[k]
+                oq = max(qr, 0.0)
+                ol = max(ql, 0.0)
+                dk = abs(sqrt(oq * oq + ol * ol) + min(max(qr, ql), 0.0))
+            end
+            # Ellipsoid: the distance to first order, with f = |p / radii| - 1 divided by the length of its gradient.
+            if obsKind[k] == 4
+                ex = dx / obsHx[k]
+                ey = dy / obsHy[k]
+                ez = dz / obsHz[k]
+                rho = max(sqrt(ex * ex + ey * ey + ez * ez), 1.0e-12)
+                gx = ex / obsHx[k] / rho
+                gy = ey / obsHy[k] / rho
+                gz = ez / obsHz[k] / rho
+                gl = max(sqrt(gx * gx + gy * gy + gz * gz), 1.0e-12)
+                dk = abs(rho - 1.0) / gl
             end
             d = min(d, dk)
         end
@@ -2747,6 +2886,73 @@ function closest_point_plane_kernel(n, dim, pts, axis, coord, lo, hi, feet, dist
     return nothing
 end
 
+# closest_point_polygon_kernel(n, pts, nSeg, px, py, feet, dist)
+#
+# Closest point of a closed polygon to each query point, in 2-D. The polygon has nSeg edges. The
+# first point is repeated at the end of px and py. The foot of a point is the closest point on the
+# polygon. A point at the same distance from two edges that meet at a corner has the corner as foot.
+# This is the point of the mitre at a concave corner.
+#
+# n: number of query points
+# pts: n-by-3 query points. Only x and y are read
+# nSeg: number of polygon edges
+# px: length nSeg + 1, x of the polygon points with the first point repeated
+# py: length nSeg + 1, y of the polygon points with the first point repeated
+# feet: n-by-3 output array of feet
+# dist: length-n output array. The distance to the polygon
+function closest_point_polygon_kernel(n, pts, nSeg, px, py, feet, dist)
+    for i = 1:n
+        best = 1.0e300
+        bestE = 1
+        fx = px[1]
+        fy = py[1]
+        # Each query point looks at every edge. The running minimum runs over the edges.
+        for e = 1:nSeg
+            ex = px[e + 1] - px[e]
+            ey = py[e + 1] - py[e]
+            u = ((pts[i, 1] - px[e]) * ex + (pts[i, 2] - py[e]) * ey) / (ex * ex + ey * ey + 1.0e-300)
+            # The foot stays on the edge.
+            u = max(0.0, min(1.0, u))
+            cx = px[e] + u * ex
+            cy = py[e] + u * ey
+            d2 = (pts[i, 1] - cx) * (pts[i, 1] - cx) + (pts[i, 2] - cy) * (pts[i, 2] - cy)
+            if d2 < best
+                best = d2
+                bestE = e
+                fx = cx
+                fy = cy
+            end
+        end
+        # An edge next to the best edge, at the same distance, but with another foot: use the corner.
+        for e = 1:nSeg
+            ex = px[e + 1] - px[e]
+            ey = py[e + 1] - py[e]
+            u = ((pts[i, 1] - px[e]) * ex + (pts[i, 2] - py[e]) * ey) / (ex * ex + ey * ey + 1.0e-300)
+            u = max(0.0, min(1.0, u))
+            cx = px[e] + u * ex
+            cy = py[e] + u * ey
+            d2 = (pts[i, 1] - cx) * (pts[i, 1] - cx) + (pts[i, 2] - cy) * (pts[i, 2] - cy)
+            apart = abs(cx - fx) + abs(cy - fy)
+            if abs(d2 - best) <= 1.0e-10 * best && apart > 1.0e-10 * (sqrt(best) + 1.0e-300)
+                # The edge after the best edge shares the point e. The edge before it shares the point bestE.
+                if e == bestE + 1
+                    fx = px[e]
+                    fy = py[e]
+                end
+                if e == bestE - 1
+                    fx = px[bestE]
+                    fy = py[bestE]
+                end
+            end
+        end
+        feet[i, 1] = fx
+        feet[i, 2] = fy
+        feet[i, 3] = 0.0
+        dist[i] = sqrt(best)
+    end
+    return nothing
+end
+
 # closest_point_sphere_kernel(n, dim, pts, center, radius, feet, dist)
 #
 # Find the closest point on a circle (dim 2) or a sphere (dim 3). A query
@@ -2805,6 +3011,173 @@ function closest_point_box_kernel(n, dim, pts, center, half, feet, dist)
             s = s + d * d
         end
         dist[i] = sqrt(s)
+    end
+    return nothing
+end
+
+# closest_point_cylinder_kernel(n, pts, center, ax, radius, halfLen, tLo, tHi, tRad, tol, feet, dist)
+#
+# Find the foot of the column of each top vertex of the layers of a solid
+# cylinder with its axis along a coordinate axis. The reduced cylinder is
+# longer by tLo and tHi at its two ends and wider by tRad. A map takes it
+# to the true cylinder. A vertex of a cap goes to the true cap and a
+# vertex of the side goes to the true side. The map is the identity far
+# from the rim. It is linear on a strip of the width of the layers along
+# the rim. The rim of the reduced cylinder goes to the rim of the true
+# cylinder. So the feet of three vertices of one face never lie on one
+# line, and the layer cells at the rim have no collapsed prism. Also find
+# the distance of each vertex to the true cylinder. A vertex that is
+# inside gets the distance 0.
+#
+# n: number of query points
+# pts: n-by-3 query points
+# center: length-3 center of the true cylinder
+# ax: axis of the cylinder, 1, 2 or 3
+# radius: radius of the true cylinder
+# halfLen: half of the length of the true cylinder
+# tLo: thickness of the layer at the end on the low side of the axis, 0 for an end on a wall
+# tHi: thickness of the layer at the end on the high side of the axis
+# tRad: thickness of the layer on the side
+# tol: tolerance for the test of the plane of a cap
+# feet: n-by-3 output array of feet
+# dist: length-n output array of distances to the true cylinder
+function closest_point_cylinder_kernel(n, pts, center, ax, radius, halfLen, tLo, tHi, tRad, tol, feet, dist)
+    for i = 1:n
+        # Distance of the query point to the axis and place along the axis.
+        s = 0.0
+        for a = 1:3
+            if a != ax
+                d = pts[i, a] - center[a]
+                s = s + d * d
+            end
+        end
+        rho = sqrt(s)
+        da = pts[i, ax] - center[ax]
+        aa = abs(da)
+        sg = 1.0
+        tA = tHi
+        if da < 0.0
+            sg = -1.0
+            tA = tLo
+        end
+        # The closest point of the true cylinder gives the distance.
+        sc = 1.0
+        if rho > radius
+            sc = radius / rho
+        end
+        dax = aa - min(aa, halfLen)
+        drad = rho * (1.0 - sc)
+        dist[i] = sqrt(dax * dax + drad * drad)
+        # The radius and the place along the axis of the foot.
+        rhoF = radius
+        aF = aa
+        if aa >= halfLen + tA - tol
+            # A vertex of a cap goes to the true cap. The radius shrinks on a strip along the rim.
+            aF = halfLen
+            rho0 = max(radius - tRad, 0.0)
+            rhoF = rho
+            if rho > rho0
+                rhoF = rho0 + (rho - rho0) * (radius - rho0) / (radius + tRad - rho0)
+            end
+        else
+            # A vertex of the side goes to the true side. The place along the axis shrinks on a strip along the rim.
+            z0 = max(halfLen - tA, 0.0)
+            if aa > z0
+                aF = z0 + (aa - z0) * (halfLen - z0) / (halfLen + tA - z0)
+            end
+        end
+        # Scale of the radial part. A vertex on the axis keeps its place.
+        sF = 1.0
+        if rho > 1.0e-300
+            sF = rhoF / rho
+        end
+        for a = 1:3
+            d = pts[i, a] - center[a]
+            if a == ax
+                feet[i, a] = center[a] + sg * aF
+            else
+                feet[i, a] = center[a] + sF * d
+            end
+        end
+    end
+    return nothing
+end
+
+# closest_point_ellipsoid_kernel(n, pts, center, radii, feet, dist)
+#
+# Find the point of a solid ellipsoid that is nearest to each query point,
+# and the distance to it. The ellipsoid has its axes along the coordinate
+# axes. The kernel works in the first octant around the center. The foot
+# at the parameter t is x_i = r_i^2 e_i / (t + r_i^2). Here e_i is the
+# distance of the point to the center along the axis i. The right t is the
+# root of the sum of (r_i e_i / (t + r_i^2))^2 minus 1. The sum falls as t
+# grows, so a bisection finds the root. The root is not below 0 for a
+# point outside the ellipsoid. A point inside gets itself as foot and the
+# distance 0.
+#
+# n: number of query points
+# pts: n-by-3 query points
+# center: length-3 center of the ellipsoid
+# radii: length-3 semi-axes of the ellipsoid
+# feet: n-by-3 output array of feet
+# dist: length-n output array of distances to the ellipsoid
+function closest_point_ellipsoid_kernel(n, pts, center, radii, feet, dist)
+    r1 = radii[1]
+    r2 = radii[2]
+    r3 = radii[3]
+    for i = 1:n
+        d1 = pts[i, 1] - center[1]
+        d2 = pts[i, 2] - center[2]
+        d3 = pts[i, 3] - center[3]
+        e1 = abs(d1)
+        e2 = abs(d2)
+        e3 = abs(d3)
+        # The root lies between a lower bound, where one term is at least 1, and an upper bound, where the sum is at most 1.
+        lo = max(max(r1 * e1 - r1 * r1, r2 * e2 - r2 * r2), max(r3 * e3 - r3 * r3, 0.0))
+        hi = sqrt((r1 * e1)^2 + (r2 * e2)^2 + (r3 * e3)^2)
+        # Bisection on the sum. A term with e = 0 does not count.
+        for it = 1:100
+            t = 0.5 * (lo + hi)
+            g = 0.0
+            if e1 > 0.0
+                q1 = r1 * e1 / (t + r1 * r1)
+                g = g + q1 * q1
+            end
+            if e2 > 0.0
+                q2 = r2 * e2 / (t + r2 * r2)
+                g = g + q2 * q2
+            end
+            if e3 > 0.0
+                q3 = r3 * e3 / (t + r3 * r3)
+                g = g + q3 * q3
+            end
+            if g > 1.0
+                lo = t
+            else
+                hi = t
+            end
+        end
+        t = 0.5 * (lo + hi)
+        x1 = r1 * r1 * e1 / (t + r1 * r1)
+        x2 = r2 * r2 * e2 / (t + r2 * r2)
+        x3 = r3 * r3 * e3 / (t + r3 * r3)
+        # The signs of the foot follow the signs of the point.
+        s1 = 1.0
+        s2 = 1.0
+        s3 = 1.0
+        if d1 < 0.0
+            s1 = -1.0
+        end
+        if d2 < 0.0
+            s2 = -1.0
+        end
+        if d3 < 0.0
+            s3 = -1.0
+        end
+        feet[i, 1] = center[1] + s1 * x1
+        feet[i, 2] = center[2] + s2 * x2
+        feet[i, 3] = center[3] + s3 * x3
+        dist[i] = sqrt((e1 - x1)^2 + (e2 - x2)^2 + (e3 - x3)^2)
     end
     return nothing
 end
@@ -3102,6 +3475,116 @@ function point_markers_3d_domain_kernel(pts, n, Lx, Ly, Lz, tol, obsKind, obsCx,
             mk = 1
         end
         ptMk[v] = mk
+    end
+    return nothing
+end
+
+# point_edge_distance_2d_kernel(n, x, y, nE, list, edges, pts, dist)
+#
+# The distance from each point to the nearest of the listed edges, in 2-D.
+#
+# n: the number of points
+# x, y: the coordinates of the points
+# nE: the number of listed edges, at least 1
+# list: the numbers of the edges to use
+# edges: the 2 vertices of each edge
+# pts: the coordinates of the vertices
+# dist: the distance of each point, filled in place
+function point_edge_distance_2d_kernel(n::Int64, x, y, nE::Int64, list, edges, pts, dist)
+    for i = 1:n
+        # The smallest squared distance so far. It is carried over the edges.
+        best = 1.0e300
+        for k = 1:nE
+            e = list[k]
+            a = edges[e, 1]
+            b = edges[e, 2]
+            ax = pts[a, 1]
+            ay = pts[a, 2]
+            ex = pts[b, 1] - ax
+            ey = pts[b, 2] - ay
+            # The closest point of the edge is at the fraction t, held between 0 and 1.
+            t = max(0.0, min(1.0, ((x[i] - ax) * ex + (y[i] - ay) * ey) / max(ex * ex + ey * ey, 1.0e-300)))
+            dx = x[i] - ax - t * ex
+            dy = y[i] - ay - t * ey
+            best = min(best, dx * dx + dy * dy)
+        end
+        dist[i] = sqrt(best)
+    end
+    return nothing
+end
+
+# box_face_deviation_3d_kernel(nF, list, faces, pts, cx, cy, cz, hx, hy, hz, dev)
+#
+# How far each listed face is from the surface of a box. The value is 0 when the face lies on one
+# side of the box. A face that cuts off a corner or an edge of the box has a value above 0.
+#
+# nF: the number of listed faces
+# list: the numbers of the faces
+# faces: the 3 vertices of each face
+# pts: the coordinates of the vertices
+# cx, cy, cz: the center of the box
+# hx, hy, hz: the half sizes of the box
+# dev: the value of each listed face, filled in place
+function box_face_deviation_3d_kernel(nF::Int64, list, faces, pts, cx, cy, cz, hx, hy, hz, dev)
+    for i = 1:nF
+        f = list[i]
+        a = faces[f, 1]
+        b = faces[f, 2]
+        c = faces[f, 3]
+        ax = pts[a, 1] - cx
+        ay = pts[a, 2] - cy
+        az = pts[a, 3] - cz
+        bx = pts[b, 1] - cx
+        by = pts[b, 2] - cy
+        bz = pts[b, 3] - cz
+        dx = pts[c, 1] - cx
+        dy = pts[c, 2] - cy
+        dz = pts[c, 3] - cz
+        # The largest distance of the 3 vertices from each of the 6 planes. The nearest plane counts.
+        onX = min(max(abs(ax - hx), abs(bx - hx), abs(dx - hx)), max(abs(ax + hx), abs(bx + hx), abs(dx + hx)))
+        onY = min(max(abs(ay - hy), abs(by - hy), abs(dy - hy)), max(abs(ay + hy), abs(by + hy), abs(dy + hy)))
+        onZ = min(max(abs(az - hz), abs(bz - hz), abs(dz - hz)), max(abs(az + hz), abs(bz + hz), abs(dz + hz)))
+        # No vertex may lie outside the box.
+        out = max(abs(ax) - hx, abs(bx) - hx, abs(dx) - hx, abs(ay) - hy, abs(by) - hy, abs(dy) - hy,
+                  abs(az) - hz, abs(bz) - hz, abs(dz) - hz, 0.0)
+        dev[i] = max(min(onX, onY, onZ), out)
+    end
+    return nothing
+end
+
+# cylinder_face_deviation_3d_kernel(nF, list, faces, pts, c1, c2, c3, a1, a2, a3, radius, halfLength, inner, dev)
+#
+# How far each listed face is from the surface of a cylinder. The value is 0 when the face lies on an
+# end cap. It is 0 too when the vertices lie between the radius inner and the radius of the cylinder.
+# A face that cuts off a rim goes from the inside of a cap to the side, so its value is above 0.
+#
+# nF: the number of listed faces
+# list: the numbers of the faces
+# faces: the 3 vertices of each face
+# pts: the coordinates of the vertices
+# c1, c2, c3: the center along the two directions across the axis and along the axis
+# a1, a2, a3: the numbers of those directions, a3 for the axis
+# radius, halfLength: the size of the cylinder
+# inner: the smallest radius of a point on a flat facet of the side
+# dev: the value of each listed face, filled in place
+function cylinder_face_deviation_3d_kernel(nF::Int64, list, faces, pts, c1, c2, c3, a1::Int64, a2::Int64, a3::Int64, radius, halfLength, inner, dev)
+    for i = 1:nF
+        f = list[i]
+        low = 0.0
+        high = 0.0
+        side = 0.0
+        out = 0.0
+        # The largest deviation over the 3 vertices of the face.
+        for k = 1:3
+            v = faces[f, k]
+            r = sqrt((pts[v, a1] - c1)^2 + (pts[v, a2] - c2)^2)
+            z = pts[v, a3] - c3
+            low = max(low, abs(z + halfLength))
+            high = max(high, abs(z - halfLength))
+            side = max(side, inner - r)
+            out = max(out, r - radius, abs(z) - halfLength)
+        end
+        dev[i] = max(min(low, high, side), out)
     end
     return nothing
 end
@@ -3579,6 +4062,7 @@ end
 # M.name[] and set it as M.name[] = value.
 function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
     return (
+        obsTouch = Ref{Vector{Int}}(Int[]),
         nV = Ref{Int}(0),
         nC = Ref{Int}(0),
         nS = Ref{Int}(0),
@@ -3608,6 +4092,10 @@ function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
         obsCy = Ref{Vector{Float64}}(Float64[]),
         obsHx = Ref{Vector{Float64}}(Float64[]),
         obsHy = Ref{Vector{Float64}}(Float64[]),
+        polyStart = Ref{Vector{Int}}(Int[1]),
+        polyX = Ref{Vector{Float64}}(Float64[]),
+        polyY = Ref{Vector{Float64}}(Float64[]),
+        apexList = Ref{Vector{Int}}(Int[]),
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
@@ -4022,16 +4510,45 @@ end
 function _bad_cells2!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccx, M.ccy, M.ccR)
     size_field_2d_kernel(M.ccx, M.ccy, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsHx[], M.obsHy[],
-                         M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+                         M.polyStart[], M.polyX[], M.polyY[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
     cell_quality_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
+    hasApex = !isempty(M.apexList[])
     for k in 1:n
         if M.ratio[k] > M.ratioBound[] || M.sizeRatio[k] > 1.0
+            # A cell at an acute tip can have a bad ratio that no refinement removes.
+            # It stays when only its ratio is bad and its shortest edge joins the two sides of the tip.
+            if hasApex && M.sizeRatio[k] <= 1.0 && _tip_cell2(M, M.wCell[k])
+                continue
+            end
             nBad += 1
             push && _qpush!(M.qB, M.wCell[k])
         end
     end
     return nBad
+end
+
+# Return true when the shortest edge of cell c joins two vertices at equal
+# distance from a tip. The angle at the tip must be below 60 degrees.
+# Refinement cannot improve such a cell.
+function _tip_cell2(M::NamedTuple, c::Int)
+    bestL = Inf; u = 0; w = 0
+    for (i, j) in ((1, 2), (2, 3), (3, 1))
+        a = M.cellV[][c, i]; b = M.cellV[][c, j]
+        len = hypot(M.vx[a] - M.vx[b], M.vy[a] - M.vy[b])
+        if len < bestL
+            bestL = len; u = a; w = b
+        end
+    end
+    for t in M.apexList[]
+        du = hypot(M.vx[u] - M.vx[t], M.vy[u] - M.vy[t])
+        dw = hypot(M.vx[w] - M.vx[t], M.vy[w] - M.vy[t])
+        (u == t || w == t) && continue
+        abs(du - dw) <= 1.0e-6 * max(du, dw) || continue
+        c1 = ((M.vx[u] - M.vx[t]) * (M.vx[w] - M.vx[t]) + (M.vy[u] - M.vy[t]) * (M.vy[w] - M.vy[t])) / (du * dw)
+        c1 > cos(pi / 3.0) && return true
+    end
+    return false
 end
 
 # ── Segments ─────────────────────────────────────────────────────────────
@@ -4128,7 +4645,7 @@ function _process_segment2!(M::NamedTuple, item::Int)
     # Compute the split point of segment s, and of its mate when it has one.
     _ws2!(M, 2)
     M.wSeg[1] = s
-    segment_split_point_2d_kernel(M.segV[], M.segCurve, M.vx, M.vy, M.obsCx[], M.obsCy[], M.obsHx[], M.wSeg, 1, M.wTx, M.wTy)
+    segment_split_point_2d_kernel(M.segV[], M.segCurve, M.vx, M.vy, M.obsCx[], M.obsCy[], M.obsHx[], M.apexList[], length(M.apexList[]), M.wSeg, 1, M.wTx, M.wTy)
     px = M.wTx[1]
     py = M.wTy[1]
     m = M.segMate[s]
@@ -4278,6 +4795,8 @@ function _classify_cells2!(M::NamedTuple)
     end
     _flood2!(M, stack)
     for k in 1:M.nObs[]
+        # A body on a wall is open to the outside, so the first flood reaches it. Its center can lie on an edge.
+        k <= length(M.obsTouch[]) && M.obsTouch[][k] != 0 && continue
         code, id = _locate2(M, M.obsCx[][k], M.obsCy[][k], M.vCell[4], false)
         c = code == 3 ? M.vCell[id] : id
         if M.cellIn[c] == 1
@@ -4362,11 +4881,416 @@ function _resolve_mesh_options2(raw)
             minAngle = minAngle, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices))
 end
 
+# ── Polygon bodies in 2-D ───────────────────────────────────────────────
+#
+# A body of shape polygon, naca4 or ellipse is a closed polygon. The
+# driver builds its outline from the config. The outline runs
+# counterclockwise and does not repeat its first point. The mesher gets
+# the outline after a split of each edge into equal pieces that are not
+# longer than mesh_size_obstacle.
+
+_polygon_shapes_2d() = ("polygon", "naca4", "ellipse")
+
+# Return the twice signed area of the polygon with the points px and py.
+function _polygon_area2x(px::Vector{Float64}, py::Vector{Float64})
+    n = length(px)
+    a = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        a += px[i] * py[j] - px[j] * py[i]
+    end
+    return a
+end
+
+# Return true when the segments a-b and c-d have a point in common.
+function _segments_touch2(ax, ay, bx, by, cx, cy, dx, dy)
+    o(px, py, qx, qy, rx, ry) = (qx - px) * (ry - py) - (qy - py) * (rx - px)
+    o1 = o(ax, ay, bx, by, cx, cy); o2 = o(ax, ay, bx, by, dx, dy)
+    o3 = o(cx, cy, dx, dy, ax, ay); o4 = o(cx, cy, dx, dy, bx, by)
+    scale = max(abs(ax) + abs(bx) + abs(cx) + abs(dx), 1.0e-300)
+    tiny = 1.0e-12 * scale * scale
+    if ((o1 > tiny && o2 < -tiny) || (o1 < -tiny && o2 > tiny)) && ((o3 > tiny && o4 < -tiny) || (o3 < -tiny && o4 > tiny))
+        return true
+    end
+    onseg(px, py, qx, qy, rx, ry) = min(px, qx) - 1.0e-12 * scale <= rx <= max(px, qx) + 1.0e-12 * scale &&
+                                    min(py, qy) - 1.0e-12 * scale <= ry <= max(py, qy) + 1.0e-12 * scale
+    (abs(o1) <= tiny && onseg(ax, ay, bx, by, cx, cy)) && return true
+    (abs(o2) <= tiny && onseg(ax, ay, bx, by, dx, dy)) && return true
+    (abs(o3) <= tiny && onseg(cx, cy, dx, dy, ax, ay)) && return true
+    (abs(o4) <= tiny && onseg(cx, cy, dx, dy, bx, by)) && return true
+    return false
+end
+
+# Return the outline of a NACA 4-digit airfoil with the chord 1, with the
+# leading edge at x = 0. The outline starts at the trailing edge. It goes
+# along the upper side to the leading edge, then along the lower side. nHalf is
+# the number of points on each side. A sharp edge closes the section at x = 1.
+# A blunt edge keeps a flat base. The points follow a cosine spacing.
+function _naca4_unit_outline(code::AbstractString, nHalf::Int, sharp::Bool)
+    mc = parse(Int, code[1:1]) / 100.0
+    pc = parse(Int, code[2:2]) / 10.0
+    tc = parse(Int, code[3:4]) / 100.0
+    a4 = sharp ? -0.1036 : -0.1015
+    xs = [0.5 * (1.0 - cos(pi * i / nHalf)) for i in 0:nHalf]
+    up = Tuple{Float64,Float64}[]
+    lo = Tuple{Float64,Float64}[]
+    for x in xs
+        yt = 5.0 * tc * (0.2969 * sqrt(x) - 0.1260 * x - 0.3516 * x^2 + 0.2843 * x^3 + a4 * x^4)
+        yc = 0.0
+        dyc = 0.0
+        if mc > 0 && pc > 0
+            if x < pc
+                yc = mc / pc^2 * (2.0 * pc * x - x^2)
+                dyc = 2.0 * mc / pc^2 * (pc - x)
+            else
+                yc = mc / (1.0 - pc)^2 * ((1.0 - 2.0 * pc) + 2.0 * pc * x - x^2)
+                dyc = 2.0 * mc / (1.0 - pc)^2 * (pc - x)
+            end
+        end
+        th = atan(dyc)
+        push!(up, (x - yt * sin(th), yc + yt * cos(th)))
+        push!(lo, (x + yt * sin(th), yc - yt * cos(th)))
+    end
+    # From the trailing edge to the leading edge on the upper side, then
+    # from the leading edge to the trailing edge on the lower side.
+    outline = vcat(reverse(up), lo[2:end])
+    if sharp
+        # The two trailing-edge points are the same point.
+        pop!(outline)
+    end
+    return outline
+end
+
+# Return the largest distance from the polygon to the exact curve of a
+# naca4 or ellipse body. The function measures the distance at the middle
+# of each polygon edge. The exact curve is a polyline with 20 times more
+# points. A polygon body has no exact curve, so the function returns 0.
+#
+# obs: the obstacle record from the config
+# idx: the obstacle number, for the error messages
+# px, py: the polygon of the body
+# hObs: the target size on the body
+function _curve_error2(obs, idx::Int, px::Vector{Float64}, py::Vector{Float64}, hObs::Float64)
+    obs["shape"] in ("naca4", "ellipse") || return 0.0
+    dx, dy = _obstacle_outline2(obs, idx, hObs / 20.0)
+    nd = length(dx)
+    n = length(px)
+    worst = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        mx = 0.5 * (px[i] + px[j]); my = 0.5 * (py[i] + py[j])
+        best = Inf
+        for k in 1:nd
+            l = k == nd ? 1 : k + 1
+            ex = dx[l] - dx[k]; ey = dy[l] - dy[k]
+            len2 = ex * ex + ey * ey
+            t = len2 > 0 ? clamp(((mx - dx[k]) * ex + (my - dy[k]) * ey) / len2, 0.0, 1.0) : 0.0
+            best = min(best, hypot(mx - dx[k] - t * ex, my - dy[k] - t * ey))
+        end
+        worst = max(worst, best)
+    end
+    return worst
+end
+
+# Return the outline (two vectors) of obstacle idx, for a body of shape
+# polygon, naca4 or ellipse. The points are in the box frame. The outline
+# runs counterclockwise. The function raises an error that names the
+# obstacle. The faults are a bad field, a polygon that is not simple, and a
+# polygon with no area. The size hObs sets the points of a curved shape.
+function _obstacle_outline2(obs, idx::Int, hObs::Float64)
+    shape = obs["shape"]
+    px = Float64[]; py = Float64[]
+    num(key) = begin
+        v = get(obs, key, nothing)
+        (v isa Real && isfinite(v)) || error("obstacle $idx: '$key' must be a number")
+        Float64(v)
+    end
+    if shape == "polygon"
+        pts = get(obs, "points", nothing)
+        (pts isa AbstractVector && length(pts) >= 3) || error("obstacle $idx: 'points' must be a list of at least 3 points")
+        for q in pts
+            (q isa AbstractVector && length(q) == 2 && all(v -> v isa Real && isfinite(v), q)) ||
+                error("obstacle $idx: each entry of 'points' must have 2 finite numbers")
+            push!(px, Float64(q[1])); push!(py, Float64(q[2]))
+        end
+        tr = get(obs, "transform", nothing)
+        if tr !== nothing
+            sc = Float64(get(tr, "scale", 1.0))
+            sc > 0 || error("obstacle $idx: transform 'scale' must be positive")
+            ang = deg2rad(Float64(get(tr, "rotate", 0.0)))
+            tx, ty = Float64.(get(tr, "translate", [0.0, 0.0]))
+            for i in eachindex(px)
+                x = sc * px[i]; y = sc * py[i]
+                px[i] = tx + cos(ang) * x - sin(ang) * y
+                py[i] = ty + sin(ang) * x + cos(ang) * y
+            end
+        end
+    else
+        c = get(obs, "center", nothing)
+        (c === nothing || length(c) != 2) && error("obstacle $idx: 'center' must have 2 entries")
+        cx, cy = Float64.(c)
+        if shape == "naca4"
+            code = get(obs, "code", nothing)
+            code isa Integer && (code = lpad(string(code), 4, '0'))
+            (code isa AbstractString && occursin(r"^[0-9]{4}$", code)) || error("obstacle $idx: 'code' must be 4 digits, for example \"0012\"")
+            chord = num("chord")
+            chord > 0 || error("obstacle $idx: 'chord' must be positive")
+            ang = deg2rad(Float64(get(obs, "angle_of_attack", 0.0)))
+            te = get(obs, "trailing_edge", "sharp")
+            te in ("sharp", "blunt") || error("obstacle $idx: 'trailing_edge' must be 'sharp' or 'blunt'")
+            nHalf = max(20, ceil(Int, 0.7 * chord / hObs))
+            out = _naca4_unit_outline(code, nHalf, te == "sharp")
+            for (x, y) in out
+                # The reference point is the quarter chord. A positive angle turns the nose up.
+                u = (x - 0.25) * chord; w = y * chord
+                push!(px, cx + cos(ang) * u + sin(ang) * w)
+                push!(py, cy - sin(ang) * u + cos(ang) * w)
+            end
+        else
+            r = get(obs, "radii", nothing)
+            (r isa AbstractVector && length(r) == 2 && all(v -> v isa Real && v > 0, r)) || error("obstacle $idx: 'radii' must have 2 positive entries")
+            a, b = Float64.(r)
+            ang = deg2rad(Float64(get(obs, "angle", 0.0)))
+            perim = pi * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b)))
+            cut = get(obs, "_wall_cut", nothing)
+            if cut === nothing
+                n = max(16, ceil(Int, perim / hObs))
+                for i in 0:n - 1
+                    th = 2.0 * pi * i / n
+                    u = a * cos(th); w = b * sin(th)
+                    push!(px, cx + cos(ang) * u - sin(ang) * w)
+                    push!(py, cy + sin(ang) * u + cos(ang) * w)
+                end
+            else
+                # A half ellipse on a wall (see _mark_half_ellipses2!). The height above the wall is
+                # A cos(th) + B sin(th). The half with a height of 0 or more stays. Its chord is the footprint.
+                axisW, sgn, coordW = cut
+                A = sgn * a * (axisW == 1 ? cos(ang) : sin(ang))
+                B = sgn * b * (axisW == 1 ? -sin(ang) : cos(ang))
+                th0 = atan(B, A) - 0.5 * pi
+                n = max(8, ceil(Int, 0.5 * perim / hObs))
+                for i in 0:n
+                    th = th0 + pi * i / n
+                    u = a * cos(th); w = b * sin(th)
+                    x = cx + cos(ang) * u - sin(ang) * w
+                    y = cy + sin(ang) * u + cos(ang) * w
+                    # The two ends lie exactly on the wall.
+                    if i == 0 || i == n
+                        axisW == 1 ? (x = coordW) : (y = coordW)
+                    end
+                    push!(px, x); push!(py, y)
+                end
+            end
+        end
+    end
+    # Drop a repeated closing point and consecutive duplicates.
+    scale = max(maximum(px) - minimum(px), maximum(py) - minimum(py), 1.0e-300)
+    keep = trues(length(px))
+    for i in eachindex(px)
+        j = i == length(px) ? 1 : i + 1
+        hypot(px[j] - px[i], py[j] - py[i]) <= 1.0e-12 * scale && (keep[i] = false)
+    end
+    px = px[keep]; py = py[keep]
+    length(px) >= 3 || error("obstacle $idx: the polygon has fewer than 3 different points")
+    # A simple polygon has no two edges in common point, except the neighbors at their shared end.
+    n = length(px)
+    for i in 1:n, j in (i + 1):n
+        (j == i + 1 || (i == 1 && j == n)) && continue
+        i2 = i == n ? 1 : i + 1; j2 = j == n ? 1 : j + 1
+        if _segments_touch2(px[i], py[i], px[i2], py[i2], px[j], py[j], px[j2], py[j2])
+            error("obstacle $idx: the polygon is not simple. The edges $i and $j touch or cross")
+        end
+    end
+    a2 = _polygon_area2x(px, py)
+    abs(a2) <= 1.0e-12 * scale^2 && error("obstacle $idx: the polygon has no area")
+    if a2 < 0
+        reverse!(px); reverse!(py)
+    end
+    return px, py
+end
+
+# Return the polygon with each edge split into pieces that are not
+# longer than h. The first point is repeated at the end. The caller gets
+# the vectors that the mesher takes as polyX and polyY of one obstacle.
+# An edge is split into equal pieces. A tip is a vertex with an interior
+# angle below 60 degrees. The two edges at a tip get pieces of one length,
+# measured from the tip. The mesher can fail when the pieces at a small
+# angle differ. The last piece of such an edge takes the remainder.
+function _presplit_polygon2(px::Vector{Float64}, py::Vector{Float64}, h::Float64)
+    n = length(px)
+    len = zeros(Float64, n)
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        len[i] = hypot(px[j] - px[i], py[j] - py[i])
+    end
+    # tipLen[v] is the common piece length at vertex v, or 0 when v is not a tip.
+    tipLen = zeros(Float64, n)
+    for v in 1:n
+        a = v == 1 ? n : v - 1
+        b = v == n ? 1 : v + 1
+        e1x = px[a] - px[v]; e1y = py[a] - py[v]
+        e2x = px[b] - px[v]; e2y = py[b] - py[v]
+        c = (e1x * e2x + e1y * e2y) / max(len[a] * len[v], 1.0e-300)
+        angle = acos(max(-1.0, min(1.0, c)))
+        # The interior angle is the smaller one for a convex vertex. A reflex vertex has an angle above 180 degrees.
+        cross = e2x * e1y - e2y * e1x
+        interior = cross > 0 ? angle : 2.0 * pi - angle
+        if interior < pi / 3.0
+            tipLen[v] = min(len[a] / ceil(Int, len[a] / h - 1.0e-9), len[v] / ceil(Int, len[v] / h - 1.0e-9))
+        end
+    end
+    ox = Float64[]; oy = Float64[]
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        L = len[i]
+        ts = Float64[]
+        if tipLen[i] > 0
+            s = tipLen[i]
+            m = max(1, floor(Int, L / s + 1.0e-9))
+            ts = [k * s / L for k in 0:m - 1]
+        elseif tipLen[j] > 0
+            s = tipLen[j]
+            m = max(1, floor(Int, L / s + 1.0e-9))
+            ts = vcat(0.0, [1.0 - k * s / L for k in m - 1:-1:1])
+        else
+            m = max(1, ceil(Int, L / h - 1.0e-9))
+            ts = [k / m for k in 0:m - 1]
+        end
+        for t in ts
+            push!(ox, px[i] + t * (px[j] - px[i]))
+            push!(oy, py[i] + t * (py[j] - py[i]))
+        end
+    end
+    push!(ox, ox[1]); push!(oy, oy[1])
+    return ox, oy
+end
+
+# Return a point inside the polygon. The point lies in the middle of the
+# longest part of a horizontal line that is inside the polygon.
+function _polygon_interior_point2(px::Vector{Float64}, py::Vector{Float64})
+    n = length(px)
+    ymin = minimum(py); ymax = maximum(py)
+    best = (0.0, 0.0); bestLen = -1.0
+    for f in (0.5, 0.37, 0.63, 0.23, 0.77, 0.11, 0.89)
+        y0 = ymin + f * (ymax - ymin)
+        xs = Float64[]
+        for i in 1:n
+            j = i == n ? 1 : i + 1
+            ya = py[i]; yb = py[j]
+            ((ya <= y0) != (yb <= y0)) || continue
+            push!(xs, px[i] + (y0 - ya) / (yb - ya) * (px[j] - px[i]))
+        end
+        sort!(xs)
+        for k in 1:2:length(xs) - 1
+            len = xs[k + 1] - xs[k]
+            if len > bestLen
+                bestLen = len
+                best = (0.5 * (xs[k] + xs[k + 1]), y0)
+            end
+        end
+    end
+    bestLen > 0 || error("internal error: no interior point found for a polygon")
+    return best
+end
+
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
-function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing)
-    isempty(obstacles) && return
+# Return the box side that a 2-D body touches, or 0 for a body with no contact. The sides are
+# 1 bottom, 2 right, 3 top and 4 left. With a step, 5 is the step floor and 6 is the step face.
+# A body may touch one side only. A circle touches a side when its center lies on the side. It
+# is then a half disk. Every other shape touches a side when its bounding box reaches the side.
+# The function returns the sides in a Vector.
+function _wall_contacts2(obs, idx::Int, hObs::Float64, box::Tuple, step = nothing)
+    shape = get(obs, "shape", nothing)
+    tol = 1.0e-9 * max(box[1], box[2])
+    sides = Int[]
+    if shape == "circle"
+        c = get(obs, "center", nothing)
+        (c === nothing || length(c) != 2) && return sides
+        # The reduced domain of boundary layers has a circle with its center outside the side. The key wall_offset is that distance.
+        off = Float64(get(obs, "wall_offset", 0.0))
+        for d in 1:2
+            abs(c[d] + off) <= tol && push!(sides, d == 1 ? 4 : 1)
+            abs(c[d] - box[d] - off) <= tol && push!(sides, d == 1 ? 2 : 3)
+        end
+        # The floor and the face of the step end at the edge of the step.
+        if step !== nothing
+            abs(c[2] + off - step.height) <= tol && c[1] < step.length && push!(sides, 5)
+            abs(c[1] + off - step.length) <= tol && c[2] < step.height && push!(sides, 6)
+        end
+        return sides
+    end
+    if shape in _polygon_shapes_2d()
+        px, py = _obstacle_outline2(obs, idx, hObs)
+        lo = [minimum(px), minimum(py)]; hi = [maximum(px), maximum(py)]
+    elseif shape == "rectangle"
+        c = get(obs, "center", nothing); he = get(obs, "half_extents", nothing)
+        (c === nothing || he === nothing || length(c) != 2 || length(he) != 2) && return sides
+        lo = Float64.(c) .- Float64.(he); hi = Float64.(c) .+ Float64.(he)
+    else
+        return sides
+    end
+    for d in 1:2
+        abs(lo[d]) <= tol && push!(sides, d == 1 ? 4 : 1)
+        abs(hi[d] - box[d]) <= tol && push!(sides, d == 1 ? 2 : 3)
+    end
+    if step !== nothing
+        abs(lo[2] - step.height) <= tol && 0.5 * (lo[1] + hi[1]) < step.length && push!(sides, 5)
+        abs(lo[1] - step.length) <= tol && 0.5 * (lo[2] + hi[2]) < step.height && push!(sides, 6)
+    end
+    return sides
+end
+
+# The walls 1 to 6 of a 2-D domain. Return the axis normal to the wall, whether the domain lies on
+# the high side of the wall, and the coordinate of the wall. Without a step, sL and sH are 0.
+_wall_axis2(side::Int) = side == 1 || side == 3 || side == 5 ? 2 : 1
+_wall_low2(side::Int) = !(side == 2 || side == 3)
+function _wall_coord2(side::Int, Lx::Float64, Ly::Float64, sL::Float64, sH::Float64)
+    side == 2 && return Lx
+    side == 3 && return Ly
+    side == 5 && return sH
+    side == 6 && return sL
+    return 0.0
+end
+_wall_name2(side::Int) = side == 5 ? "the step floor (5)" : side == 6 ? "the step face (6)" : "the box side $side"
+
+
+# An ellipse with its center on a wall is a half ellipse. Give its record the hidden key _wall_cut,
+# so that every later outline of the body is the half that lies in the domain. The key holds the
+# axis normal to the wall, the direction of the domain (+1 or -1) and the coordinate of the wall.
+# A record with other faults is left as it is. The check of the bodies reports them.
+function _mark_half_ellipses2!(obstacles, box::Tuple, step = nothing)
+    tol = 1.0e-9 * max(box[1], box[2])
+    sL = step === nothing ? 0.0 : Float64(step.length)
+    sH = step === nothing ? 0.0 : Float64(step.height)
+    for (i, obs) in enumerate(obstacles)
+        delete!(obs, "_wall_cut")
+        get(obs, "shape", nothing) == "ellipse" || continue
+        c = get(obs, "center", nothing)
+        (c isa AbstractVector && length(c) == 2 && all(v -> v isa Real, c)) || continue
+        sides = Int[]
+        for side in 1:(step === nothing ? 4 : 6)
+            d = _wall_axis2(side)
+            abs(c[d] - _wall_coord2(side, box[1], box[2], sL, sH)) <= tol || continue
+            # The floor and the face of the step end at the edge of the step.
+            side == 5 && !(c[1] < sL) && continue
+            side == 6 && !(c[2] < sH) && continue
+            push!(sides, side)
+        end
+        length(sides) > 1 && error("obstacle $(i - 1): touches more than one side of the box (sides $(join(sides, ", "))). A body may touch one side only")
+        isempty(sides) && continue
+        side = sides[1]
+        obs["_wall_cut"] = (_wall_axis2(side), _wall_low2(side) ? 1.0 : -1.0, _wall_coord2(side, box[1], box[2], sL, sH))
+    end
+    return nothing
+end
+
+# Check the bodies of a 2-D mesh. Return a Vector with the box side that each body touches (0 for
+# none). per tells which box directions are periodic.
+function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing, per = (false, false))
+    touch = zeros(Int, length(obstacles))
+    isempty(obstacles) && return touch
     lo = Vector{Vector{Float64}}()
     hi = Vector{Vector{Float64}}()
     for (i, obs) in enumerate(obstacles)
@@ -4375,6 +5299,15 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
         if !(shape in _obstacle_shapes_2d())
             error("obstacle $idx: shape must be one of $(_obstacle_shapes_2d()) for a 2-D mesh, got '$shape'")
         end
+        local c, half
+        if shape in _polygon_shapes_2d()
+            px, py = _obstacle_outline2(obs, idx, hObs)
+            lo0 = [minimum(px), minimum(py)]; hi0 = [maximum(px), maximum(py)]
+            c = 0.5 .* (lo0 .+ hi0); half = 0.5 .* (hi0 .- lo0)
+            # The shortest edge of the outline shows a feature that is smaller than the mesh size.
+            minEdge = minimum(hypot(px[i == length(px) ? 1 : i + 1] - px[i], py[i == length(px) ? 1 : i + 1] - py[i]) for i in eachindex(px))
+            minEdge < 0.25 * hObs && _log(logBuf, "  [warn] obstacle $idx: the shortest edge of the polygon is smaller than a quarter of mesh_size_obstacle")
+        else
         c = get(obs, "center", nothing)
         (c === nothing || length(c) != 2) && error("obstacle $idx: 'center' must have 2 entries")
         c = Float64.(c)
@@ -4387,12 +5320,47 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             (he === nothing || length(he) != 2 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 2 positive entries")
             half = Float64.(he)
         end
+        end
+        sides = _wall_contacts2(obs, idx, hObs, box, step)
+        length(sides) > 1 && error("obstacle $idx: touches more than one side of the box (sides $(join(sides, ", "))). A body may touch one side only")
+        if length(sides) == 1
+            side = sides[1]
+            per[_wall_axis2(side)] && error("obstacle $idx: touches the box side $side, which is periodic")
+            touch[i] = side
+            # The box side cuts the body. A circle becomes a half disk. Use the bounding box of the part in the box.
+            dW = _wall_axis2(side)
+            if shape == "circle"
+                # A circle with its center outside the side (wall_offset) is a cap. Its height is r - offset.
+                off = Float64(get(obs, "wall_offset", 0.0))
+                off < half[dW] || error("obstacle $idx: the circle does not reach into the box")
+                half[3 - dW] = sqrt(half[3 - dW]^2 - off^2)
+                half[dW] = 0.5 * (half[dW] - off)
+                wc = _wall_coord2(side, box[1], box[2], step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+                c[dW] = _wall_low2(side) ? wc + half[dW] : wc - half[dW]
+            end
+        end
+        # The axis of the contact: the body ends on the side, which is allowed.
+        dContact = touch[i] == 0 ? 0 : _wall_axis2(touch[i])
         for d in 1:2
+            d == dContact && continue
             if c[d] - half[d] <= 0 || c[d] + half[d] >= box[d]
                 error("obstacle $idx: crosses or touches the box boundary along axis $(_dirs()[d])")
             end
             gap = min(c[d] - half[d], box[d] - c[d] - half[d])
             gap < hObs && _log(logBuf, "  [warn] obstacle $idx: the gap to the box along axis $(_dirs()[d]) is smaller than mesh_size_obstacle")
+        end
+        if touch[i] != 0
+            # A body on a wall must not cross the wall. The other end must stay inside the box.
+            dW = _wall_axis2(touch[i])
+            tol = 1.0e-9 * max(box[1], box[2])
+            (c[dW] - half[dW] < -tol || c[dW] + half[dW] > box[dW] + tol) && error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dW])")
+            far = _wall_low2(touch[i]) ? c[dW] + half[dW] : box[dW] - (c[dW] - half[dW])
+            far >= box[dW] && error("obstacle $idx: the body reaches the opposite side of the box")
+            # A body on the floor or on the face of the step must not reach past the edge of the step.
+            if touch[i] >= 5
+                reach = touch[i] == 5 ? c[1] + half[1] - step.length : c[2] + half[2] - step.height
+                reach < 0 || error("obstacle $idx: the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+            end
         end
         push!(lo, c .- half)
         push!(hi, c .+ half)
@@ -4409,6 +5377,8 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
     # The step block [0, length] x [0, height] is one more bounding box.
     if step !== nothing
         for i in 1:n
+            # A body on a face of the step touches it. The check above keeps it on the face.
+            touch[i] >= 5 && continue
             separation = max(lo[i][1] - step.length, lo[i][2] - step.height)
             if separation <= 0
                 error("obstacle $(i-1): the bounding box overlaps or touches the step")
@@ -4417,15 +5387,25 @@ function _validate_obstacles2(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             end
         end
     end
+    return touch
 end
 
 # Build the record of one obstacle for the HDF5 file.
-function _obstacle_record2(obs, marker::Int)
+function _obstacle_record2(obs, marker::Int, hObs::Float64 = 0.0, idx::Int = 0, wall::Int = 0)
+    # A body on a wall has the extra field wall, the number of the box side. Other bodies have no such field.
+    extra = wall == 0 ? NamedTuple() : (wall=wall,)
+    if obs["shape"] in _polygon_shapes_2d()
+        px, py = _obstacle_outline2(obs, idx, hObs)
+        lo0 = (minimum(px), minimum(py)); hi0 = (maximum(px), maximum(py))
+        return merge((shape=obs["shape"], center=(0.5 * (lo0[1] + hi0[1]), 0.5 * (lo0[2] + hi0[2])),
+                half_extents=(0.5 * (hi0[1] - lo0[1]), 0.5 * (hi0[2] - lo0[2])), marker=marker, outline=(x=px, y=py),
+                curve_error=_curve_error2(obs, idx, px, py, hObs)), extra)
+    end
     center = Tuple(Float64.(obs["center"]))
     if obs["shape"] == "circle"
-        return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
+        return merge((shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker), extra)
     else
-        return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker), extra)
     end
 end
 
@@ -4445,6 +5425,219 @@ function _max_ratio2(pts::Matrix{Float64}, cells::Matrix{Int})
     return maximum(ratio)
 end
 
+# ── Bodies on a wall (2-D) ─────────────────────────────────────────
+#
+# A body on a wall has a flat footprint on one box side. The mesher gets no segment along
+# the footprint. The box ring gets the chain of the body in place of the footprint. The
+# boundary of the domain then runs along the side, up the body, over it, and down to the
+# side again. The body is open to the outside, so the flood fill reaches its inside.
+
+# Return true when the point lies on the line of the wall. The walls are the box sides 1 to 4, the
+# step floor 5 and the step face 6. The step has the length sL and the height sH.
+function _on_wall2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, tol::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0)
+    return abs((_wall_axis2(side) == 1 ? x : y) - _wall_coord2(side, Lx, Ly, sL, sH)) <= tol
+end
+
+# Return the position of a point along the wall, in the direction of the box ring. The ring runs
+# along the walls 1 to 4, or 1 to 6 with a step, with the domain on its left.
+function _wall_u2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, sH::Float64 = 0.0)
+    side == 1 && return x
+    side == 2 && return y
+    side == 3 && return Lx - x
+    side == 5 && return x
+    side == 6 && return sH - y
+    return Ly - y
+end
+
+# Return the point moved exactly onto the wall.
+function _wall_snap2(side::Int, x::Float64, y::Float64, Lx::Float64, Ly::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0)
+    w = _wall_coord2(side, Lx, Ly, sL, sH)
+    return _wall_axis2(side) == 1 ? (w, y) : (x, w)
+end
+
+# Return the angle of the domain at the vertex pv. The domain lies on the left when one goes from pa
+# through pv to pb. The angle is in radians, from 0 to 2 pi.
+function _left_angle2(pa, pv, pb)
+    e1 = (pa[1] - pv[1], pa[2] - pv[2])
+    e2 = (pb[1] - pv[1], pb[2] - pv[2])
+    n1 = hypot(e1[1], e1[2]); n2 = hypot(e2[1], e2[2])
+    (n1 > 0 && n2 > 0) || return pi
+    ang = acos(max(-1.0, min(1.0, (e1[1] * e2[1] + e1[2] * e2[2]) / (n1 * n2))))
+    cr = e2[1] * e1[2] - e2[2] * e1[1]
+    return cr > 0 ? ang : 2.0 * pi - ang
+end
+
+# Return the chain of a body that has a flat footprint on the box side. The loop (lx, ly) is the
+# closed outline of the body, and the first point is not repeated. The chain starts at the end of
+# the footprint with the lower position along the side and ends at the other end.
+function _loop_chain2(lx::Vector{Float64}, ly::Vector{Float64}, side::Int, Lx::Float64, Ly::Float64, tol::Float64, idx::Int,
+                      sL::Float64 = 0.0, sH::Float64 = 0.0)
+    n = length(lx)
+    on = [_on_wall2(side, lx[i], ly[i], Lx, Ly, tol, sL, sH) for i in 1:n]
+    cnt = count(on)
+    (cnt >= 2 && cnt < n) || error("obstacle $idx: touches $(_wall_name2(side)) at a point. The body needs a flat edge on the side")
+    prev(i) = i == 1 ? n : i - 1
+    nxt(i) = i == n ? 1 : i + 1
+    starts = [i for i in 1:n if on[i] && !on[prev(i)]]
+    length(starts) == 1 || error("obstacle $idx: the points on $(_wall_name2(side)) are not one edge")
+    s0 = starts[1]
+    e0 = s0
+    while on[nxt(e0)]
+        e0 = nxt(e0)
+    end
+    # Walk forward from the end of the footprint to its start. This path leaves the side.
+    cx = Float64[]; cy = Float64[]
+    i = e0
+    while true
+        x, y = lx[i], ly[i]
+        on[i] && ((x, y) = _wall_snap2(side, x, y, Lx, Ly, sL, sH))
+        push!(cx, x); push!(cy, y)
+        i == s0 && break
+        i = nxt(i)
+    end
+    u1 = _wall_u2(side, cx[1], cy[1], Lx, Ly, sH)
+    u2 = _wall_u2(side, cx[end], cy[end], Lx, Ly, sH)
+    u1 == u2 && error("obstacle $idx: the footprint on $(_wall_name2(side)) has no length")
+    u1 > u2 && (reverse!(cx); reverse!(cy))
+    return cx, cy
+end
+
+# Return the half disk of a circle with its center on the box side, as a chain. The chain starts
+# at the end of the footprint with the lower position. m is the number of pieces.
+function _half_disk_chain2(cx::Float64, cy::Float64, r::Float64, m::Int, side::Int, Lx::Float64, Ly::Float64,
+                           sL::Float64 = 0.0, sH::Float64 = 0.0)
+    # The step floor runs like the bottom side. The step face runs like the left side.
+    like = side == 5 ? 1 : side == 6 ? 4 : side
+    tdir = like == 1 ? (1.0, 0.0) : like == 2 ? (0.0, 1.0) : like == 3 ? (-1.0, 0.0) : (0.0, -1.0)
+    ndir = like == 1 ? (0.0, 1.0) : like == 2 ? (-1.0, 0.0) : like == 3 ? (0.0, -1.0) : (1.0, 0.0)
+    xs = zeros(Float64, m + 1); ys = zeros(Float64, m + 1)
+    # The center may lie outside the side (a cap, in a domain with boundary layers). Then the arc starts at phi0.
+    wc = _wall_coord2(side, Lx, Ly, sL, sH)
+    cn = _wall_axis2(side) == 1 ? cx : cy
+    off = _wall_low2(side) ? wc - cn : cn - wc
+    phi0 = off > 1.0e-9 * max(Lx, Ly) ? asin(min(1.0, off / r)) : 0.0
+    for i in 0:m
+        phi = phi0 + (pi - 2.0 * phi0) * i / m
+        x = cx - r * cos(phi) * tdir[1] + r * sin(phi) * ndir[1]
+        y = cy - r * cos(phi) * tdir[2] + r * sin(phi) * ndir[2]
+        (i == 0 || i == m) && ((x, y) = _wall_snap2(side, x, y, Lx, Ly, sL, sH))
+        xs[i + 1] = x; ys[i + 1] = y
+    end
+    return xs, ys
+end
+
+# Build the box ring with the bodies on the walls. The arrays bx and by hold the plain ring.
+# The plain ring is in their first sum(counts) entries. counts has the number of segments of each
+# wall: 4 walls, or 6 with a step of length sL and height sH. Return the new ring as a cycle of vertices.
+# Each vertex has the data of the segment that leaves it. These data are the axis, the curve
+# number, and the box side (0 for a body). The list apex has the vertices with an acute corner.
+function _wall_ring2(Lx::Float64, Ly::Float64, nx::Int, ny::Int, bx::Vector{Float64}, by::Vector{Float64},
+                     obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64},
+                     obsHx::Vector{Float64}, obsHy::Vector{Float64}, mxs::Vector{Int}, mys::Vector{Int},
+                     polyStart::Vector{Int}, polyX::Vector{Float64}, polyY::Vector{Float64},
+                     touch::Vector{Int}, hObs::Float64, sL::Float64 = 0.0, sH::Float64 = 0.0,
+                     counts::Vector{Int} = [nx, ny, nx, ny])
+    nBox = sum(counts)
+    nSides = length(counts)
+    tol = 1.0e-9 * max(Lx, Ly)
+    g = 0.5 * hObs
+    # The positions along each wall where it starts and ends. With a step, the bottom side starts at the step.
+    uStart = [sL, 0.0, 0.0, 0.0, 0.0, 0.0]
+    uEnd = [Lx, Ly, Lx, Ly - sH, sL, sH]
+    bodies = [NamedTuple[] for _ in 1:nSides]
+    for k in eachindex(touch)
+        side = touch[k]
+        side == 0 && continue
+        local xs, ys, curve
+        if obsKind[k] == 1
+            wc = _wall_coord2(side, Lx, Ly, sL, sH)
+            cn = _wall_axis2(side) == 1 ? obsCx[k] : obsCy[k]
+            offK = _wall_low2(side) ? wc - cn : cn - wc
+            phiK = offK > tol ? asin(min(1.0, offK / obsHx[k])) : 0.0
+            m = max(4, ceil(Int, (pi - 2.0 * phiK) * obsHx[k] / hObs))
+            xs, ys = _half_disk_chain2(obsCx[k], obsCy[k], obsHx[k], m, side, Lx, Ly, sL, sH)
+            curve = k
+        else
+            if obsKind[k] == 3
+                n = polyStart[k + 1] - polyStart[k] - 1
+                lx = [polyX[polyStart[k] + i - 1] for i in 1:n]
+                ly = [polyY[polyStart[k] + i - 1] for i in 1:n]
+            else
+                n = 2 * mxs[k] + 2 * mys[k]
+                lx = zeros(Float64, n); ly = zeros(Float64, n)
+                rectangle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], obsHy[k], mxs[k], mys[k], 0, lx, ly)
+            end
+            xs, ys = _loop_chain2(lx, ly, side, Lx, Ly, tol, k - 1, sL, sH)
+            curve = 0
+        end
+        uF = _wall_u2(side, xs[1], ys[1], Lx, Ly, sH)
+        uL = _wall_u2(side, xs[end], ys[end], Lx, Ly, sH)
+        (uF - uStart[side] >= g && uEnd[side] - uL >= g) ||
+            error("obstacle $(k - 1): the body is too close to a corner of the box$(sL > 0 ? " or of the step" : ""). The distance must be at least half of mesh_size_obstacle")
+        push!(bodies[side], (uF = uF, uL = uL, xs = xs, ys = ys, curve = curve))
+    end
+    for side in 1:nSides
+        sort!(bodies[side], by = b -> b.uF)
+        for i in 2:length(bodies[side])
+            bodies[side][i].uF - bodies[side][i - 1].uL >= g || error("two bodies on $(_wall_name2(side)) are closer than half of mesh_size_obstacle")
+        end
+    end
+    endOf = cumsum(counts)
+    startOf = endOf .- counts .+ 1
+    cx = Float64[]; cy = Float64[]
+    axisOf = Int[]; curveOf = Int[]; sideOf = Int[]; tagOf = Int[]
+    # The axis of a segment is the axis along which it runs.
+    emitRing(x, y, side) = (push!(cx, x); push!(cy, y); push!(axisOf, 3 - _wall_axis2(side)); push!(curveOf, 0); push!(sideOf, side); push!(tagOf, 0))
+    function emitChain(b, side)
+        m = length(b.xs)
+        for j in 1:m
+            push!(cx, b.xs[j]); push!(cy, b.ys[j])
+            if j < m
+                push!(axisOf, 0); push!(curveOf, b.curve); push!(sideOf, 0)
+            else
+                push!(axisOf, 3 - _wall_axis2(side)); push!(curveOf, 0); push!(sideOf, side)
+            end
+            push!(tagOf, b.curve > 0 ? 0 : ((j == 1 || j == m) ? 2 : 1))
+        end
+    end
+    for side in 1:nSides
+        bi = 1
+        nb = length(bodies[side])
+        for k in startOf[side]:endOf[side]
+            x = bx[k]; y = by[k]
+            if k != startOf[side]
+                u = _wall_u2(side, x, y, Lx, Ly, sH)
+                while bi <= nb && u > bodies[side][bi].uF
+                    emitChain(bodies[side][bi], side)
+                    bi += 1
+                end
+                any(b -> b.uF - g <= u <= b.uL + g, bodies[side]) && continue
+            end
+            emitRing(x, y, side)
+        end
+        while bi <= nb
+            emitChain(bodies[side][bi], side)
+            bi += 1
+        end
+    end
+    # Acute corners of the domain. At the end of a chain, the corner is between the side and the body.
+    # In the chain, a tip of the body that is sharper than 60 degrees counts too.
+    n = length(cx)
+    apex = Int[]
+    for i in 1:n
+        tagOf[i] == 0 && continue
+        ia = i == 1 ? n : i - 1
+        ib = i == n ? 1 : i + 1
+        left = _left_angle2((cx[ia], cy[ia]), (cx[i], cy[i]), (cx[ib], cy[ib]))
+        if tagOf[i] == 2
+            left < pi / 3.0 - 1.0e-9 && push!(apex, i)
+        else
+            2.0 * pi - left < pi / 3.0 - 1.0e-9 && push!(apex, i)
+        end
+    end
+    return (x = cx, y = cy, axis = axisOf, curve = curveOf, side = sideOf, apex = apex)
+end
+
 # Build the triangle mesh of a box with obstacles. Return the vertex
 # array, the cell array, the edge array, the cell-to-edge array, the
 # vertex markers, the edge markers, and a NamedTuple of statistics. The function needs no package.
@@ -4459,7 +5652,10 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
                              obsHx::Vector{Float64}, obsHy::Vector{Float64},
                              hMax::Float64, hObs::Float64, grading::Float64,
                              minAngle::Float64, sweeps::Int, maxVertices::Int,
-                             stepL::Float64 = 0.0, stepH::Float64 = 0.0)
+                             stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                             polyStart::Vector{Int} = ones(Int, length(obsKind) + 1),
+                             polyX::Vector{Float64} = Float64[], polyY::Vector{Float64} = Float64[],
+                             touch::Vector{Int} = zeros(Int, length(obsKind)))
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (perX || perY) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -4482,6 +5678,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     for k in 1:nObs
         if obsKind[k] == 1
             nPer[k] = max(8, ceil(Int, 2.0 * pi * obsHx[k] / hObsUsed))
+        elseif obsKind[k] == 3
+            # The caller gives the polygon points already split. The first point is repeated at the end.
+            nPer[k] = polyStart[k + 1] - polyStart[k] - 1
         else
             mxs[k] = max(1, ceil(Int, 2.0 * obsHx[k] / hObsUsed))
             mys[k] = max(1, ceil(Int, 2.0 * obsHy[k] / hObsUsed))
@@ -4508,10 +5707,34 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     else
         box_side_vertices_kernel(nx, ny, px, py, bx, by)
     end
+    # A body on a wall takes the place of a part of the box ring.
+    wallRing = nothing
+    if any(!=(0), touch)
+        wallRing = _wall_ring2(Lx, Ly, nx, ny, bx, by, obsKind, obsCx, obsCy, obsHx, obsHy, mxs, mys,
+                               polyStart, polyX, polyY, touch, hObsUsed, hasStep ? stepL : 0.0, hasStep ? stepH : 0.0,
+                               hasStep ? [nsb, ny, nx, nsl, nsf, nsh] : [nx, ny, nx, ny])
+        nBox = length(wallRing.x)
+        for k in 1:nObs
+            touch[k] != 0 && (nPer[k] = 0)
+        end
+        nBnd = nBox + sum(nPer)
+        bx = zeros(Float64, nBnd)
+        by = zeros(Float64, nBnd)
+        for i in 1:nBox
+            bx[i] = wallRing.x[i]; by[i] = wallRing.y[i]
+        end
+    end
     offset = nBox
     for k in 1:nObs
+        # The chain of a body on a wall is already part of the ring.
+        touch[k] != 0 && continue
         if obsKind[k] == 1
             circle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], nPer[k], offset, bx, by)
+        elseif obsKind[k] == 3
+            for i in 1:nPer[k]
+                bx[offset + i] = polyX[polyStart[k] + i - 1]
+                by[offset + i] = polyY[polyStart[k] + i - 1]
+            end
         else
             rectangle_vertices_kernel(obsCx[k], obsCy[k], obsHx[k], obsHy[k], mxs[k], mys[k], offset, bx, by)
         end
@@ -4521,7 +5744,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     # ---- Start the mesher with the bounding triangle.
     M = _new_mesher2(max(1024, 8 * nBnd), max(2048, 16 * nBnd), max(256, 4 * nBnd), maxVertices)
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsHx[] = obsHx; M.obsHy[] = obsHy
+    M.polyStart[] = polyStart; M.polyX[] = polyX; M.polyY[] = polyY
     M.nObs[] = nObs
+    M.obsTouch[] = touch
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading
     M.stepL[] = stepL; M.stepH[] = stepH
     M.ratioBound[] = 1.0 / (2.0 * sind(minAngle))
@@ -4550,16 +5775,34 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
         # In a box with a step the sides have other counts. A horizontal
         # side has equal y at its two ends.
         hasStep && (axis = abs(by[k] - by[k == nBox ? 1 : k + 1]) <= 1.0e-12 * Ly ? 1 : 2)
-        _add_segment2!(M, a, b, 0, axis)
+        if wallRing === nothing
+            _add_segment2!(M, a, b, 0, axis)
+        else
+            _add_segment2!(M, a, b, wallRing.curve[k], wallRing.axis[k])
+        end
     end
-    if perY
+    if wallRing !== nothing
+        # The sides that carry a body have other counts. The mates come from the lists of segments.
+        # Segment k of the ring is segment number k.
+        for (s1, s2, isPer) in ((1, 3, perY), (2, 4, perX))
+            isPer || continue
+            l1 = [k for k in 1:nBox if wallRing.side[k] == s1]
+            l2 = [k for k in 1:nBox if wallRing.side[k] == s2]
+            length(l1) == length(l2) || error("internal error: periodic sides have different counts")
+            for j in eachindex(l1)
+                s = l1[j]; m = l2[length(l2) - j + 1]
+                M.segMate[s] = m; M.segMate[m] = s
+            end
+        end
+    end
+    if perY && wallRing === nothing
         for k in 1:nx
             s = k
             m = nx + ny + (nx - k + 1)
             M.segMate[s] = m; M.segMate[m] = s
         end
     end
-    if perX
+    if perX && wallRing === nothing
         for j in 1:ny
             s = nx + j
             m = 2 * nx + ny + (ny - j + 1)
@@ -4567,14 +5810,32 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
         end
     end
     base = nBox
+    apex = Int[]
+    wallRing === nothing || append!(apex, 3 .+ wallRing.apex)
     for k in 1:nObs
         for i in 1:nPer[k]
             a = 3 + base + i
             b = 3 + base + (i == nPer[k] ? 1 : i + 1)
             _add_segment2!(M, a, b, obsKind[k] == 1 ? k : 0, 0)
+            if obsKind[k] == 3
+                # A vertex of a polygon with an interior angle below 60 degrees is an acute tip.
+                ia = i == 1 ? nPer[k] : i - 1
+                pa = (bx[base + ia], by[base + ia]); pv = (bx[base + i], by[base + i])
+                pb = (bx[base + (i == nPer[k] ? 1 : i + 1)], by[base + (i == nPer[k] ? 1 : i + 1)])
+                e1 = (pa[1] - pv[1], pa[2] - pv[2]); e2 = (pb[1] - pv[1], pb[2] - pv[2])
+                n1 = hypot(e1...); n2 = hypot(e2...)
+                if n1 > 0 && n2 > 0
+                    cosang = (e1[1] * e2[1] + e1[2] * e2[2]) / (n1 * n2)
+                    cr = e2[1] * e1[2] - e2[2] * e1[1]
+                    ang = acos(max(-1.0, min(1.0, cosang)))
+                    interior = cr > 0 ? ang : 2.0 * pi - ang
+                    interior < pi / 3.0 - 1.0e-9 && push!(apex, a)
+                end
+            end
         end
         base += nPer[k]
     end
+    M.apexList[] = apex
 
     # ---- Make every segment an edge of the mesh. Remove encroachment.
     for s in 1:M.nS[]
@@ -4633,7 +5894,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     end
     tol = 1.0e-9 * max(Lx, Ly)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, ptMk)
 
     # ---- Smooth the interior vertices with Jacobi sweeps. A sweep stays
     # only when no cell flips and the worst radius-edge ratio does not grow.
@@ -4673,7 +5934,7 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
 
     # ---- Edge markers.
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, nObs, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, obsKind, obsCx, obsCy, obsHx, obsHy, polyStart, polyX, polyY, nObs, stepL, stepH, edgeMk)
 
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = sweepsDone)
@@ -4719,6 +5980,7 @@ function _new_mesher3(capV::Int, capC::Int, capS::Int, capSF::Int, maxVertices::
         capS = Ref{Int}(capS),
         capSF = Ref{Int}(capSF),
         maxVertices = maxVertices,
+        facCount = Dict{Int,Int}(),
         vx = zeros(Float64, capV),
         vy = zeros(Float64, capV),
         vz = zeros(Float64, capV),
@@ -5524,6 +6786,39 @@ end
 #   2, s   the walk reached a boundary edge of segment s
 #   3, v   the point equals a vertex v
 function _facet_locate3(M::NamedTuple, f::Int, pu::Float64, pw::Float64, start::Int, hintA::Int, hintB::Int)
+    code, id = _facet_walk3(M, f, pu, pw, start, hintA, hintB)
+    code == 2 || return code, id
+    # A facet with a hole is not convex. The walk can stop at the edge of the hole although the point
+    # lies in the facet. Search all subfacets of the facet for the point.
+    for k in 1:M.nSF[]
+        (M.sfAlive[k] == 1 && M.sfFac[k] == f) || continue
+        inside = true
+        for i in 1:3
+            u = M.sfV[][k, i]
+            w = M.sfV[][k, i % 3 + 1]
+            if _o2f3(M, f, u, w, pu, pw) < 0
+                # The point of a segment split lies on its segment, which can be an edge of the subfacet.
+                if (u == hintA && w == hintB) || (u == hintB && w == hintA) || _near_line3(M, f, u, w, pu, pw)
+                    continue
+                end
+                inside = false
+                break
+            end
+        end
+        inside || continue
+        for i in 1:3
+            v = M.sfV[][k, i]
+            if _proj_u3(M, f, M.vx[v], M.vy[v], M.vz[v]) == pu && _proj_w3(M, f, M.vx[v], M.vy[v], M.vz[v]) == pw
+                return 3, v
+            end
+        end
+        return 1, k
+    end
+    return code, id
+end
+
+# The walk of _facet_locate3 without the search of the whole facet.
+function _facet_walk3(M::NamedTuple, f::Int, pu::Float64, pw::Float64, start::Int, hintA::Int, hintB::Int)
     k = start
     steps = 0
     limit = 10 * M.nSF[] + 1000
@@ -5841,6 +7136,201 @@ function _build_step_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}
     return nothing
 end
 
+# Build the lattice of a box with bodies on its faces. Each axis has breakpoints at the two ends
+# of the box and at the two faces of every body on a wall. Between two breakpoints the cells have
+# the same width. A box with a step has one more breakpoint on the axes x and y, at the two faces of the
+# step in stepLines. The width is a multiple of qLat. A piece that lies in the extent of a body has cells
+# of about hObs. The other pieces have cells of about hMax. Return the coordinate arrays X, Y, Z
+# and a list with the lattice indices of each body on a wall.
+function _wall_lattice3(qLat::Float64, L::NTuple{3,Float64}, hMax::Float64, hObs::Float64,
+                        obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
+                        obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64}, touch::Vector{Int},
+                        stepLines::NTuple{2,Float64} = (0.0, 0.0))
+    ctr = (obsCx, obsCy, obsCz)
+    hlf = (obsHx, obsHy, obsHz)
+    wallIds = [k for k in eachindex(touch) if touch[k] != 0]
+    tol = 1.0e-9 * maximum(L)
+    coords = Vector{Vector{Float64}}()
+    breakVal = Vector{Vector{Float64}}()
+    breakIdx = Vector{Vector{Int}}()
+    for a in 1:3
+        brk = Float64[0.0, L[a]]
+        # The line of the step on the axes x and y.
+        a <= 2 && stepLines[a] > 0.0 && push!(brk, stepLines[a])
+        for k in wallIds
+            push!(brk, ctr[a][k] - hlf[a][k]); push!(brk, ctr[a][k] + hlf[a][k])
+        end
+        sort!(brk)
+        uniq = Float64[brk[1]]
+        for v in brk[2:end]
+            v - uniq[end] > tol && push!(uniq, v)
+        end
+        xs = Float64[0.0]
+        idxOf = Int[0]
+        for q in 1:length(uniq) - 1
+            len = uniq[q + 1] - uniq[q]
+            mid = 0.5 * (uniq[q] + uniq[q + 1])
+            fine = any(k -> ctr[a][k] - hlf[a][k] < mid < ctr[a][k] + hlf[a][k], wallIds)
+            h = fine ? hObs : hMax
+            n = max(1, ceil(Int, len / h - 1.0e-9))
+            d = round(len / n / qLat) * qLat
+            for m in 1:n
+                push!(xs, xs[end] + d)
+            end
+            push!(idxOf, length(xs) - 1)
+        end
+        push!(coords, xs)
+        push!(breakVal, uniq)
+        push!(breakIdx, idxOf)
+    end
+    X = coords[1]; Y = coords[2]; Z = coords[3]
+    brkAll = ((breakVal[1], breakIdx[1]), (breakVal[2], breakIdx[2]), (breakVal[3], breakIdx[3]))
+    boxes = NamedTuple[]
+    for k in wallIds
+        lo = zeros(Int, 3); hi = zeros(Int, 3)
+        for a in 1:3
+            vals, idx = brkAll[a]
+            lo[a] = idx[argmin(abs.(vals .- (ctr[a][k] - hlf[a][k])))]
+            hi[a] = idx[argmin(abs.(vals .- (ctr[a][k] + hlf[a][k])))]
+        end
+        push!(boxes, (lo = (lo[1], lo[2], lo[3]), hi = (hi[1], hi[2], hi[3]), label = 100 + (k - 1), face = touch[k], body = k))
+    end
+    return X, Y, Z, boxes
+end
+
+# Build the vertices, the facets and the segments of a box with bodies on its faces. The lattice
+# has the coordinates X, Y and Z. The outer facets 1 to 6 are the faces of the box in the order
+# xmin, xmax, ymin, ymax, zmin, zmax. With a step, ix0 and jy0 are the lattice indices of its corner.
+# The facets are then those of the box with a step, and 7 and 8 are the step floor and the step face.
+# A face that carries a body has a hole at the footprint. Each body has the 5 facets that are not on
+# the face. Both sides of the footprint edge use the same vertices.
+# A vertex gets the lowest label of the facets that it lies on. The function does not insert the
+# vertices into the 3-D triangulation.
+function _build_wall_plc3!(M::NamedTuple, X::Vector{Float64}, Y::Vector{Float64}, Z::Vector{Float64}, boxes,
+                           rounds::Dict{Int,NamedTuple} = Dict{Int,NamedTuple}(), ix0::Int = 0, jy0::Int = 0)
+    nn = (length(X) - 1, length(Y) - 1, length(Z) - 1)
+    ax = (X, Y, Z)
+    # One facet has the normal axis a, the lattice index ia and the label. It also has the ranges of
+    # the two other axes. The list holes has the cells to skip, each as (ib0, ib1, ic0, ic1).
+    facets = NamedTuple[]
+    function add_facet_of!(a::Int, ia::Int, lab::Int, b0::Int, b1::Int, c0::Int, c1::Int)
+        b, c = _plane_axes(a)
+        holes = NTuple{4,Int}[(bx.lo[b], bx.hi[b], bx.lo[c], bx.hi[c]) for bx in boxes if bx.face == lab]
+        push!(facets, (a = a, ia = ia, label = lab, holes = holes, b0 = b0, b1 = b1, c0 = c0, c1 = c1))
+        return nothing
+    end
+    if ix0 == 0
+        for a in 1:3, side in 0:1
+            b, c = _plane_axes(a)
+            add_facet_of!(a, side * nn[a], 2 * (a - 1) + side + 1, 0, nn[b], 0, nn[c])
+        end
+    else
+        NX, NY, NZ = nn
+        add_facet_of!(1, 0, 1, jy0, NY, 0, NZ)     # xmin, above the step
+        add_facet_of!(1, NX, 2, 0, NY, 0, NZ)      # xmax
+        add_facet_of!(2, 0, 3, ix0, NX, 0, NZ)     # ymin, behind the step
+        add_facet_of!(2, NY, 4, 0, NX, 0, NZ)      # ymax
+        # The front and the back are L shapes. Each is 2 rectangles. The ring of a round body goes into one
+        # rectangle, so the line between the two must not cross the square of its footprint.
+        for (lab, ia) in ((5, 0), (6, NZ))
+            needX = false
+            needY = false
+            for bx in boxes
+                (bx.face == lab && haskey(rounds, bx.body)) || continue
+                needY = needY || bx.lo[1] < ix0 < bx.hi[1]
+                needX = needX || bx.lo[2] < jy0 < bx.hi[2]
+            end
+            needX && needY && error("a round body across the line of the step and another one across the line of the step floor, both on the face $lab, are not possible yet. Move one of them")
+            if needY
+                add_facet_of!(3, ia, lab, 0, NX, jy0, NY)     # above the line of the floor
+                add_facet_of!(3, ia, lab, ix0, NX, 0, jy0)    # behind the step, below that line
+            else
+                add_facet_of!(3, ia, lab, ix0, NX, 0, NY)     # behind the step
+                add_facet_of!(3, ia, lab, 0, ix0, jy0, NY)    # above the step
+            end
+        end
+        add_facet_of!(2, jy0, 7, 0, ix0, 0, NZ)    # step floor
+        add_facet_of!(1, ix0, 8, 0, jy0, 0, NZ)    # step face
+    end
+    for bx in boxes
+        # A round body has no box facets. Its surface comes from the cylinder builder.
+        haskey(rounds, bx.body) && continue
+        for a in 1:3, side in 0:1
+            a == _face_axis(bx.face) && side == (_face_low(bx.face) ? 0 : 1) && continue
+            b, c = _plane_axes(a)
+            push!(facets, (a = a, ia = side == 0 ? bx.lo[a] : bx.hi[a], label = bx.label, holes = NTuple{4,Int}[],
+                           b0 = bx.lo[b], b1 = bx.hi[b], c0 = bx.lo[c], c1 = bx.hi[c]))
+        end
+    end
+    function lattice_index(a::Int, ia::Int, ib::Int, ic::Int)
+        b, c = _plane_axes(a)
+        idx = [0, 0, 0]
+        idx[a] = ia; idx[b] = ib; idx[c] = ic
+        return (idx[1], idx[2], idx[3])
+    end
+    inHole(f, ib, ic) = any(h -> h[1] <= ib < h[2] && h[3] <= ic < h[4], f.holes)
+    # The triangles of each facet, as lattice keys. The label of a vertex is the lowest label of its facets.
+    label = Dict{NTuple{3,Int},Int}()
+    triKeys = Vector{Vector{NTuple{3,NTuple{3,Int}}}}()
+    for f in facets
+        keys3 = NTuple{3,NTuple{3,Int}}[]
+        k(ib, ic) = lattice_index(f.a, f.ia, ib, ic)
+        for jc in f.c0:f.c1 - 1, ib in f.b0:f.b1 - 1
+            inHole(f, ib, jc) && continue
+            push!(keys3, (k(ib, jc), k(ib + 1, jc), k(ib + 1, jc + 1)))
+            push!(keys3, (k(ib, jc), k(ib + 1, jc + 1), k(ib, jc + 1)))
+        end
+        for t in keys3, key in t
+            label[key] = min(get(label, key, typemax(Int)), f.label)
+        end
+        push!(triKeys, keys3)
+    end
+    lattice = Dict{NTuple{3,Int},Int}()
+    for key in sort(collect(keys(label)))
+        lattice[key] = _add_vertex3!(M, X[key[1] + 1], Y[key[2] + 1], Z[key[3] + 1], label[key], 0)
+    end
+    # A round body: its surface and the ring of triangles between the footprint and the rim. The
+    # ring of triangles belongs to the facet of the box face.
+    extra = Dict{Int,Vector{NTuple{3,Int}}}()
+    for bx in boxes
+        haskey(rounds, bx.body) || continue
+        rd = rounds[bx.body]
+        a = _face_axis(bx.face)
+        side = _face_low(bx.face) ? 0 : 1
+        # The lattice index of the face that carries the body.
+        iaFace = bx.face == 7 ? jy0 : (bx.face == 8 ? ix0 : side * nn[a])
+        wallCoord = ax[a][iaFace + 1]
+        rim = rd.kind == 3 ?
+              _build_cylinder_plc3!(M, rd.cx, rd.cy, rd.cz, a, rd.R, rd.HL, rd.h, bx.label, side == 0 ? -1 : 1, bx.face, wallCoord) :
+              _build_half_ellipsoid_plc3!(M, rd.cx, rd.cy, rd.cz, a, side, rd.ra, rd.h, bx.label, bx.face, wallCoord, rd.off)
+        b, c = _plane_axes(a)
+        ia = iaFace
+        # The ring of lattice vertices around the footprint, in the angular frame of the cylinder.
+        ctr = (rd.cx, rd.cy, rd.cz)
+        keys = NTuple{3,Int}[]
+        for ib in bx.lo[b]:bx.hi[b], ic in bx.lo[c]:bx.hi[c]
+            (ib == bx.lo[b] || ib == bx.hi[b] || ic == bx.lo[c] || ic == bx.hi[c]) && push!(keys, lattice_index(a, ia, ib, ic))
+        end
+        angC = Float64[]
+        for key in keys
+            dx1 = ax[rim.a1][key[rim.a1] + 1] - ctr[rim.a1]
+            dx2 = ax[rim.a2][key[rim.a2] + 1] - ctr[rim.a2]
+            push!(angC, mod(atan(dx2, dx1), 2.0 * pi))
+        end
+        perm = sortperm(angC)
+        holds(f) = f.a == a && f.ia == ia && f.label == bx.face && f.b0 <= bx.lo[b] && bx.hi[b] <= f.b1 && f.c0 <= bx.lo[c] && bx.hi[c] <= f.c1
+        append!(get!(extra, findfirst(holds, facets), NTuple{3,Int}[]),
+                _ring_band3(angC[perm], Int[lattice[keys[q]] for q in perm], rim.ang, rim.ids))
+    end
+    for (fi, f) in enumerate(facets)
+        fid = _add_facet3!(M, f.label, f.a)
+        tris = NTuple{3,Int}[(lattice[t[1]], lattice[t[2]], lattice[t[3]]) for t in triKeys[fi]]
+        haskey(extra, fi) && append!(tris, extra[fi])
+        _facet_build3!(M, fid, tris)
+    end
+    return nothing
+end
+
 # Build an icosphere with the given number of subdivisions. Return the
 # direction vectors of the vertices (n-by-3) and the triangles.
 function _icosphere3(level::Int)
@@ -5944,6 +7434,489 @@ function _build_sphere_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float6
         _facet_build3!(M, fid, [(va, vb, vc)])
     end
     return nothing
+end
+
+# Add the triangle (a, b, c) of vertex numbers as its own facet with the
+# given label. The facet drops the axis along which its normal is the
+# largest.
+function _add_triangle_facet3!(M::NamedTuple, a::Int, b::Int, c::Int, label::Int)
+    ux = M.vx[b] - M.vx[a]; uy = M.vy[b] - M.vy[a]; uz = M.vz[b] - M.vz[a]
+    wx = M.vx[c] - M.vx[a]; wy = M.vy[c] - M.vy[a]; wz = M.vz[c] - M.vz[a]
+    nx = abs(uy * wz - uz * wy); ny = abs(uz * wx - ux * wz); nz = abs(ux * wy - uy * wx)
+    drop = (nx >= ny && nx >= nz) ? 1 : (ny >= nz ? 2 : 3)
+    fid = _add_facet3!(M, label, drop)
+    _facet_build3!(M, fid, [(a, b, c)])
+    return nothing
+end
+
+# Return the vertex positions of an ellipsoid with the semi-axes ax, ay and
+# az, from the direction vectors and the triangles of an icosphere. A scaled
+# icosphere has small angles. The function treats each edge as a spring
+# with the mean length, and puts each vertex back on the surface after a
+# step. The function returns the positions and the smallest angle of the
+# triangles in degrees. A triangle that turns over gives the angle 0.
+function _relax_ellipsoid3(dirs::Matrix{Float64}, tris::Vector{NTuple{3,Int}}, ax::Float64, ay::Float64, az::Float64)
+    n = size(dirs, 1)
+    px = ax .* dirs[:, 1]; py = ay .* dirs[:, 2]; pz = az .* dirs[:, 3]
+    edgeA = Int[]; edgeB = Int[]
+    seen = Set{Tuple{Int,Int}}()
+    for (a, b, c) in tris, (i, j) in ((a, b), (b, c), (c, a))
+        key = i < j ? (i, j) : (j, i)
+        key in seen && continue
+        push!(seen, key)
+        push!(edgeA, key[1]); push!(edgeB, key[2])
+    end
+    nE = length(edgeA)
+    len = zeros(Float64, nE)
+    fx = zeros(Float64, n); fy = zeros(Float64, n); fz = zeros(Float64, n)
+    for _ in 1:300
+        total = 0.0
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            len[e] = sqrt((px[j] - px[i])^2 + (py[j] - py[i])^2 + (pz[j] - pz[i])^2)
+            total += len[e]
+        end
+        mean = total / nE
+        fill!(fx, 0.0); fill!(fy, 0.0); fill!(fz, 0.0)
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            f = (len[e] - mean) / len[e]
+            dx = f * (px[j] - px[i]); dy = f * (py[j] - py[i]); dz = f * (pz[j] - pz[i])
+            fx[i] += dx; fy[i] += dy; fz[i] += dz
+            fx[j] -= dx; fy[j] -= dy; fz[j] -= dz
+        end
+        for k in 1:n
+            qx = px[k] + 0.3 * fx[k]; qy = py[k] + 0.3 * fy[k]; qz = pz[k] + 0.3 * fz[k]
+            r = sqrt((qx / ax)^2 + (qy / ay)^2 + (qz / az)^2)
+            px[k] = qx / r; py[k] = qy / r; pz[k] = qz / r
+        end
+    end
+    for (a, b, c) in tris
+        nx = (py[b] - py[a]) * (pz[c] - pz[a]) - (pz[b] - pz[a]) * (py[c] - py[a])
+        ny = (pz[b] - pz[a]) * (px[c] - px[a]) - (px[b] - px[a]) * (pz[c] - pz[a])
+        nz = (px[b] - px[a]) * (py[c] - py[a]) - (py[b] - py[a]) * (px[c] - px[a])
+        nx * (px[a] + px[b] + px[c]) + ny * (py[a] + py[b] + py[c]) + nz * (pz[a] + pz[b] + pz[c]) > 0 ||
+            return nothing, 0.0
+    end
+    # The mesher needs triangles without small angles. A triangle with an angle below 45 degrees
+    # can start a refinement that does not end near its corner.
+    minCos = -1.0; maxCos = 0.0
+    for (a, b, c) in tris, (i, j, k) in ((a, b, c), (b, c, a), (c, a, b))
+        ux = px[j] - px[i]; uy = py[j] - py[i]; uz = pz[j] - pz[i]
+        wx = px[k] - px[i]; wy = py[k] - py[i]; wz = pz[k] - pz[i]
+        cosA = (ux * wx + uy * wy + uz * wz) / (sqrt(ux * ux + uy * uy + uz * uz) * sqrt(wx * wx + wy * wy + wz * wz))
+        maxCos = max(maxCos, cosA)
+    end
+    pos = zeros(Float64, n, 3)
+    pos[:, 1] = px; pos[:, 2] = py; pos[:, 3] = pz
+    return pos, rad2deg(acos(maxCos))
+end
+
+# Build the vertices, the facets, and the segments of an ellipsoid with
+# the semi-axes ax, ay and az along the axes x, y and z. The surface is
+# an icosphere that the writer scales along the axes and relaxes. Each
+# triangle is one facet with the given label. The mesher needs triangles
+# without an angle below 45 degrees, because a smaller angle can start a
+# refinement that does not end near its corner. The function takes the
+# next subdivision level, up to 5, when the angle is smaller. A fine level can still be too small. Then,
+# if the first level is above 3, the surface of level 3 is split up to the first level.
+function _build_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64,
+                                ax::Float64, ay::Float64, az::Float64, level::Int, label::Int)
+    startLevel = level
+    dirs, tris = _icosphere3(level)
+    pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
+    while minAngle < 45.0 && level < 5
+        level += 1
+        dirs, tris = _icosphere3(level)
+        pos, minAngle = _relax_ellipsoid3(dirs, tris, ax, ay, az)
+    end
+    if minAngle < 45.0 && startLevel > 3
+        # The springs distort a fine surface of a long body. Relax at level 3 and split each triangle in 4.
+        coarseDirs, coarseTris = _icosphere3(3)
+        coarsePos, _ = _relax_ellipsoid3(coarseDirs, coarseTris, ax, ay, az)
+        p1 = coarsePos[:, 1]; p2 = coarsePos[:, 2]; p3 = coarsePos[:, 3]
+        splitTris = NTuple{3,Int}[Tuple(t) for t in coarseTris]
+        for _ in 4:startLevel
+            splitTris = _split_surface3!(p1, p2, p3, splitTris, ax, ay, az)
+        end
+        splitAngle = _smallest_angle_surface3(p1, p2, p3, splitTris)
+        if splitAngle >= 45.0
+            level = startLevel
+            pos = hcat(p1, p2, p3)
+            tris = splitTris
+            dirs = pos
+            minAngle = splitAngle
+        end
+    end
+    minAngle >= 45.0 ||
+        error("the ellipsoid is too stretched for the writer. " *
+              (minAngle == 0.0 ? "A triangle of its surface turns over." : "The smallest angle of a surface triangle is $(round(minAngle, digits = 1)) degrees and the limit is 45.") *
+              " Use radii that differ by a factor of 1.5 or less.")
+    n = size(dirs, 1)
+    # The jitter is 0.2 percent of the mean edge, and the same for every run.
+    jitter = 0.002 * 1.0515 / 2^level * max(ax, ay, az)
+    u = _uniform_stream(1000 + label, 3 * n)
+    ids = zeros(Int, n)
+    for k in 1:n
+        # Move the point along each axis by the jitter, then put it back on the surface.
+        qx = pos[k, 1] + jitter * (2.0 * u[k] - 1.0)
+        qy = pos[k, 2] + jitter * (2.0 * u[n + k] - 1.0)
+        qz = pos[k, 3] + jitter * (2.0 * u[2n + k] - 1.0)
+        len = sqrt((qx / ax)^2 + (qy / ay)^2 + (qz / az)^2)
+        qx, qy, qz = _quantize_point3(M, cx + qx / len, cy + qy / len, cz + qz / len)
+        ids[k] = _add_vertex3!(M, qx, qy, qz, label, 0)
+    end
+    for (a, b, c) in tris
+        _add_triangle_facet3!(M, ids[a], ids[b], ids[c], label)
+    end
+    return nothing
+end
+
+# Return the triangles of the band between two rings of vertices. The
+# rings ring a and ring b have the angles angA and angB, in increasing
+# order, and the vertex numbers idsA and idsB. The function advances
+# along the ring with the next smaller angle, so the band has no
+# crossing edge for any two counts of vertices.
+function _ring_band3(angA::Vector{Float64}, idsA::Vector{Int}, angB::Vector{Float64}, idsB::Vector{Int})
+    na = length(angA); nb = length(angB)
+    tris = NTuple{3,Int}[]
+    ia = 0; ib = 0
+    while ia < na || ib < nb
+        # The angle of the next vertex of a ring is the angle in the list, plus 2 pi after a wrap.
+        tA = ia < na ? angA[(ia + 1) % na + 1] + (ia + 1 >= na ? 2.0 * pi : 0.0) : Inf
+        tB = ib < nb ? angB[(ib + 1) % nb + 1] + (ib + 1 >= nb ? 2.0 * pi : 0.0) : Inf
+        if ia < na && (ib >= nb || tA <= tB)
+            push!(tris, (idsA[ia % na + 1], idsA[(ia + 1) % na + 1], idsB[ib % nb + 1]))
+            ia += 1
+        else
+            push!(tris, (idsB[ib % nb + 1], idsB[(ib + 1) % nb + 1], idsA[ia % na + 1]))
+            ib += 1
+        end
+    end
+    return tris
+end
+
+# Build the vertices, the facets, and the segments of a cylinder. The
+# axis of the cylinder is along the axis number axis (1, 2 or 3). R is
+# the radius and HL is the half length. h is the target edge length.
+# The side is a band of triangles. Each ring turns by half a step from
+# the ring before it, so no 2 triangles are coplanar. Each side triangle
+# is one facet. Each cap is one facet with rings of vertices at the
+# radii R m / M. All the facets have the given label.
+function _build_cylinder_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int,
+                               R::Float64, HL::Float64, h::Float64, label::Int,
+                               skipCap::Int = 0, rimLabel::Int = label, wallCoord::Float64 = 0.0)
+    c = (cx, cy, cz)
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    n = max(8, ceil(Int, 2.0 * pi * R / h))
+    nz = max(1, ceil(Int, 2.0 * HL / h))
+    nr = max(1, round(Int, R / h))
+    dTheta = 2.0 * pi / n
+    dz = 2.0 * HL / nz
+    # The jitter is 0.2 percent of a step. It is the same on every machine.
+    u = _uniform_stream(2000 + label, 2 * n * (nz + 1) + 4 * n * (nr + 1))
+    ucur = 0
+    nextU() = (ucur += 1; u[ucur])
+    function addPoint(theta::Float64, rad::Float64, s::Float64, lab::Int = label, onWall::Bool = false)
+        p = [c[1], c[2], c[3]]
+        p[axis] += s
+        # A vertex of the rim on a wall lies exactly on the plane of the wall.
+        onWall && (p[axis] = wallCoord)
+        p[a1] += rad * cos(theta)
+        p[a2] += rad * sin(theta)
+        qx, qy, qz = _quantize_point3(M, p[1], p[2], p[3])
+        return _add_vertex3!(M, qx, qy, qz, lab, 0)
+    end
+    # Rings of the side. The rings 0 and nz are the rims of the caps.
+    sideAng = Vector{Vector{Float64}}(); sideIds = Vector{Vector{Int}}()
+    for k in 0:nz
+        s = -HL + k * dz
+        if k > 0 && k < nz
+            s += 0.002 * dz * (2.0 * nextU() - 1.0)
+        end
+        ang = Float64[(j + 0.5 * (k % 2)) * dTheta + 0.002 * dTheta * (2.0 * nextU() - 1.0) for j in 0:n - 1]
+        push!(sideAng, ang)
+        onWall = (skipCap == -1 && k == 0) || (skipCap == 1 && k == nz)
+        push!(sideIds, Int[addPoint(ang[j + 1], R, s, onWall ? rimLabel : label, onWall) for j in 0:n - 1])
+    end
+    for k in 1:nz
+        for (a, b, cc) in _ring_band3(sideAng[k], sideIds[k], sideAng[k + 1], sideIds[k + 1])
+            _add_triangle_facet3!(M, a, b, cc, label)
+        end
+    end
+    # The caps. Each cap has a center vertex, nr - 1 inner rings, and the rim.
+    for (kRim, sgn) in ((1, -1.0), (nz + 1, 1.0))
+        # A cap on a wall is not part of the surface.
+        ((skipCap == -1 && kRim == 1) || (skipCap == 1 && kRim == nz + 1)) && continue
+        s = sgn * HL
+        centerId = addPoint(0.0, 0.0, s)
+        tris = NTuple{3,Int}[]
+        prevAng = Float64[]; prevIds = [centerId]
+        for m in 1:nr
+            if m == nr
+                ang = sideAng[kRim]; ids = sideIds[kRim]
+            else
+                nm = max(6, round(Int, n * m / nr))
+                ang = Float64[(j + 0.5 * (m % 2)) * 2.0 * pi / nm + 0.002 * 2.0 * pi / nm * (2.0 * nextU() - 1.0) for j in 0:nm - 1]
+                ids = Int[addPoint(ang[j + 1], R * m / nr, s) for j in 0:nm - 1]
+            end
+            if m == 1
+                # The first ring joins the center vertex.
+                for j in 1:length(ids)
+                    push!(tris, (centerId, ids[j], ids[j % length(ids) + 1]))
+                end
+            else
+                append!(tris, _ring_band3(prevAng, prevIds, ang, ids))
+            end
+            prevAng = ang; prevIds = ids
+        end
+        fid = _add_facet3!(M, label, axis)
+        _facet_build3!(M, fid, tris)
+    end
+    skipCap == 0 && return nothing
+    kWall = skipCap == -1 ? 1 : nz + 1
+    return (ang = sideAng[kWall], ids = sideIds[kWall], a1 = a1, a2 = a2)
+end
+
+# Return the unit directions and the triangles of one half of an icosphere. The half is cut at a
+# great circle that is normal to a vertex of the icosahedron. With 1 or more subdivisions, edges
+# lie exactly on that circle, so no triangle is cut. The third component of a direction is 0 on the
+# circle and positive elsewhere.
+function _half_icosphere3(level::Int)
+    dirs, tris = _icosphere3(level)
+    t = (1.0 + sqrt(5.0)) / 2.0
+    len = sqrt(1.0 + t * t)
+    # The frame e1, e2, en. The vector en is the direction of the first vertex of the icosahedron.
+    en = (-1.0 / len, t / len, 0.0)
+    e1 = (0.0, 0.0, 1.0)
+    e2 = (en[2] * e1[3] - en[3] * e1[2], en[3] * e1[1] - en[1] * e1[3], en[1] * e1[2] - en[2] * e1[1])
+    idOf = zeros(Int, size(dirs, 1))
+    out = NTuple{3,Float64}[]
+    for k in 1:size(dirs, 1)
+        un = dirs[k, 1] * en[1] + dirs[k, 2] * en[2] + dirs[k, 3] * en[3]
+        un > -1.0e-9 || continue
+        push!(out, (dirs[k, 1] * e1[1] + dirs[k, 2] * e1[2] + dirs[k, 3] * e1[3],
+                    dirs[k, 1] * e2[1] + dirs[k, 2] * e2[2] + dirs[k, 3] * e2[3],
+                    un < 1.0e-9 ? 0.0 : un))
+        idOf[k] = length(out)
+    end
+    half = NTuple{3,Int}[(idOf[a], idOf[b], idOf[c]) for (a, b, c) in tris if idOf[a] != 0 && idOf[b] != 0 && idOf[c] != 0]
+    return out, half
+end
+
+# Relax the surface of a half ellipsoid with the semi-axes q1, q2 (along the wall) and qn (normal
+# to the wall). Each edge is a spring with the mean length. A vertex of the rim stays on the wall.
+# Change p1, p2 and pn in place. Return the smallest angle of the triangles in degrees. A triangle
+# that turns over gives the angle 0.
+function _relax_half3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, onRim::AbstractVector{Bool},
+                       tris::Vector{NTuple{3,Int}}, q1::Float64, q2::Float64, qn::Float64)
+    n = length(p1)
+    edgeA = Int[]; edgeB = Int[]
+    seen = Set{Tuple{Int,Int}}()
+    for (ia, ib, ic) in tris, (i, j) in ((ia, ib), (ib, ic), (ic, ia))
+        key = i < j ? (i, j) : (j, i)
+        key in seen && continue
+        push!(seen, key)
+        push!(edgeA, key[1]); push!(edgeB, key[2])
+    end
+    nE = length(edgeA)
+    len = zeros(Float64, nE)
+    f1 = zeros(Float64, n); f2 = zeros(Float64, n); fn = zeros(Float64, n)
+    for _ in 1:300
+        total = 0.0
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            len[e] = sqrt((p1[j] - p1[i])^2 + (p2[j] - p2[i])^2 + (pn[j] - pn[i])^2)
+            total += len[e]
+        end
+        mean = total / nE
+        fill!(f1, 0.0); fill!(f2, 0.0); fill!(fn, 0.0)
+        for e in 1:nE
+            i = edgeA[e]; j = edgeB[e]
+            f = (len[e] - mean) / len[e]
+            d1 = f * (p1[j] - p1[i]); d2 = f * (p2[j] - p2[i]); dn = f * (pn[j] - pn[i])
+            f1[i] += d1; f2[i] += d2; fn[i] += dn
+            f1[j] -= d1; f2[j] -= d2; fn[j] -= dn
+        end
+        for k in 1:n
+            r1 = p1[k] + 0.3 * f1[k]; r2 = p2[k] + 0.3 * f2[k]
+            # A vertex of the rim stays on the wall.
+            rn = onRim[k] ? 0.0 : pn[k] + 0.3 * fn[k]
+            rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
+            p1[k] = r1 / rr; p2[k] = r2 / rr; pn[k] = rn / rr
+        end
+    end
+    for (a, b, c) in tris
+        nx = (p2[b] - p2[a]) * (pn[c] - pn[a]) - (pn[b] - pn[a]) * (p2[c] - p2[a])
+        ny = (pn[b] - pn[a]) * (p1[c] - p1[a]) - (p1[b] - p1[a]) * (pn[c] - pn[a])
+        nz = (p1[b] - p1[a]) * (p2[c] - p2[a]) - (p2[b] - p2[a]) * (p1[c] - p1[a])
+        nx * (p1[a] + p1[b] + p1[c]) + ny * (p2[a] + p2[b] + p2[c]) + nz * (pn[a] + pn[b] + pn[c]) > 0 || return 0.0
+    end
+    return _smallest_angle_surface3(p1, p2, pn, tris)
+end
+
+# Return the smallest angle of the triangles of a surface, in degrees.
+function _smallest_angle_surface3(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}})
+    maxCos = 0.0
+    for (ia, ib, ic) in tris, (i, j, k) in ((ia, ib, ic), (ib, ic, ia), (ic, ia, ib))
+        ux = p1[j] - p1[i]; uy = p2[j] - p2[i]; uz = pn[j] - pn[i]
+        wx = p1[k] - p1[i]; wy = p2[k] - p2[i]; wz = pn[k] - pn[i]
+        maxCos = max(maxCos, (ux * wx + uy * wy + uz * wz) / (sqrt(ux * ux + uy * uy + uz * uz) * sqrt(wx * wx + wy * wy + wz * wz)))
+    end
+    return rad2deg(acos(maxCos))
+end
+
+# Split each triangle of the surface of an ellipsoid, or of a half of it, in 4. A new vertex is the midpoint of an edge. It
+# moves along the ray from the center onto the ellipsoid with the semi-axes q1, q2 and qn. Append the new
+# vertices to p1, p2 and pn. Return the new triangles. An edge of the rim gives a vertex of the rim.
+function _split_surface3!(p1::Vector{Float64}, p2::Vector{Float64}, pn::Vector{Float64}, tris::Vector{NTuple{3,Int}},
+                       q1::Float64, q2::Float64, qn::Float64)
+    cache = Dict{Tuple{Int,Int},Int}()
+    function midpoint(i::Int, j::Int)
+        return get!(cache, i < j ? (i, j) : (j, i)) do
+            m1 = 0.5 * (p1[i] + p1[j]); m2 = 0.5 * (p2[i] + p2[j]); mn = 0.5 * (pn[i] + pn[j])
+            r = sqrt((m1 / q1)^2 + (m2 / q2)^2 + (mn / qn)^2)
+            push!(p1, m1 / r); push!(p2, m2 / r); push!(pn, mn / r)
+            length(p1)
+        end
+    end
+    out = NTuple{3,Int}[]
+    for (a, b, c) in tris
+        ab = midpoint(a, b); bc = midpoint(b, c); ca = midpoint(c, a)
+        push!(out, (a, ab, ca)); push!(out, (b, bc, ab))
+        push!(out, (c, ca, bc)); push!(out, (ab, bc, ca))
+    end
+    return out
+end
+
+# Build the vertices and the facets of a half ellipsoid. The center lies on the wall. The semi-axes
+# ra are in the order x, y, z. The axis number axis is normal to the wall. The value side is 0 for
+# a wall at the low end of the axis. It is 1 for the high end. For a half sphere the surface is an
+# octahedron of the half space. Each edge has m parts. The vertices go on the unit sphere and are
+# then scaled. For unequal radii the surface is one half of a scaled icosphere. The mesher
+# needs triangles without small angles. A half sphere needs 35 degrees. A half ellipsoid needs 45
+# degrees, because with smaller angles the refinement made cells with no volume near the top. The
+# function takes the next subdivision level, up to 5, when the angle is smaller. The vertices of the
+# rim lie on the wall. They have the label rimLabel and the exact wall coordinate. A positive
+# capOffset turns the half body into a cap with its center that distance outside the wall. Return the
+# angles and the numbers of the rim vertices, in the order of increasing angle.
+function _build_half_ellipsoid_plc3!(M::NamedTuple, cx::Float64, cy::Float64, cz::Float64, axis::Int, side::Int,
+                                     ra::NTuple{3,Float64}, h::Float64, label::Int, rimLabel::Int, wallCoord::Float64,
+                                     capOffset::Float64 = 0.0)
+    c = (cx, cy, cz)
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    sg = side == 0 ? 1.0 : -1.0
+    q1 = ra[a1]; q2 = ra[a2]; qn = ra[axis]
+    isSphere = ra[1] == ra[2] == ra[3]
+    tris = NTuple{3,Int}[]
+    p1 = Float64[]; p2 = Float64[]; pn = Float64[]
+    onRim = falses(0)
+    edgeSize = 0.0
+    if isSphere
+        m = max(2, ceil(Int, 0.5 * pi * max(q1, q2, qn) / h))
+        # The lattice of the octahedron: the vertex keys and the triangles.
+        index = Dict{NTuple{3,Int},Int}()
+        keysList = NTuple{3,Int}[]
+        function keyId(X::Int, Y::Int, Z::Int)
+            key = (X, Y, Z)
+            haskey(index, key) && return index[key]
+            push!(keysList, key)
+            index[key] = length(keysList)
+            return length(keysList)
+        end
+        for sx in (1, -1), sy in (1, -1)
+            vid(i, j) = keyId(sx * i, sy * j, m - i - j)
+            # A mirrored quadrant gets the reverse order, so every triangle has its normal on the outside.
+            for i in 0:m - 1, j in 0:m - 1 - i
+                t1 = (vid(i, j), vid(i + 1, j), vid(i, j + 1))
+                push!(tris, sx * sy > 0 ? t1 : (t1[1], t1[3], t1[2]))
+                if i + j <= m - 2
+                    t2 = (vid(i + 1, j), vid(i + 1, j + 1), vid(i, j + 1))
+                    push!(tris, sx * sy > 0 ? t2 : (t2[1], t2[3], t2[2]))
+                end
+            end
+        end
+        n = length(keysList)
+        p1 = zeros(Float64, n); p2 = zeros(Float64, n); pn = zeros(Float64, n)
+        onRim = falses(n)
+        for k in 1:n
+            X, Y, Z = keysList[k]
+            len = sqrt(Float64(X * X + Y * Y + Z * Z))
+            p1[k] = q1 * X / len; p2[k] = q2 * Y / len; pn[k] = qn * Z / len
+            onRim[k] = Z == 0
+        end
+        minAngle = _relax_half3!(p1, p2, pn, onRim, tris, q1, q2, qn)
+        minAngle >= 35.0 ||
+            error("the half sphere surface has an angle of $(round(minAngle, digits = 1)) degrees and the limit is 35.")
+        edgeSize = 0.5 * pi / m * max(q1, q2, qn)
+    else
+        level = _sphere_level3(max(q1, q2, qn), h)
+        minAngle = 0.0
+        while true
+            # The springs distort a fine surface of a long body. So they act up to level 3 only. A finer
+            # surface comes from splitting each triangle of the relaxed surface in 4.
+            level0 = min(level, 3)
+            dirs, tris = _half_icosphere3(level0)
+            p1 = Float64[q1 * d[1] for d in dirs]; p2 = Float64[q2 * d[2] for d in dirs]; pn = Float64[qn * d[3] for d in dirs]
+            onRim = BitVector([d[3] == 0.0 for d in dirs])
+            minAngle = _relax_half3!(p1, p2, pn, onRim, tris, q1, q2, qn)
+            for _ in level0 + 1:level
+                tris = _split_surface3!(p1, p2, pn, tris, q1, q2, qn)
+            end
+            if level > level0
+                onRim = BitVector([v == 0.0 for v in pn])
+                minAngle = min(minAngle, _smallest_angle_surface3(p1, p2, pn, tris))
+            end
+            (minAngle >= 45.0 || level >= 5) && break
+            level += 1
+        end
+        minAngle >= 45.0 ||
+            error("the half ellipsoid is too stretched for the writer. " *
+                  (minAngle == 0.0 ? "A triangle of its surface turns over." : "The smallest angle of a surface triangle is $(round(minAngle, digits = 1)) degrees and the limit is 45.") *
+                  " Use radii with a largest to smallest ratio of 1.5 or less.")
+        edgeSize = 1.0515 / 2^level * max(q1, q2, qn)
+    end
+    n = length(p1)
+    # The jitter is 0.2 percent of the mean edge, and the same for every run.
+    jitter = 0.002 * edgeSize
+    u = _uniform_stream(3000 + label + 7 * _WALL_SEED[], 3 * n)
+    ids = zeros(Int, n)
+    for k in 1:n
+        r1 = p1[k] + jitter * (2.0 * u[k] - 1.0)
+        r2 = p2[k] + jitter * (2.0 * u[n + k] - 1.0)
+        rn = onRim[k] ? 0.0 : pn[k] + jitter * (2.0 * u[2n + k] - 1.0)
+        rr = sqrt((r1 / q1)^2 + (r2 / q2)^2 + (rn / qn)^2)
+        r1 /= rr; r2 /= rr; rn /= rr
+        if capOffset > 0.0
+            # A cap with its center outside the face. Scale the polar angle of each vertex so that the rim
+            # reaches the face. Use the frame where the body is a unit sphere. The lateral coordinates follow.
+            Rc = qn
+            thMax = acos(capOffset / Rc)
+            th = acos(min(1.0, max(-1.0, rn / Rc)))
+            thNew = th * thMax / (0.5 * pi)
+            sinOld = sin(th)
+            sc = sinOld > 1.0e-12 ? sin(thNew) / sinOld : thMax / (0.5 * pi)
+            r1 *= sc; r2 *= sc
+            rn = Rc * cos(thNew) - capOffset
+        end
+        p = [c[1], c[2], c[3]]
+        p[a1] += r1
+        p[a2] += r2
+        p[axis] = onRim[k] ? wallCoord : wallCoord + sg * rn
+        qx, qy, qz = _quantize_point3(M, p[1], p[2], p[3])
+        ids[k] = _add_vertex3!(M, qx, qy, qz, onRim[k] ? rimLabel : label, 0)
+    end
+    for (ia, ib, ic) in tris
+        _add_triangle_facet3!(M, ids[ia], ids[ib], ids[ic], label)
+    end
+    # The rim, sorted by the angle around the center.
+    rimList = [k for k in 1:n if onRim[k]]
+    coordOf(v::Int, d::Int) = d == 1 ? M.vx[v] : (d == 2 ? M.vy[v] : M.vz[v])
+    angs = Float64[mod(atan(coordOf(ids[k], a2) - c[a2], coordOf(ids[k], a1) - c[a1]), 2.0 * pi) for k in rimList]
+    perm = sortperm(angs)
+    return (ang = angs[perm], ids = Int[ids[rimList[q]] for q in perm], a1 = a1, a2 = a2)
 end
 
 # Link the opposite faces and the box edges of the outer boundary that
@@ -6183,7 +8156,7 @@ function _split_segment_apply3!(M::NamedTuple, s::Int, px::Float64, py::Float64,
         pu = _proj_u3(M, f, px, py, pz)
         pw = _proj_w3(M, f, px, py, pz)
         code, id = _facet_locate3(M, f, pu, pw, M.facSF[f], a, b)
-        code == 1 || error("internal error: a segment split point is not in its facet (locate code $code, id $id, facet $f)")
+        code == 1 || error("internal error: a segment split point is not in its facet (locate code $code, id $id, facet $f, label $(M.facLabel[f]), point $px $py $pz, segment ends $(M.vx[a]) $(M.vy[a]) $(M.vz[a]) and $(M.vx[b]) $(M.vy[b]) $(M.vz[b]))")
         _facet_insert3!(M, f, v, id, a, b)
         _link_subfacets3!(M)
     end
@@ -6248,6 +8221,12 @@ function _facet_vertex_apply3!(M::NamedTuple, f::Int, px::Float64, py::Float64, 
     start = M.vCell[M.sfV[][startSF, 1]]
     _dry3!(M, px, py, pz, start, 3, 0, f, 0) == 0 ||
         error("internal error: a facet insertion failed after a successful test")
+    # A facet of a body gets few vertices. A large count means that the refinement of the facet runs without end.
+    if M.facLabel[f] >= 100
+        cnt = get(M.facCount, f, 0) + 1
+        M.facCount[f] = cnt
+        cnt > 3000 && error("internal error: the refinement of facet $f does not end")
+    end
     v = _add_vertex3!(M, px, py, pz, M.facLabel[f], 0)
     _commit3!(M, v)
     _facet_insert3!(M, f, v, startSF, 0, 0)
@@ -6533,11 +8512,78 @@ function _resolve_mesh_options3(raw)
             minDihedral = minDihedral, maxDihedral = maxDihedral)
 end
 
+# A face that can carry a body in 3-D has one of the numbers 1 to 8. The numbers 1 to 6 are the sides of
+# the box. The number 7 is the step floor and the number 8 is the step face. The three functions give the
+# axis of the normal of a face, its coordinate, and whether a body on it extends toward the high end.
+_face_axis(f::Int) = f == 7 ? 2 : (f == 8 ? 1 : div(f + 1, 2))
+_face_low(f::Int) = f >= 7 || isodd(f)
+function _face_coord(f::Int, L, step = nothing)
+    f == 7 && return Float64(step.height)
+    f == 8 && return Float64(step.length)
+    return isodd(f) ? 0.0 : Float64(L[_face_axis(f)])
+end
+
 # Check each obstacle record. Raise an error for a bad field, for an
 # obstacle that crosses or touches the box, and for two obstacles whose
 # bounding boxes overlap. Warn when a gap is smaller than hObs.
-function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing)
-    isempty(obstacles) && return
+# Return the faces that a 3-D body touches, or an empty list. The sides of the box are the faces 1 to 6.
+# They go by axis, x then y then z, each low then high. A step adds 7 for the step floor and 8 for the step
+# face. A box, a cylinder, a sphere or an ellipsoid can touch a face. A box or the end of a cylinder lies
+# on the face. A sphere or an ellipsoid has its center on the face.
+function _wall_contacts3(obs, box::Tuple, step = nothing)
+    shape = get(obs, "shape", nothing)
+    shape == "box" || shape == "cylinder" || shape == "sphere" || shape == "ellipsoid" || return Int[]
+    c = get(obs, "center", nothing)
+    (c === nothing || length(c) != 3) && return Int[]
+    tol = 1.0e-9 * maximum(box)
+    faces = Int[]
+    if shape == "sphere" || shape == "ellipsoid"
+        # The center lies on a face. The body is a half sphere or a half ellipsoid.
+        # A reduced sphere or ellipsoid on a face with layers has its center outside the box by wall_offset. It is a cap.
+        off = Float64(get(obs, "wall_offset", 0.0))
+        for d in 1:3
+            abs(c[d] + off) <= tol && push!(faces, 2 * d - 1)
+            abs(c[d] - box[d] - off) <= tol && push!(faces, 2 * d)
+        end
+        if step !== nothing
+            # The floor and the face of the step. The center lies over the floor or beside the face.
+            abs(c[2] + off - step.height) <= tol && c[1] < step.length && push!(faces, 7)
+            abs(c[1] + off - step.length) <= tol && c[2] < step.height && push!(faces, 8)
+        end
+        return faces
+    end
+    if shape == "cylinder"
+        # Only an end of the cylinder can lie on a face. A cylinder that lies along a face is not a contact.
+        r = get(obs, "radius", nothing); len = get(obs, "length", nothing)
+        (r isa Real && len isa Real && len > 0) || return Int[]
+        ax = get(obs, "axis", "z")
+        d = ax == "x" ? 1 : (ax == "y" ? 2 : 3)
+        abs(c[d] - 0.5 * len) <= tol && push!(faces, 2 * d - 1)
+        abs(c[d] + 0.5 * len - box[d]) <= tol && push!(faces, 2 * d)
+        if step !== nothing
+            d == 2 && abs(c[2] - 0.5 * len - step.height) <= tol && c[1] < step.length && push!(faces, 7)
+            d == 1 && abs(c[1] - 0.5 * len - step.length) <= tol && c[2] < step.height && push!(faces, 8)
+        end
+        return faces
+    end
+    he = get(obs, "half_extents", nothing)
+    (he === nothing || length(he) != 3) && return Int[]
+    for d in 1:3
+        abs(c[d] - he[d]) <= tol && push!(faces, 2 * d - 1)
+        abs(c[d] + he[d] - box[d]) <= tol && push!(faces, 2 * d)
+    end
+    if step !== nothing
+        abs(c[2] - he[2] - step.height) <= tol && c[1] < step.length && push!(faces, 7)
+        abs(c[1] - he[1] - step.length) <= tol && c[2] < step.height && push!(faces, 8)
+    end
+    return faces
+end
+
+# Check the bodies of a 3-D mesh. Return a Vector with the box face that each body touches (0 for none).
+# per tells which box directions are periodic.
+function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Float64, step = nothing, per = (false, false, false))
+    touch = zeros(Int, length(obstacles))
+    isempty(obstacles) && return touch
     lo = Vector{Vector{Float64}}()
     hi = Vector{Vector{Float64}}()
     for (i, obs) in enumerate(obstacles)
@@ -6553,17 +8599,51 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             r = get(obs, "radius", nothing)
             (r === nothing || r <= 0) && error("obstacle $idx: 'radius' must be a positive number")
             half = fill(Float64(r), 3)
+        elseif shape == "cylinder"
+            half = _cylinder_data3(obs, idx).half
+        elseif shape == "ellipsoid"
+            ra = get(obs, "radii", nothing)
+            (ra isa AbstractVector && length(ra) == 3 && all(x -> x isa Real && x > 0, ra)) ||
+                error("obstacle $idx: 'radii' must have 3 positive entries")
+            half = Float64.(ra)
+            maximum(half) / minimum(half) <= 3.0 ||
+                error("obstacle $idx: the largest radius is more than 3 times the smallest radius. The writer does not mesh such a thin ellipsoid.")
         else
             he = get(obs, "half_extents", nothing)
             (he === nothing || length(he) != 3 || any(<=(0), he)) && error("obstacle $idx: 'half_extents' must have 3 positive entries")
             half = Float64.(he)
         end
+        faces = _wall_contacts3(obs, box, step)
+        length(faces) > 1 && error("obstacle $idx: touches more than one face of the box (faces $(join(faces, ", "))). A body may touch one face only")
+        dContact = 0
+        if length(faces) == 1 && shape in ("cylinder", "sphere", "ellipsoid")
+            # The footprint is round. The lattice uses a square that is larger by one cell.
+            axC = _face_axis(faces[1])
+            for d in 1:3
+                d == axC || (half[d] += hObs)
+            end
+        end
+        if length(faces) == 1
+            dContact = _face_axis(faces[1])
+            per[dContact] && error("obstacle $idx: touches the box face $(faces[1]), which is periodic")
+            touch[i] = faces[1]
+        end
         for d in 1:3
+            d == dContact && continue
             if c[d] - half[d] <= 0 || c[d] + half[d] >= box[d]
                 error("obstacle $idx: crosses or touches the box boundary along axis $(_dirs()[d])")
             end
             gap = min(c[d] - half[d], box[d] - c[d] - half[d])
             gap < hObs && _log(logBuf, "  [warn] obstacle $idx: the gap to the box along axis $(_dirs()[d]) is smaller than mesh_size_obstacle")
+        end
+        if dContact != 0 && shape in ("sphere", "ellipsoid")
+            # A half body: the other end must stay inside the box.
+            (_face_low(faces[1]) ? c[dContact] + half[dContact] > box[dContact] : c[dContact] - half[dContact] < 0.0) &&
+                error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dContact])")
+        elseif dContact != 0
+            # The body ends on the face. Its other end must stay inside the box.
+            (c[dContact] - half[dContact] < -1.0e-9 * maximum(box) || c[dContact] + half[dContact] > box[dContact] + 1.0e-9 * maximum(box)) &&
+                error("obstacle $idx: crosses the box boundary along axis $(_dirs()[dContact])")
         end
         push!(lo, c .- half)
         push!(hi, c .+ half)
@@ -6581,6 +8661,13 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
     # box. It spans the full width, so only x and y can separate it.
     if step !== nothing
         for i in 1:n
+            if touch[i] == 7 || touch[i] == 8
+                # A body on the floor or on the face of the step. It stays off the other one.
+                gap = touch[i] == 7 ? step.length - hi[i][1] : step.height - hi[i][2]
+                gap > 0 || error("obstacle $(i-1): the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+                gap < hObs && _log(logBuf, "  [warn] obstacle $(i-1): the gap to the edge of the step is smaller than mesh_size_obstacle")
+                continue
+            end
             separation = max(lo[i][1] - step.length, lo[i][2] - step.height)
             if separation <= 0
                 error("obstacle $(i-1): the bounding box overlaps or touches the step")
@@ -6589,15 +8676,47 @@ function _validate_obstacles3(logBuf::IOBuffer, obstacles, box::Tuple, hObs::Flo
             end
         end
     end
+    return touch
+end
+
+# Return the 3 half sizes of the bounding box of a 3-D body.
+function _obstacle_half3(obs, idx::Int)
+    obs["shape"] == "sphere" && return fill(Float64(obs["radius"]), 3)
+    obs["shape"] == "cylinder" && return _cylinder_data3(obs, idx).half
+    obs["shape"] == "ellipsoid" && return Float64.(obs["radii"])
+    return Float64.(obs["half_extents"])
+end
+
+# Check the keys of a cylinder and return its data. The key axis is
+# x, y or z. The default is z. The key length is the full length.
+function _cylinder_data3(obs, idx::Int)
+    r = get(obs, "radius", nothing)
+    (r isa Real && r > 0) || error("obstacle $idx: 'radius' must be a positive number")
+    len = get(obs, "length", nothing)
+    (len isa Real && len > 0) || error("obstacle $idx: 'length' of a cylinder must be a positive number")
+    ax = get(obs, "axis", "z")
+    ax in ("x", "y", "z") || error("obstacle $idx: 'axis' must be one of x, y, z, got $(repr(ax))")
+    axis = ax == "x" ? 1 : (ax == "y" ? 2 : 3)
+    half = fill(Float64(r), 3)
+    half[axis] = 0.5 * Float64(len)
+    return (radius = Float64(r), halfLength = 0.5 * Float64(len), axis = axis, half = half)
 end
 
 # Build the record of one obstacle for the HDF5 file.
-function _obstacle_record3(obs, marker::Int)
+function _obstacle_record3(obs, marker::Int, wall::Int = 0)
     center = Tuple(Float64.(obs["center"]))
+    # A body on a wall has the extra field wall, the number of the box face. Other bodies have no such field.
+    extra = wall == 0 ? NamedTuple() : (wall=wall,)
     if obs["shape"] == "sphere"
-        return (shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker)
+        return merge((shape=obs["shape"], center=center, radius=Float64(obs["radius"]), marker=marker), extra)
+    elseif obs["shape"] == "cylinder"
+        cd = _cylinder_data3(obs, marker - 100)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(cd.half), radius=cd.radius,
+                      half_length=cd.halfLength, axis=cd.axis, marker=marker), extra)
+    elseif obs["shape"] == "ellipsoid"
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["radii"])), marker=marker), extra)
     else
-        return (shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker)
+        return merge((shape=obs["shape"], center=center, half_extents=Tuple(Float64.(obs["half_extents"])), marker=marker), extra)
     end
 end
 
@@ -6953,27 +9072,69 @@ function _flip_pass3(pts::Matrix{Float64}, cells::Matrix{Int}, goalRad::Float64,
     return out, nG, nDone
 end
 
+# The number that changes the jitter of the half spheres on a wall. A run that fails gets the next number.
+const _WALL_SEED = Ref(0)
+
 # Build the tetrahedral mesh of a box with obstacles. Return the vertex
 # array, the cell array, the edge array, the vertex markers, and a
 # NamedTuple of statistics. The function needs no package.
 #
 # L: box lengths. per: periodic flags.
 # obsKind, obsCx, ..., obsHz: flat obstacle arrays. Kind 1 is a sphere.
-#   Kind 2 is a box.
+#   Kind 2 is a box. Kind 3 is a cylinder, with the radius in obsHx, the
+#   half length in obsHy and the axis number in obsHz. Kind 4 is an
+#   ellipsoid with the semi-axes in obsHx, obsHy and obsHz.
 # hMax, hObs, grading, ratioBound, sweeps, maxVertices: the mesh options
+# obsOff: for a sphere on a face, the distance of its center outside the face. 0 is a half sphere.
+#   A positive value is a cap, for the reduced domain of a face with layers.
 # minDihedral: goal for the smallest dihedral angle, in degrees. The flip
 #   pass runs when it is above 0.
 # maxDihedral: goal for the largest dihedral angle, in degrees. 0 is off.
 #   The flip pass runs when it is above 0.
+# A mesh with a body on a wall can stop with an internal error for some radius and size
+# combinations. Then the function tries again with other jitter of the half spheres, up to six times.
 function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTuple{3,Bool},
                               obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
                               obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
                               hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
-                              stepL::Float64 = 0.0, stepH::Float64 = 0.0)
+                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                              touch::Vector{Int} = zeros(Int, length(obsKind)),
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
+    nTry = any(!=(0), touch) ? 6 : 1
+    try
+        for t in 0:nTry - 1
+            _WALL_SEED[] = t
+            try
+                return _triangulate_domain3_once(logBuf, L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
+                                                 hMax, hObs, grading, ratioBound, sweeps, maxVertices, minDihedral, maxDihedral,
+                                                 stepL, stepH, touch, obsOff)
+            catch err
+                msg = err isa ErrorException ? err.msg : ""
+                retry = startswith(msg, "internal error") || startswith(msg, "two vertices coincide")
+                (retry && t < nTry - 1) || rethrow()
+                _log(logBuf, "  [warn] tetra: the mesh failed ($msg). New try with other jitter.")
+            end
+        end
+    finally
+        _WALL_SEED[] = 0
+    end
+    error("internal error: no result of the triangulation")
+end
+
+# One try of _triangulate_domain3. The arguments are the same.
+function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTuple{3,Bool},
+                              obsKind::Vector{Int}, obsCx::Vector{Float64}, obsCy::Vector{Float64}, obsCz::Vector{Float64},
+                              obsHx::Vector{Float64}, obsHy::Vector{Float64}, obsHz::Vector{Float64},
+                              hMax::Float64, hObs::Float64, grading::Float64, ratioBound::Float64,
+                              sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
+                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
+                              touch::Vector{Int} = zeros(Int, length(obsKind)),
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
+    hasWall = any(!=(0), touch)
     hObsUsed = (nObs == 0 && !hasStep) ? hMax : hObs
     M = _new_mesher3(4096, 16384, 1024, 1024, maxVertices)
     M.obsKind[] = obsKind; M.obsCx[] = obsCx; M.obsCy[] = obsCy; M.obsCz[] = obsCz
@@ -6992,21 +9153,75 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
     dBox = (round(L[1] / nBox[1] / qLat) * qLat, round(L[2] / nBox[2] / qLat) * qLat, round(L[3] / nBox[3] / qLat) * qLat)
     Lq = (nBox[1] * dBox[1], nBox[2] * dBox[2], nBox[3] * dBox[3])
     stepOut = nothing
-    if hasStep
+    if hasStep && !hasWall
         X, Y, Z, ix0, jy0 = _step_lattice3(qLat, L, stepL, stepH, hMax)
         Lq = (X[end], Y[end], Z[end])
         stepOut = (length = X[ix0 + 1], height = Y[jy0 + 1])
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_step_plc3!(M, X, Y, Z, ix0, jy0)
+    elseif hasWall
+        # Bodies on a wall: the lattice has lines on the faces of the bodies.
+        # A round body on a wall has a square footprint around its own for the lattice. The square is
+        # larger than the round footprint by one cell of the body. The ring between them is triangulated.
+        latCx = copy(obsCx); latCy = copy(obsCy); latCz = copy(obsCz)
+        latHx = copy(obsHx); latHy = copy(obsHy); latHz = copy(obsHz)
+        rounds = Dict{Int,NamedTuple}()
+        for i in 1:nObs
+            (touch[i] != 0 && obsKind[i] != 2) || continue
+            dC = _face_axis(touch[i])
+            if obsKind[i] == 3
+                axis = Int(obsHz[i])
+                sq = obsHx[i] + hObsUsed
+                half = [sq, sq, sq]
+                half[axis] = obsHy[i]
+                rounds[i] = (kind = 3, cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = obsHx[i], HL = obsHy[i], h = hObsUsed,
+                             ra = (0.0, 0.0, 0.0), off = 0.0)
+            else
+                # A half sphere or a half ellipsoid with its center on the face. The lattice sees the box of the half body.
+                # A cap has its center outside the face. Its height is R - off and its footprint has the radius sqrt(R^2 - off^2).
+                ra = obsKind[i] == 1 ? (obsHx[i], obsHx[i], obsHx[i]) : (obsHx[i], obsHy[i], obsHz[i])
+                off = obsOff[i]
+                hCap = ra[dC] - off
+                half = [ra[1] + hObsUsed, ra[2] + hObsUsed, ra[3] + hObsUsed]
+                if off > 0.0
+                    # The footprint of a cap is the section of the ellipsoid by the face.
+                    shrink = sqrt(1.0 - (off / ra[dC])^2)
+                    half = [ra[1] * shrink + hObsUsed, ra[2] * shrink + hObsUsed, ra[3] * shrink + hObsUsed]
+                end
+                half[dC] = 0.5 * hCap
+                ctr = [obsCx[i], obsCy[i], obsCz[i]]
+                face = _face_coord(touch[i], L, (length = stepL, height = stepH))
+                ctr[dC] = _face_low(touch[i]) ? face + 0.5 * hCap : face - 0.5 * hCap
+                latCx[i] = ctr[1]; latCy[i] = ctr[2]; latCz[i] = ctr[3]
+                rounds[i] = (kind = obsKind[i], cx = obsCx[i], cy = obsCy[i], cz = obsCz[i], R = 0.0, HL = 0.0, h = hObsUsed, ra = ra, off = off)
+            end
+            latHx[i] = half[1]; latHy[i] = half[2]; latHz[i] = half[3]
+        end
+        # With a step, the lattice also has lines at the two faces of the step.
+        lines = hasStep ? (stepL, stepH) : (0.0, 0.0)
+        X, Y, Z, boxes = _wall_lattice3(qLat, L, hMax, hObsUsed, latCx, latCy, latCz, latHx, latHy, latHz, touch, lines)
+        Lq = (X[end], Y[end], Z[end])
+        ix0 = hasStep ? argmin(abs.(X .- stepL)) - 1 : 0
+        jy0 = hasStep ? argmin(abs.(Y .- stepH)) - 1 : 0
+        hasStep && (stepOut = (length = X[ix0 + 1], height = Y[jy0 + 1]))
+        c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
+        _build_wall_plc3!(M, X, Y, Z, boxes, rounds, ix0, jy0)
     else
         c1 = _start_bounding_tetra3!(M, 0.0, 0.0, 0.0, Lq[1], Lq[2], Lq[3])
         _build_box_plc3!(M, (0.0, 0.0, 0.0), dBox, nBox, (1, 2, 3, 4, 5, 6))
     end
     for i in 1:nObs
         label = 100 + (i - 1)
+        # A body on a wall is part of the lattice of the box.
+        touch[i] != 0 && continue
         if obsKind[i] == 1
             level = _sphere_level3(obsHx[i], hObsUsed)
             _build_sphere_plc3!(M, obsCx[i], obsCy[i], obsCz[i], obsHx[i], level, label)
+        elseif obsKind[i] == 3
+            _build_cylinder_plc3!(M, obsCx[i], obsCy[i], obsCz[i], Int(obsHz[i]), obsHx[i], obsHy[i], hObsUsed, label)
+        elseif obsKind[i] == 4
+            level = _sphere_level3(max(obsHx[i], obsHy[i], obsHz[i]), hObsUsed)
+            _build_ellipsoid_plc3!(M, obsCx[i], obsCy[i], obsCz[i], obsHx[i], obsHy[i], obsHz[i], level, label)
         else
             nn = (max(1, ceil(Int, 2.0 * obsHx[i] / hObsUsed)), max(1, ceil(Int, 2.0 * obsHy[i] / hObsUsed)),
                   max(1, ceil(Int, 2.0 * obsHz[i] / hObsUsed)))
@@ -7393,6 +9608,75 @@ function _boundary_edge_flags(c2e::Matrix{Int}, nEdges::Int)
     return isBnd
 end
 
+# Stop because faces or edges belong to more than two cells. A face of a valid mesh has one cell on
+# each side at most. More cells mean that cells overlap or that the mesh is badly connected there.
+#
+# pts: the vertices of the mesh. verts: the vertex numbers of the first face or edge of this kind.
+# num: how many there are. what: "edge" or "face".
+function _stop_shared_facets(pts::Matrix{Float64}, verts::Vector{Int}, num::Int, what::String)
+    mid = [round(sum(pts[v, d] for v in verts) / length(verts), sigdigits = 6) for d in 1:length(verts)]
+    error("The number of $(what)s that belong to more than two cells is $num. Cells overlap or the mesh is badly connected " *
+          "there. The first $what of this kind has its center at ($(join(mid, ", "))). This is a fault of the writer, so " *
+          "report it with the config file. A different mesh size can avoid it.")
+end
+
+# Stop when an edge of a 2-D mesh belongs to more than two cells. _boundary_faces3 does the same
+# for the faces of a 3-D mesh.
+#
+# pts: the vertices of the mesh. edges: the edge table. c2e: the edges of each cell, 0-based.
+function _check_edge_share(pts::Matrix{Float64}, edges::Matrix{Int}, c2e::Matrix{Int})
+    num = zeros(Int, size(edges, 1))
+    for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+        num[c2e[c, k] + 1] += 1
+    end
+    bad = findall(>(2), num)
+    isempty(bad) && return nothing
+    _stop_shared_facets(pts, edges[bad[1], :], length(bad), "edge")
+end
+
+# Return the side of the face (a, b, c) on which the point s lies: 1 or -1. Return 2 when s lies in
+# the plane of the face, so that a sum of two sides is 0 only for 1 and -1.
+function _face_side(pts::Matrix{Float64}, a::Int, b::Int, c::Int, s::Int)
+    ux = pts[b, 1] - pts[a, 1]; uy = pts[b, 2] - pts[a, 2]; uz = pts[b, 3] - pts[a, 3]
+    vx = pts[c, 1] - pts[a, 1]; vy = pts[c, 2] - pts[a, 2]; vz = pts[c, 3] - pts[a, 3]
+    d = (uy * vz - uz * vy) * (pts[s, 1] - pts[a, 1]) +
+        (uz * vx - ux * vz) * (pts[s, 2] - pts[a, 2]) +
+        (ux * vy - uy * vx) * (pts[s, 3] - pts[a, 3])
+    return d > 0 ? Int8(1) : d < 0 ? Int8(-1) : Int8(2)
+end
+
+# Stop because the two cells of faces or edges lie on the same side. The two cells then overlap, or
+# one of them has no volume.
+#
+# The arguments are those of _stop_shared_facets.
+function _stop_folded_facets(pts::Matrix{Float64}, verts::Vector{Int}, num::Int, what::String)
+    mid = [round(sum(pts[v, d] for v in verts) / length(verts), sigdigits = 6) for d in 1:length(verts)]
+    error("The number of $(what)s with both cells on the same side is $num. The two cells overlap there, or one of them is " *
+          "flat. The first $what of this kind has its center at ($(join(mid, ", "))). This is a fault of the writer, so " *
+          "report it with the config file. A different mesh size can avoid it.")
+end
+
+# Stop when the two cells of an edge of a 2-D mesh lie on the same side of it. The function
+# _boundary_faces3 does the same for the faces of a 3-D mesh.
+#
+# pts: the vertices of the mesh. cells: the triangles. edges: the edge table. c2e: the edges of each
+# cell, 0-based.
+function _check_edge_sides(pts::Matrix{Float64}, cells::Matrix{Int}, edges::Matrix{Int}, c2e::Matrix{Int})
+    num = zeros(Int, size(edges, 1))
+    sides = zeros(Int, size(edges, 1))
+    for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+        e = c2e[c, k] + 1
+        a = edges[e, 1]; b = edges[e, 2]
+        s = cells[c, 1] + cells[c, 2] + cells[c, 3] - a - b      # The vertex that is not on the edge.
+        d = (pts[b, 1] - pts[a, 1]) * (pts[s, 2] - pts[a, 2]) - (pts[b, 2] - pts[a, 2]) * (pts[s, 1] - pts[a, 1])
+        num[e] += 1
+        sides[e] += d > 0 ? 1 : d < 0 ? -1 : 2
+    end
+    bad = findall(e -> num[e] == 2 && sides[e] != 0, 1:size(edges, 1))
+    isempty(bad) && return nothing
+    _stop_folded_facets(pts, edges[bad[1], :], length(bad), "edge")
+end
+
 # ── Builders ─────────────────────────────────────────────────────────────
 #
 # A builder takes the checked config. It returns one NamedTuple, made by
@@ -7482,9 +9766,9 @@ function _gridsplit_step(pts::Matrix{Float64}, cells0::Matrix{Int}, px::Vector{F
     noKind = zeros(Int, 0)
     noVal = zeros(Float64, 0)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, stepL, stepH, edgeMk)
 
     return _builder_result(pts2, cells, ptMk, edgeMk, edges, c2e, NamedTuple[],
                            cfg["box_length"], nothing, :given, (), (length = stepL, height = stepH))
@@ -7536,9 +9820,9 @@ function _build_equilateral(logBuf::IOBuffer, cfg::Dict)
     noKind = zeros(Int, 0)
     noVal = zeros(Float64, 0)
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, ptMk)
+    point_markers_2d_domain_kernel(pts, nPts, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, 0, 0.0, 0.0, edgeMk)
+    edge_markers_2d_domain_kernel(pts, edges, isBnd, nEdges, Lx, Ly, tol, noKind, noVal, noVal, noVal, noVal, Int[1], noVal, noVal, 0, 0.0, 0.0, edgeMk)
 
     return _builder_result(pts, cells0, ptMk, edgeMk, edges, c2e, NamedTuple[],
                            cfg["box_length"], nothing, :given, ())
@@ -7734,8 +10018,175 @@ function _resolve_boundary_layers(raw, scale::Float64 = 1.0)
     return recs
 end
 
+# Return the polygon at distance T outside a closed polygon. At a convex corner the offset has an arc
+# around the corner with chords of at most hStep and at most 15 degrees. A concave corner has the
+# point where the two offset edges meet. A convex corner with a turn of less than 15 degrees has it too.
+# The points of the result are not closed.
+# The function stops with an error when the offset comes closer than T to the polygon.
+function _offset_outline2(px::Vector{Float64}, py::Vector{Float64}, T::Float64, hStep::Float64, idx::Int)
+    n = length(px)
+    area = 0.0
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        area += px[i] * py[j] - px[j] * py[i]
+    end
+    sgn = area > 0 ? 1.0 : -1.0
+    # The outward unit normal of each edge i, from point i to point i + 1.
+    nx = zeros(Float64, n); ny = zeros(Float64, n)
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        dx = px[j] - px[i]; dy = py[j] - py[i]
+        len = hypot(dx, dy)
+        len > 0 || error("obstacle $idx: the outline has two equal points")
+        nx[i] = sgn * dy / len; ny[i] = -sgn * dx / len
+    end
+    ox = Float64[]; oy = Float64[]
+    maxStep = pi / 12.0
+    for i in 1:n
+        e0 = i == 1 ? n : i - 1
+        e1 = i
+        c = nx[e0] * nx[e1] + ny[e0] * ny[e1]
+        cr = nx[e0] * ny[e1] - ny[e0] * nx[e1]
+        # A turn to the outside is a convex corner. The sign of the cross product of the normals tells it.
+        phi = atan(abs(cr), c)
+        if sgn * cr > 1.0e-12 && phi > maxStep
+            m = max(1, ceil(Int, phi / maxStep - 1.0e-9), ceil(Int, T * phi / hStep - 1.0e-9))
+            a0 = atan(ny[e0], nx[e0])
+            dir = cr >= 0 ? 1.0 : -1.0
+            for k in 0:m
+                a = a0 + dir * phi * k / m
+                push!(ox, px[i] + T * cos(a)); push!(oy, py[i] + T * sin(a))
+            end
+        else
+            # A concave corner or a turn of less than 15 degrees: the two offset edges meet at the mitre point.
+            f = T / (1.0 + c)
+            push!(ox, px[i] + f * (nx[e0] + nx[e1])); push!(oy, py[i] + f * (ny[e0] + ny[e1]))
+        end
+    end
+    # Remove points that repeat the previous point.
+    kx = Float64[]; ky = Float64[]
+    for k in eachindex(ox)
+        if isempty(kx) || hypot(ox[k] - kx[end], oy[k] - ky[end]) > 1.0e-9 * T
+            push!(kx, ox[k]); push!(ky, oy[k])
+        end
+    end
+    while length(kx) > 1 && hypot(kx[1] - kx[end], ky[1] - ky[end]) <= 1.0e-9 * T
+        pop!(kx); pop!(ky)
+    end
+    # Every point of the offset must be at least T from the polygon.
+    qx = vcat(px, px[1]); qy = vcat(py, py[1])
+    q = zeros(Float64, length(kx), 3)
+    q[:, 1] = kx; q[:, 2] = ky
+    feet = zeros(Float64, length(kx), 3); dist = zeros(Float64, length(kx))
+    closest_point_polygon_kernel(length(kx), q, n, qx, qy, feet, dist)
+    minimum(dist) >= T * (1.0 - 1.0e-6) ||
+        error("obstacle $idx: the layer thickness $T is too large for the shape of the body. The offset line crosses itself.")
+    return kx, ky
+end
+
+# Cut the offset outline of a body on a wall at the wall. The sides are 1 bottom, 2 right, 3 top, 4
+# left, 5 step floor and 6 step face. The part of the closed outline on the domain side of the wall stays. It starts and ends on the wall
+# at the exact wall coordinate. The result is an open chain. The function stops with an error when the
+# outline does not cross the wall in 2 points.
+function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vector{Float64}, oy::Vector{Float64}, T::Float64,
+                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0, sL::Float64 = 0.0, sH::Float64 = 0.0,
+                             curved::Bool = false)
+    n = length(px)
+    tol = 1.0e-9 * max(Lx, Ly)
+    # The height above the wall, in the domain.
+    aW = _wall_axis2(side)
+    wc = _wall_coord2(side, Lx, Ly, sL, sH)
+    sgn = _wall_low2(side) ? 1.0 : -1.0
+    hOf(x, y) = sgn * ((aW == 1 ? x : y) - wc)
+    # The cut is at the reduced side, which lies tW inside the box side when the side has layers.
+    cutOf(x, y) = hOf(x, y) - tW
+    qx = Float64[]; qy = Float64[]; qh = Float64[]
+    for i in 1:n
+        j = i == n ? 1 : i + 1
+        hi = cutOf(px[i], py[i]); hj = cutOf(px[j], py[j])
+        hi = abs(hi) <= tol ? 0.0 : hi
+        hj = abs(hj) <= tol ? 0.0 : hj
+        push!(qx, px[i]); push!(qy, py[i]); push!(qh, hi)
+        if (hi < 0.0 && hj > 0.0) || (hi > 0.0 && hj < 0.0)
+            t = hi / (hi - hj)
+            push!(qx, px[i] + t * (px[j] - px[i])); push!(qy, py[i] + t * (py[j] - py[i])); push!(qh, 0.0)
+        end
+    end
+    m = length(qx)
+    keep = [qh[k] >= 0.0 for k in 1:m]
+    # The run of kept points: it starts after a dropped point and ends before one.
+    starts = [k for k in 1:m if keep[k] && !keep[k == 1 ? m : k - 1]]
+    (length(starts) == 1 && count(keep) < m) ||
+        error("obstacle $idx: the offset outline of the body does not cross the box side $side in one chain. The body needs one flat edge on the side.")
+    k0 = starts[1]
+    cx = Float64[]; cy = Float64[]; ch = Float64[]
+    k = k0
+    while keep[k]
+        push!(cx, qx[k]); push!(cy, qy[k]); push!(ch, qh[k])
+        k = k == m ? 1 : k + 1
+    end
+    (ch[1] == 0.0 && ch[end] == 0.0 && length(cx) >= 3) ||
+        error("obstacle $idx: the offset outline of the body does not reach the box side $side at both ends.")
+    for q in (1, length(cx))
+        if tW > 0.0
+            # The reduced side has layers. The end is where a straight offset edge meets the reduced side.
+            cx[q], cy[q] = aW == 1 ? (wc + sgn * tW, cy[q]) : (cx[q], wc + sgn * tW)
+            # The end must lie on a straight offset edge, at the distance T from the body. Else the layers of the side
+            # and of the body overlap near a corner of the body, and the reduced domain would leave a gap.
+            function distBody(x, y)
+                d = Inf
+                for k in eachindex(ox)
+                    k2 = k == length(ox) ? 1 : k + 1
+                    ex = ox[k2] - ox[k]; ey = oy[k2] - oy[k]
+                    tt = max(0.0, min(1.0, ((x - ox[k]) * ex + (y - oy[k]) * ey) / (ex * ex + ey * ey)))
+                    d = min(d, hypot(x - ox[k] - tt * ex, y - oy[k] - tt * ey))
+                end
+                return d
+            end
+            dEnd = distBody(cx[q], cy[q])
+            overlapText = "obstacle $idx: the layers of the box side $side and of the body overlap near a corner of the body. The thickness $(round(T, sigdigits = 4)) is too large for the height of the body. Use thinner layers or a bigger body."
+            if curved
+                # The offset of a curved outline has short chords and mitre points, so the end can be up to
+                # 1 percent off the distance T. A half ellipse must be taller than T. The end then moves along
+                # the reduced side to the exact distance, or the column of the end would miss the body.
+                (abs(dEnd - T) <= 0.01 * T && maximum(hOf(ox[k], oy[k]) for k in eachindex(ox)) > T) || error(overlapText)
+                # The direction along the side that leads away from the middle of the footprint.
+                uOf = aW == 1 ? oy : ox
+                foot = [uOf[k] for k in eachindex(ox) if abs(hOf(ox[k], oy[k])) <= tol]
+                uAway = sign((aW == 1 ? cy[q] : cx[q]) - 0.5 * (minimum(foot) + maximum(foot)))
+                at(s) = aW == 1 ? (cx[q], cy[q] + uAway * s) : (cx[q] + uAway * s, cy[q])
+                lo = -0.5 * T; hi = 0.5 * T
+                (distBody(at(lo)...) <= T <= distBody(at(hi)...)) || error(overlapText)
+                for _ in 1:80
+                    mid = 0.5 * (lo + hi)
+                    distBody(at(mid)...) < T ? (lo = mid) : (hi = mid)
+                end
+                cx[q], cy[q] = at(0.5 * (lo + hi))
+            else
+                abs(dEnd - T) <= 1.0e-6 * T || error(overlapText)
+            end
+            continue
+        end
+        cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly, sL, sH)
+        # The end lies on the arc around a corner of the body on the wall. A chord of the arc cut it, so the end is
+        # moved along the wall to the exact distance T from the corner. The column of the end then has the length T.
+        kBest = 0
+        dBest = Inf
+        for k in eachindex(ox)
+            abs(hOf(ox[k], oy[k])) <= tol || continue
+            d = hypot(cx[q] - ox[k], cy[q] - oy[k])
+            d < dBest && (dBest = d; kBest = k)
+        end
+        (kBest > 0 && abs(dBest - T) <= 0.1 * T) ||
+            error("obstacle $idx: the body meets the box side $side at an acute angle or too far from a corner. Layers need an angle of 90 degrees or more.")
+        ex, ey = _wall_snap2(side, ox[kBest] + (cx[q] - ox[kBest]) * T / dBest, oy[kBest] + (cy[q] - oy[kBest]) * T / dBest, Lx, Ly, sL, sH)
+        cx[q] = ex; cy[q] = ey
+    end
+    return cx, cy
+end
+
 # Return the wall table of a config. Each wall is a NamedTuple with the
-# marker, the record number and the kind (:plane, :sphere or :box). It
+# marker, the record number and the kind (:plane, :sphere, :box or :polygon). It
 # also holds the thickness T of its layers and the data of its shape. A plane piece has
 # the axis and the coordinate of the plane and the limits lo and hi of the
 # piece. A sphere has the center and the radius. A box has the center and
@@ -7765,7 +10216,7 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
             lo[axis] = -1.0e300
             hi[axis] = 1.0e300
             push!(walls, (marker = m, rec = ri, kind = :plane, T = T, axis = axis, coord = high ? L[axis] : 0.0,
-                          sign = high ? -1.0 : 1.0, lo = lo, hi = hi, center = zero, radius = 0.0, half = zero))
+                          sign = high ? -1.0 : 1.0, lo = lo, hi = hi, center = zero, radius = 0.0, half = zero, px = Float64[], py = Float64[]))
         elseif step !== nothing && (m == floorMk || m == faceMk)
             lo = zeros(Float64, dim)
             hi = copy(L)
@@ -7781,16 +10232,35 @@ function _layer_walls(cfg::Dict, recs, dim::Int)
             lo[axis] = -1.0e300
             hi[axis] = 1.0e300
             push!(walls, (marker = m, rec = ri, kind = :plane, T = T, axis = axis, coord = coord, sign = 1.0,
-                          lo = lo, hi = hi, center = zero, radius = 0.0, half = zero))
+                          lo = lo, hi = hi, center = zero, radius = 0.0, half = zero, px = Float64[], py = Float64[]))
         elseif m >= obsBase && m - obsBase + 1 <= length(obstacles)
             obs = obstacles[m - obsBase + 1]
+            if obs["shape"] in _polygon_shapes_2d()
+                # A polygon body is a wall made of its edges. The outline is the one of the final mesh.
+                px, py = _obstacle_outline2(obs, m - obsBase, cfg["mesh_options"].meshSizeObstacle)
+                push!(walls, (marker = m, rec = ri, kind = :polygon, T = T, axis = 0, coord = 0.0, sign = 1.0,
+                              lo = zero, hi = zero, center = zero, radius = 0.0, half = zero, px = vcat(px, px[1]), py = vcat(py, py[1])))
+                continue
+            end
             c = Float64.(obs["center"])
-            if obs["shape"] == "circle" || obs["shape"] == "sphere"
+            if obs["shape"] == "cylinder"
+                cd = _cylinder_data3(obs, m - obsBase)
+                # The two ends of the cylinder have the layer thickness T. An end on a face of the box has none.
+                tEnds = [T, T, 0.0]
+                for f in _wall_contacts3(obs, Tuple(L), step)
+                    _face_low(f) ? (tEnds[1] = 0.0) : (tEnds[2] = 0.0)
+                end
+                push!(walls, (marker = m, rec = ri, kind = :cylinder, T = T, axis = cd.axis, coord = cd.halfLength, sign = 1.0,
+                              lo = tEnds, hi = zero, center = c, radius = cd.radius, half = cd.half, px = Float64[], py = Float64[]))
+            elseif obs["shape"] == "ellipsoid"
+                push!(walls, (marker = m, rec = ri, kind = :ellipsoid, T = T, axis = 0, coord = 0.0, sign = 1.0,
+                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["radii"]), px = Float64[], py = Float64[]))
+            elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
                 push!(walls, (marker = m, rec = ri, kind = :sphere, T = T, axis = 0, coord = 0.0, sign = 1.0,
-                              lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero))
+                              lo = zero, hi = zero, center = c, radius = Float64(obs["radius"]), half = zero, px = Float64[], py = Float64[]))
             else
                 push!(walls, (marker = m, rec = ri, kind = :box, T = T, axis = 0, coord = 0.0, sign = 1.0,
-                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["half_extents"])))
+                              lo = zero, hi = zero, center = c, radius = 0.0, half = Float64.(obs["half_extents"]), px = Float64[], py = Float64[]))
             end
         else
             valid = vcat(collect(1:2 * dim), step === nothing ? Int[] : [floorMk, faceMk],
@@ -7812,6 +10282,17 @@ function _side_axis_high(dim::Int, m::Int)
     m == 2 && return 1, true
     m == 3 && return 2, true
     return 1, false
+end
+
+# Check a 3-D body that stands on a face with layers. The body needs layers of the same thickness as the face.
+# Both walls must be in one record. A face without layers (tFace = 0) needs no check.
+function _check_body_on_layered_face3(idx::Int, face::Int, tFace::Float64, tBody::Float64, shape::String)
+    tFace > 0 || return nothing
+    tBody > 0 ||
+        error("obstacle $idx: the face $face has layers, so the $shape on it needs layers of the same thickness. Put both in one record.")
+    abs(tBody - tFace) > 1.0e-9 * tFace &&
+        error("obstacle $idx: the layers of the body and of the face $face need the same thickness. Put both in one record.")
+    return nothing
 end
 
 # Make the reduced domain of the layers. Return the box lengths, the
@@ -7842,6 +10323,18 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             tObs[w.marker - obsBase + 1] = w.T
         end
     end
+    # The layers cannot end at the edge of the step. Layers on one of its two faces, or on both with two
+    # records, would leave boundary faces without a marker inside the flow.
+    if step !== nothing
+        recFloor = 0
+        recFace = 0
+        for w in walls
+            w.marker == floorMk && (recFloor = w.rec)
+            w.marker == faceMk && (recFace = w.rec)
+        end
+        recFloor == recFace ||
+            error("boundary_layers: with a step, the walls $floorMk and $faceMk (the step floor and the step face) must be in the same record, or neither has layers. They meet at the edge of the step.")
+    end
     boxR = L .- lowT .- highT
     all(boxR .> 1.0e-9 * maximum(L)) ||
         error("boundary_layers: the layers of two opposite sides fill the box. The thickness is $(lowT .+ highT) for a box of $L.")
@@ -7857,14 +10350,155 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
             error("boundary_layers: the offset step does not fit the reduced box. " * e.msg)
         end
     end
+    # The thickness of the layers of a face that can carry a 3-D body.
+    function faceT(f::Int)
+        f == 7 && return tFloor
+        f == 8 && return tFace
+        axis, high = _side_axis_high(3, f)
+        return high ? highT[axis] : lowT[axis]
+    end
+    # The step, and the thickness of the layers of a wall that can carry a 2-D body.
+    sL2 = step === nothing ? 0.0 : Float64(step.length)
+    sH2 = step === nothing ? 0.0 : Float64(step.height)
+    function sideT2(s::Int)
+        s == 5 && return tFloor
+        s == 6 && return tFace
+        axis, high = _side_axis_high(2, s)
+        return high ? highT[axis] : lowT[axis]
+    end
     obsR = Dict{String,Any}[]
     for (i, obs) in enumerate(obstacles)
+        # A body on the floor or on the face of the step must not reach past the edge of the step.
+        if dim == 3 && step !== nothing
+            for f in _wall_contacts3(obs, Tuple(L), step)
+                f >= 7 || continue
+                half = _obstacle_half3(obs, i - 1)
+                reach = f == 7 ? obs["center"][1] + half[1] - step.length : obs["center"][2] + half[2] - step.height
+                reach < 0 || error("obstacle $(i - 1): the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+            end
+        end
+        if dim == 2
+            # A body on a wall keeps its place on the wall. The wall may have layers when the body is a rectangle.
+            sides = _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step)
+            if !isempty(sides)
+                tW = sideT2(sides[1])
+                wname = _wall_name2(sides[1])
+                # A body on the floor or on the face of the step must not reach past the edge of the step.
+                if sides[1] >= 5
+                    d = sides[1] == 5 ? 1 : 2
+                    top = obs["shape"] in _polygon_shapes_2d() ? maximum(_obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)[d]) :
+                          obs["center"][d] + (obs["shape"] == "circle" ? Float64(obs["radius"]) : Float64(obs["half_extents"][d]))
+                    top < (d == 1 ? sL2 : sH2) || error("obstacle $(i - 1): the body is too close to the edge of the step, or reaches past it. It must stay on one face")
+                end
+                tW > 0 && !(obs["shape"] in ("rectangle", "circle", "polygon", "ellipse")) &&
+                    error("obstacle $(i - 1): $wname has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle, a polygon or an ellipse can do this yet.")
+                tW > 0 && obs["shape"] in ("circle", "polygon", "ellipse") && tObs[i] == 0 &&
+                    error("obstacle $(i - 1): $wname has layers, so the $(obs["shape"] == "circle" ? "half disk" : obs["shape"] == "ellipse" ? "half ellipse" : "polygon") on it needs layers of the same thickness. Put both in one record.")
+                tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
+                    error("obstacle $(i - 1): the layers of the body and of $wname need the same thickness. Put both in one record.")
+                tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) && !(obs["shape"] in _polygon_shapes_2d()) &&
+                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle, a rectangle, a polygon or an ellipse.")
+            end
+        end
+        if obs["shape"] in _polygon_shapes_2d()
+            # A polygon body: the reduced body is the offset outline, or the outline when it has no layers.
+            px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
+            if tObs[i] > 0
+                trueX, trueY = px, py
+                px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
+                sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
+                if !isempty(sidesP)
+                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, sideT2(sidesP[1]), sL2, sH2, haskey(obs, "_wall_cut"))
+                end
+            end
+            push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
+            continue
+        end
         c = Float64.(obs["center"]) .- lowT
-        if obs["shape"] == "circle" || obs["shape"] == "sphere"
-            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i]))
+        if obs["shape"] == "cylinder"
+            # The reduced cylinder has the radius r + T. It is T longer at each free end.
+            cd = _cylinder_data3(obs, i - 1)
+            lenR = 2.0 * cd.halfLength + 2.0 * tObs[i]
+            faces3 = _wall_contacts3(obs, Tuple(L), step)
+            if !isempty(faces3)
+                # A cylinder on a face keeps its end on the face. It is T longer at the other end only.
+                # When the face has layers, the end stands on the reduced face.
+                # The layers of the cylinder need the same thickness as the layers of the face.
+                dW = _face_axis(faces3[1])
+                low = _face_low(faces3[1])
+                tW3 = faceT(faces3[1])
+                _check_body_on_layered_face3(i - 1, faces3[1], tW3, tObs[i], "cylinder")
+                cT = Float64(obs["center"][dW])
+                faceC = _face_coord(faces3[1], L, step)
+                loR = low ? faceC + tW3 : cT - cd.halfLength - tObs[i]
+                hiR = low ? cT + cd.halfLength + tObs[i] : faceC - tW3
+                lenR = hiR - loR
+                c[dW] = 0.5 * (loR + hiR) - lowT[dW]
+            end
+            push!(obsR, Dict{String,Any}("shape" => "cylinder", "center" => c, "radius" => cd.radius + tObs[i],
+                                         "length" => lenR, "axis" => get(obs, "axis", "z")))
+        elseif obs["shape"] == "ellipsoid"
+            # The reduced ellipsoid has the semi-axes r + T. Its distance to the true ellipsoid is T on the axes
+            # and a little less between them. The column of a vertex ends at the nearest point of the true ellipsoid.
+            rec = Dict{String,Any}("shape" => "ellipsoid", "center" => c, "radii" => Float64.(obs["radii"]) .+ tObs[i])
+            # A half ellipsoid on a face with layers: the reduced ellipsoid is a cap, as for a half sphere.
+            for f3 in _wall_contacts3(obs, Tuple(L), step)
+                tE = faceT(f3)
+                _check_body_on_layered_face3(i - 1, f3, tE, tObs[i], "half ellipsoid")
+                tE > 0 && (rec["wall_offset"] = tE)
+            end
+            push!(obsR, rec)
+        elseif obs["shape"] == "circle" || obs["shape"] == "sphere"
+            rec = Dict{String,Any}("shape" => obs["shape"], "center" => c, "radius" => Float64(obs["radius"]) + tObs[i])
+            sidesC = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
+            if dim == 3 && obs["shape"] == "sphere"
+                # A half sphere on a face with layers: the reduced sphere is a cap. Its center is outside the reduced face.
+                for f3 in _wall_contacts3(obs, Tuple(L), step)
+                    tS = faceT(f3)
+                    _check_body_on_layered_face3(i - 1, f3, tS, tObs[i], "half sphere")
+                    tS > 0 && (rec["wall_offset"] = tS)
+                end
+            end
+            if !isempty(sidesC)
+                # A half disk on a side with layers: the reduced circle has its center outside the reduced side.
+                tC = sideT2(sidesC[1])
+                tC > 0 && (rec["wall_offset"] = tC)
+            end
+            push!(obsR, rec)
         else
-            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c,
-                                         "half_extents" => Float64.(obs["half_extents"]) .+ tObs[i]))
+            he = Float64.(obs["half_extents"]) .+ tObs[i]
+            sides = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
+            if !isempty(sides)
+                # A body on a wall grows along the wall and away from it. The end on the wall stays on the reduced wall.
+                dW = _wall_axis2(sides[1])
+                cT = Float64.(obs["center"])
+                lo = cT[dW] - Float64(obs["half_extents"][dW])
+                hi = cT[dW] + Float64(obs["half_extents"][dW])
+                wc = _wall_coord2(sides[1], L[1], L[2], sL2, sH2)
+                tW2 = sideT2(sides[1])
+                _wall_low2(sides[1]) ? (lo = wc + tW2; hi += tObs[i]) : (hi = wc - tW2; lo -= tObs[i])
+                c[dW] = 0.5 * (lo + hi) - lowT[dW]
+                he[dW] = 0.5 * (hi - lo)
+            end
+            if dim == 3
+                faces3 = _wall_contacts3(obs, Tuple(L), step)
+                if !isempty(faces3)
+                    # A box on a face keeps its place on the face. It grows along the face and away from it.
+                    # When the face has layers, the box stands on the reduced face.
+                    dW = _face_axis(faces3[1])
+                    low = _face_low(faces3[1])
+                    tW3 = faceT(faces3[1])
+                    _check_body_on_layered_face3(i - 1, faces3[1], tW3, tObs[i], "box")
+                    cT = Float64.(obs["center"])
+                    lo = cT[dW] - Float64(obs["half_extents"][dW])
+                    hi = cT[dW] + Float64(obs["half_extents"][dW])
+                    faceC = _face_coord(faces3[1], L, step)
+                    low ? (lo = faceC + tW3; hi += tObs[i]) : (hi = faceC - tW3; lo -= tObs[i])
+                    c[dW] = 0.5 * (lo + hi) - lowT[dW]
+                    he[dW] = 0.5 * (hi - lo)
+                end
+            end
+            push!(obsR, Dict{String,Any}("shape" => obs["shape"], "center" => c, "half_extents" => he))
         end
     end
     # One size on all bodies: the smallest top size of the records that have bodies or the step.
@@ -7875,6 +10509,79 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
         end
     end
     return (box = Tuple(boxR), shift = lowT, obstacles = obsR, step = stepR, hBody = hBody)
+end
+
+# Find how far a vertex of the rim of a round body on a face can lie inside the circle of the layer tops.
+# The body is a sphere with the center on the true face. The rim vertices that lie exactly on the circle
+# have one coordinate in common. That is the axis normal to the face. The sag is found from the largest
+# angle between two of them about this axis. Return at least 10 percent of the thickness.
+function _round_rim_band(pts::Matrix{Float64}, ptMk, dist::Vector{Float64}, center, outerR::Float64, T::Float64)
+    band = 0.1 * T
+    ids = Int[i for i in 1:size(pts, 1) if 1 <= ptMk[i] <= 8 && abs(dist[i] - T) < 1.0e-6 * T]
+    length(ids) >= 3 || return band
+    axis = 0
+    for a in 1:3
+        vals = pts[ids, a]
+        maximum(vals) - minimum(vals) < 1.0e-9 * max(1.0, outerR) && (axis = a)
+    end
+    axis == 0 && return band
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    angs = sort(Float64[atan(pts[i, a2] - center[a2], pts[i, a1] - center[a1]) for i in ids])
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    rho = sqrt(max(outerR^2 - (pts[ids[1], axis] - center[axis])^2, 0.0))
+    return max(band, 1.05 * rho * (1.0 - cos(0.5 * gap)))
+end
+
+# Find how far a vertex of the rim of a half ellipsoid on a face can lie inside the rim of the layer tops.
+# The method is that of _round_rim_band, in the frame where the reduced ellipsoid is a unit sphere. The
+# result is a length along the smallest semi-axis. Return at least 10 percent of the thickness.
+function _ellipsoid_rim_band(pts::Matrix{Float64}, ptMk, w)
+    band = 0.1 * w.T
+    r = w.half .+ w.T
+    norm2(i) = sum(((pts[i, a] - w.center[a]) / r[a])^2 for a in 1:3)
+    ids = Int[i for i in 1:size(pts, 1) if 1 <= ptMk[i] <= 8 && abs(sqrt(norm2(i)) - 1.0) < 1.0e-9]
+    length(ids) >= 3 || return band
+    axis = 0
+    for a in 1:3
+        vals = pts[ids, a]
+        maximum(vals) - minimum(vals) < 1.0e-9 * max(1.0, maximum(r)) && (axis = a)
+    end
+    axis == 0 && return band
+    a1 = axis == 1 ? 2 : 1
+    a2 = axis == 3 ? 2 : 3
+    angs = sort(Float64[atan((pts[i, a2] - w.center[a2]) / r[a2], (pts[i, a1] - w.center[a1]) / r[a1]) for i in ids])
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    rho = sqrt(max(1.0 - ((pts[ids[1], axis] - w.center[axis]) / r[axis])^2, 0.0))
+    return max(band, 1.05 * rho * (1.0 - cos(0.5 * gap)) * minimum(r))
+end
+
+# Find how far a vertex of the rim of a cylinder on a face can lie inside the circle of the layer tops.
+# The mesher splits a long segment of the rim and puts the new vertex on the chord. The distance is the sag of
+# the longest segment. The segments are found from the vertices on the face that lie exactly on the circle.
+# Return at least 10 percent of the thickness.
+function _cylinder_rim_band(pts::Matrix{Float64}, ptMk, dist::Vector{Float64}, w)
+    band = 0.1 * w.T
+    a1 = w.axis == 1 ? 2 : 1
+    a2 = w.axis == 3 ? 2 : 3
+    angs = Float64[]
+    for i in 1:size(pts, 1)
+        (1 <= ptMk[i] <= 8 && abs(dist[i] - w.T) < 1.0e-6 * w.T) || continue
+        push!(angs, atan(pts[i, a2] - w.center[a2], pts[i, a1] - w.center[a1]))
+    end
+    length(angs) >= 3 || return band
+    sort!(angs)
+    gap = angs[1] + 2.0 * pi - angs[end]
+    for k in 2:length(angs)
+        gap = max(gap, angs[k] - angs[k - 1])
+    end
+    return max(band, 1.05 * (w.radius + w.T) * (1.0 - cos(0.5 * gap)))
 end
 
 # Test the vertices of the reduced boundary against the walls. Return the
@@ -7901,13 +10608,54 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
             closest_point_plane_kernel(n, dim, pts, w.axis, w.coord, w.lo, w.hi, feetW[j], dist)
         elseif w.kind == :sphere
             closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feetW[j], dist)
+        elseif w.kind == :polygon
+            closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feetW[j], dist)
+        elseif w.kind == :cylinder
+            closest_point_cylinder_kernel(n, pts, w.center, w.axis, w.radius, w.coord, w.lo[1], w.lo[2], w.T, tol, feetW[j], dist)
+        elseif w.kind == :ellipsoid
+            closest_point_ellipsoid_kernel(n, pts, w.center, w.half, feetW[j], dist)
         else
             closest_point_box_kernel(n, dim, pts, w.center, w.half, feetW[j], dist)
         end
+        rimBand = -1.0
         for i in 1:n
-            if w.kind == :sphere && ptMk !== nothing
+            if w.kind == :polygon
+                # The reduced body is the offset outline. Its vertices have the marker of the body.
+                ptMk === nothing && error("internal error: a polygon wall needs the markers of the vertices")
+                # A body on a wall also has the end of its offset outline on the box side. That vertex has the marker of the side.
+                mask[i, j] = ptMk[i] == w.marker || (dim == 2 && 1 <= ptMk[i] <= 6 && abs(dist[i] - w.T) < tol)
+            elseif w.kind == :sphere && ptMk !== nothing
                 # The 3-D mesher puts some vertices on the flat facets of the sphere. They lie inside it.
-                mask[i, j] = ptMk[i] == w.marker
+                # A half sphere on a face also has its rim on the box face. A rim vertex has the marker of the face.
+                # A vertex that splits a segment of the rim lies inside the circle by the sag of the segment.
+                if rimBand < 0.0
+                    rimBand = dim == 3 ? _round_rim_band(pts, ptMk, dist, w.center, w.radius + w.T, w.T) : 0.1 * w.T
+                end
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 8 && dist[i] > w.T - rimBand && dist[i] < 1.1 * w.T)
+            elseif w.kind == :ellipsoid
+                # The top vertices lie on the reduced ellipsoid. A half ellipsoid on a face also has its rim on the face.
+                # A rim vertex has the marker of the face. A vertex that splits a segment of the rim lies inside
+                # the reduced ellipsoid by the sag of the segment. The band is at least 10 percent of T.
+                ptMk === nothing && error("internal error: an ellipsoid wall needs the markers of the vertices")
+                if rimBand < 0.0
+                    rimBand = _ellipsoid_rim_band(pts, ptMk, w)
+                end
+                sq = 0.0
+                for a in 1:3
+                    sq += ((pts[i, a] - w.center[a]) / (w.half[a] + w.T))^2
+                end
+                offR = (sqrt(sq) - 1.0) * (minimum(w.half) + w.T)
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 8 && offR < 0.1 * w.T && offR > -rimBand)
+            elseif w.kind == :cylinder
+                # The 3-D mesher puts some vertices on the flat facets of the cylinder. A cylinder on a face
+                # has its rim on the box face. A rim vertex has the marker of the face.
+                ptMk === nothing && error("internal error: a cylinder wall needs the markers of the vertices")
+                # A vertex that splits a segment of the rim lies inside the circle by the sag of the segment.
+                # The sag comes from the largest angle between two vertices that lie exactly on the circle.
+                if rimBand < 0.0
+                    rimBand = _cylinder_rim_band(pts, ptMk, dist, w)
+                end
+                mask[i, j] = ptMk[i] == w.marker || (1 <= ptMk[i] <= 8 && dist[i] > w.T - rimBand && dist[i] < 1.1 * w.T)
             elseif w.kind == :sphere
                 mask[i, j] = abs(dist[i] - w.T) < tol
             elseif w.kind == :plane
@@ -7936,15 +10684,98 @@ function _layer_feet(pts::Matrix{Float64}, walls, dim::Int, tol::Float64, ptMk =
         if length(js) == 1
             feet[i, :] = feetW[js[1]][i, :]
         else
+            # A plane and a box meet at the foot of a rectangle on a plane. The foot is the corner.
+            # In 3-D a box or a cylinder on a plane has the same rule. The foot is the nearest point of the body with the coordinate of the plane.
+            jBox = 0
+            jCirc = 0
+            jPoly = 0
+            jSph = 0
             for j in js
-                walls[j].kind == :plane ||
+                walls[j].kind == :plane || (walls[j].kind == :box && jBox == 0 && (jBox = j) > 0) ||
+                    (dim == 3 && walls[j].kind == :cylinder && jBox == 0 && (jBox = j) > 0) ||
+                    (dim == 2 && walls[j].kind == :sphere && jCirc == 0 && (jCirc = j) > 0) ||
+                    (dim == 3 && (walls[j].kind == :sphere || walls[j].kind == :ellipsoid) && jSph == 0 && (jSph = j) > 0) ||
+                    (dim == 2 && walls[j].kind == :polygon && jPoly == 0 && (jPoly = j) > 0) ||
                     error("boundary_layers: the layer tops of the walls $(walls[js[1]].marker) and $(walls[j].marker) meet at a vertex, and one of them is not a plane. Change the thickness or move the body.")
                 walls[j].rec == walls[js[1]].rec ||
                     error("boundary_layers: the walls $(walls[js[1]].marker) and $(walls[j].marker) meet and need one record, with the same thickness")
             end
-            feet[i, 1:3] = pts[i, 1:3]
+            feet[i, 1:3] = jBox == 0 ? pts[i, 1:3] : feetW[jBox][i, 1:3]
             for j in js
-                feet[i, walls[j].axis] = walls[j].coord
+                j == jBox || j == jCirc || j == jPoly || j == jSph || (feet[i, walls[j].axis] = walls[j].coord)
+            end
+            if jSph > 0 && walls[jSph].kind == :ellipsoid
+                # A half ellipsoid on a plane in 3-D: the foot is the point of the ellipse where the ellipsoid meets
+                # the plane. It is the point nearest to the vertex, as for the other columns of the ellipsoid.
+                we = walls[jSph]
+                jPl = first(j for j in js if j != jSph)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of an ellipsoid and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                abs(walls[jPl].coord - we.center[aN]) < 1.0e-9 * maximum(we.half) || error("boundary_layers: the layer tops of an ellipsoid and of a plane meet at a vertex, and the center of the ellipsoid is not on the plane.")
+                q = reshape(Float64[pts[i, 1], pts[i, 2], pts[i, 3]], 1, 3)
+                q[1, aN] = we.center[aN]
+                f = zeros(Float64, 1, 3); d = zeros(Float64, 1)
+                closest_point_ellipsoid_kernel(1, q, we.center, we.half, f, d)
+                if d[1] == 0.0
+                    # The vertex is inside the true ellipse in the plane. The foot is on the ray from the axis.
+                    sq = sqrt(sum(((q[1, a] - we.center[a]) / we.half[a])^2 for a in 1:3))
+                    sq > 0 || error("boundary_layers: a vertex on the axis of an ellipsoid has the layer tops of the ellipsoid and of a plane.")
+                    for a in 1:3
+                        f[1, a] = we.center[a] + (q[1, a] - we.center[a]) / sq
+                    end
+                end
+                for a in 1:3
+                    feet[i, a] = a == aN ? walls[jPl].coord : f[1, a]
+                end
+            elseif jSph > 0
+                # A half sphere on a plane in 3-D: the foot is the point of the circle where the sphere meets the plane.
+                # It lies in the plane, on the line from the axis of the sphere through the vertex.
+                ws = walls[jSph]
+                jPl = first(j for j in js if j != jSph)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a sphere and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                hGap = walls[jPl].coord - ws.center[aN]
+                abs(hGap) < ws.radius || error("boundary_layers: the layer tops of a sphere and of a plane meet at a vertex, and the sphere does not reach the plane.")
+                lat = 0.0
+                for a in 1:3
+                    a == aN || (lat += (pts[i, a] - ws.center[a])^2)
+                end
+                lat = sqrt(lat)
+                lat > 0 || error("boundary_layers: a vertex on the axis of a sphere has the layer tops of the sphere and of a plane.")
+                sc = sqrt(ws.radius^2 - hGap^2) / lat
+                for a in 1:3
+                    feet[i, a] = a == aN ? walls[jPl].coord : ws.center[a] + (pts[i, a] - ws.center[a]) * sc
+                end
+            end
+            if jPoly > 0
+                # A polygon on a plane: the foot is the corner of the polygon on the plane that is nearest to the vertex.
+                wp = walls[jPoly]
+                jPl = first(j for j in js if j != jPoly)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a polygon and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                best = 0
+                dBest = Inf
+                for k in 1:length(wp.px) - 1
+                    pn = aN == 1 ? wp.px[k] : wp.py[k]
+                    abs(pn - walls[jPl].coord) <= tol || continue
+                    d = hypot(wp.px[k] - pts[i, 1], wp.py[k] - pts[i, 2])
+                    d < dBest && (dBest = d; best = k)
+                end
+                best > 0 || error("boundary_layers: the layer tops of a polygon and of a plane meet at a vertex, and the polygon has no corner on the plane.")
+                feet[i, 1] = wp.px[best]; feet[i, 2] = wp.py[best]; feet[i, 3] = 0.0
+            end
+            if jCirc > 0
+                # A half disk on a plane: the foot is the point where the circle meets the plane.
+                wc = walls[jCirc]
+                jPl = first(j for j in js if j != jCirc)
+                walls[jPl].kind == :plane || error("boundary_layers: the layer tops of a circle and of a wall that is not a plane meet at a vertex. Change the thickness or move the body.")
+                aN = walls[jPl].axis
+                aT = 3 - aN
+                hGap = walls[jPl].coord - wc.center[aN]
+                abs(hGap) < wc.radius || error("boundary_layers: the layer tops of a circle and of a plane meet at a vertex, and the circle does not reach the plane.")
+                feet[i, aN] = walls[jPl].coord
+                feet[i, aT] = wc.center[aT] + (pts[i, aT] >= wc.center[aT] ? 1.0 : -1.0) * sqrt(wc.radius^2 - hGap^2)
+                feet[i, 3] = 0.0
             end
         end
     end
@@ -8012,6 +10843,64 @@ function _layer_number_columns(ptsR::Matrix{Float64}, topV::Vector{Int}, feet::M
     return ptsAll, colIds
 end
 
+# A polygon body on a side with layers. A column next to the side must not jump past a corner of
+# the body, or the layer cells would cut the corner off. This happens when the first edges above the
+# side are shorter than the layers are thick. Walk from each end of the body along its columns.
+# Move a foot back to the first corner that it jumped past. topFeet changes in place.
+#
+# topFeet: the foot of each column. topMask: the walls of each column. walls: the wall table.
+# nbr: for each column, the columns that share an edge of the reduced boundary with it.
+function _snap_feet_to_corners2!(topFeet::Matrix{Float64}, topMask, walls, nbr::Vector{Vector{Int}})
+    for (j, w) in enumerate(walls)
+        w.kind == :polygon || continue
+        n = length(w.px) - 1
+        # The position of a point along the closed outline, from 0 to n. Vertex i has the position i - 1.
+        function position(x, y)
+            best = 0.0; dBest = Inf
+            for i in 1:n
+                ex = w.px[i + 1] - w.px[i]; ey = w.py[i + 1] - w.py[i]
+                t = max(0.0, min(1.0, ((x - w.px[i]) * ex + (y - w.py[i]) * ey) / (ex * ex + ey * ey)))
+                d = hypot(x - w.px[i] - t * ex, y - w.py[i] - t * ey)
+                d < dBest && (dBest = d; best = i - 1 + t)
+            end
+            return best
+        end
+        for e0 in axes(topFeet, 1)
+            topMask[e0, j] || continue
+            plane = findfirst(k -> walls[k].kind == :plane && topMask[e0, k], eachindex(walls))
+            plane === nothing && continue
+            aN = walls[plane].axis
+            onSide(i) = abs((aN == 1 ? w.px[i] : w.py[i]) - walls[plane].coord) <= 1.0e-9 * maximum(abs, w.px)
+            s0 = position(topFeet[e0, 1], topFeet[e0, 2])
+            i0 = mod(round(Int, s0), n) + 1
+            abs(s0 - round(s0)) < 1.0e-6 && onSide(i0) || continue
+            # The direction along the outline that leaves the side.
+            dir = onSide(mod1(i0 + 1, n)) ? -1 : 1
+            reached = 0.0
+            prev = 0
+            c = e0
+            while true
+                next = [k for k in nbr[c] if k != prev && topMask[k, j]]
+                isempty(next) && break
+                prev = c
+                c = next[1]
+                any(k -> walls[k].kind == :plane && topMask[c, k], eachindex(walls)) && break
+                r = mod(dir * (position(topFeet[c, 1], topFeet[c, 2]) - (i0 - 1)), Float64(n))
+                r > n - 1.0e-6 && (r = 0.0)
+                corner = floor(Int, reached + 1.0e-6) + 1
+                if r > corner + 1.0e-6
+                    i = mod1(i0 + dir * corner, n)
+                    topFeet[c, 1] = w.px[i]; topFeet[c, 2] = w.py[i]
+                    reached = Float64(corner)
+                elseif r > 1.0e-6
+                    break
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # Build one triangle mesh of a box with boundary layers. The mesher makes
 # the reduced domain. The layers fill the space between its boundary and
 # the walls. See the comment at the top of the section on boundary layers.
@@ -8025,8 +10914,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     walls = _layer_walls(cfg, recs, 2)
     red = _layer_reduced_domain(cfg, recs, walls, 2)
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : red.hBody
-    try
-        _validate_obstacles2(logBuf, red.obstacles, red.box, hObs, red.step)
+    touch = try
+        _validate_obstacles2(logBuf, red.obstacles, red.box, hObs, red.step, per)
     catch e
         e isa ErrorException || rethrow()
         error("boundary_layers: the reduced domain is not valid. " * e.msg)
@@ -8035,8 +10924,20 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     obsKind = zeros(Int, nObs)
     obsCx = zeros(Float64, nObs); obsCy = zeros(Float64, nObs)
     obsHx = zeros(Float64, nObs); obsHy = zeros(Float64, nObs)
+    polyStart = ones(Int, nObs + 1)
+    polyX = Float64[]; polyY = Float64[]
     for (i, obs) in enumerate(red.obstacles)
+        if obs["shape"] == "polygon"
+            px, py = _obstacle_outline2(obs, i - 1, hObs)
+            sx, sy = _presplit_polygon2(px, py, hObs)
+            obsKind[i] = 3
+            obsCx[i], obsCy[i] = _polygon_interior_point2(px, py)
+            append!(polyX, sx); append!(polyY, sy)
+            polyStart[i + 1] = length(polyX) + 1
+            continue
+        end
         obsCx[i], obsCy[i] = obs["center"]
+        polyStart[i + 1] = length(polyX) + 1
         if obs["shape"] == "circle"
             obsKind[i] = 1
             obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]
@@ -8050,7 +10951,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
         red.box[1], red.box[2], per[1], per[2], obsKind, obsCx, obsCy, obsHx, obsHy,
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height,
+        polyStart, polyX, polyY, touch)
     nR = size(ptsR2, 1)
     ptsR = zeros(Float64, nR, 3)
     ptsR[:, 1] = ptsR2[:, 1] .+ red.shift[1]
@@ -8063,7 +10965,8 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     bV = sort(unique(vec(edgesR[bndEdges, :])))
     scale = max(Lx, Ly)
     tol = 1.0e-9 * scale
-    mask, feet, isTop = _layer_feet(ptsR[bV, :], walls, 2, tol)
+    # A polygon wall finds its tops by the marker of the vertices.
+    mask, feet, isTop = _layer_feet(ptsR[bV, :], walls, 2, tol, any(w -> w.kind == :polygon, walls) ? ptMkR[bV] : nothing)
     topV = bV[isTop]
     topMask = mask[isTop, :]
     topFeet = feet[isTop, :]
@@ -8075,6 +10978,15 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     topIndex = zeros(Int, nR)
     for (j, v) in enumerate(topV)
         topIndex[v] = j
+    end
+    if any(w -> w.kind == :polygon, walls)
+        nbr = [Int[] for _ in eachindex(topV)]
+        for e in bndEdges
+            ju, jw = topIndex[edgesR[e, 1]], topIndex[edgesR[e, 2]]
+            (ju > 0 && jw > 0) || continue
+            push!(nbr[ju], jw); push!(nbr[jw], ju)
+        end
+        _snap_feet_to_corners2!(topFeet, topMask, walls, nbr)
     end
     ptsAll, colIds = _layer_number_columns(ptsR, topV, topFeet, recOf, recs, 2, scale)
 
@@ -8143,22 +11055,34 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     nObsT = length(obstacles)
     kindT = zeros(Int, nObsT); cxT = zeros(nObsT); cyT = zeros(nObsT); hxT = zeros(nObsT); hyT = zeros(nObsT)
     obstacleMeta = NamedTuple[]
+    polyStartT = ones(Int, nObsT + 1)
+    polyXT = Float64[]; polyYT = Float64[]
     for (i, obs) in enumerate(obstacles)
-        c = Float64.(obs["center"])
-        cxT[i], cyT[i] = c
-        if obs["shape"] == "circle"
-            kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]
+        if obs["shape"] in _polygon_shapes_2d()
+            # The markers use the true outline of the polygon body.
+            px, py = _obstacle_outline2(obs, i - 1, opts.meshSizeObstacle)
+            kindT[i] = 3
+            cxT[i], cyT[i] = _polygon_interior_point2(px, py)
+            append!(polyXT, px); append!(polyXT, px[1]); append!(polyYT, py); append!(polyYT, py[1])
         else
-            kindT[i] = 2; hxT[i], hyT[i] = Float64.(obs["half_extents"])
+            c = Float64.(obs["center"])
+            cxT[i], cyT[i] = c
+            if obs["shape"] == "circle"
+                kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]
+            else
+                kindT[i] = 2; hxT[i], hyT[i] = Float64.(obs["half_extents"])
+            end
         end
-        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1)))
+        polyStartT[i + 1] = length(polyXT) + 1
+        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), opts.meshSizeObstacle, i - 1, touch[i]))
     end
     stepL = step === nothing ? 0.0 : step.length
     stepH = step === nothing ? 0.0 : step.height
     ptMk = zeros(Int32, nPts)
-    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, nObsT, stepL, stepH, ptMk)
+    point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
-    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, nObsT, stepL, stepH, edgeMk)
+    edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, edgeMk)
+    _check_body_corners2(pts2, edges, c2e, obstacleMeta, scale)
     worst = _max_ratio2(pts2, cells)
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = infoR.sweepsDone)
@@ -8175,6 +11099,12 @@ function _wall_distance_to!(w, pts::Matrix{Float64}, dim::Int, feet::Matrix{Floa
         closest_point_plane_kernel(n, dim, pts, w.axis, w.coord, w.lo, w.hi, feet, dist)
     elseif w.kind == :sphere
         closest_point_sphere_kernel(n, dim, pts, w.center, w.radius, feet, dist)
+    elseif w.kind == :polygon
+        closest_point_polygon_kernel(n, pts, length(w.px) - 1, w.px, w.py, feet, dist)
+    elseif w.kind == :cylinder
+        closest_point_cylinder_kernel(n, pts, w.center, w.axis, w.radius, w.coord, w.lo[1], w.lo[2], w.T, 1.0e-12 * maximum(abs, pts), feet, dist)
+    elseif w.kind == :ellipsoid
+        closest_point_ellipsoid_kernel(n, pts, w.center, w.half, feet, dist)
     else
         closest_point_box_kernel(n, dim, pts, w.center, w.half, feet, dist)
     end
@@ -8276,8 +11206,111 @@ function _layer_quality(pts3d::Matrix{Float64}, cells::Matrix{Int}, cellVol::Vec
     return q
 end
 
+# Stop when a boundary edge (2-D) or face (3-D) has no marker. It lies on no side of the box, no step
+# wall and no body, so the mesh has a gap or a fault there. A solver then has no boundary condition
+# for it.
+#
+# pts: the vertices of the mesh. facets: the vertices of each edge or face, one row each.
+# list: the numbers of the boundary rows that have no marker. what: "edge" or "face".
+function _check_boundary_marked(pts::Matrix{Float64}, facets::Matrix{Int}, list::Vector{Int}, what::String)
+    isempty(list) && return nothing
+    f = list[1]
+    n = size(facets, 2)
+    mid = [round(sum(pts[facets[f, k], d] for k in 1:n) / n, sigdigits = 6) for d in 1:size(facets, 2)]
+    error("$(length(list)) boundary $(what)s have no marker. They lie on no side of the box, no step wall and no body, so the mesh " *
+          "has a gap or a fault. The first one has its center at ($(join(mid, ", "))). This is a fault of the writer, so report " *
+          "it with the config file. A different mesh size can avoid it.")
+end
+
+# Stop when a face of a box or of a cylinder does not lie on the surface of its body. The mesh then
+# cuts off a corner, an edge or a rim. No other check finds this fault, because the mesh stays
+# closed. A sphere and an ellipsoid have no corner and no rim.
+#
+# The side of a cylinder is a band of flat facets. A vertex on it can lie inside the radius by the
+# sag of a facet. The sag follows the number of segments of the mesher, with 10 percent to spare.
+#
+# pts: the vertices of the mesh. faceVerts, faceMk: the boundary faces and their markers.
+# obstacles: the records of the bodies. box: the size of the box. hObs: the target size on the bodies.
+function _check_body_faces3(pts::Matrix{Float64}, faceVerts::Matrix{Int}, faceMk::Vector{Int32}, obstacles, box, hObs::Float64)
+    isempty(obstacles) && return nothing
+    tol = 1.0e-7 * max(box[1], box[2], box[3])
+    for (i, obs) in enumerate(obstacles)
+        obs.shape == "box" || obs.shape == "cylinder" || continue
+        cen = collect(Float64, obs.center)
+        half = collect(Float64, obs.half_extents)
+        # The faces of the body. A face with no marker inside the bounding box belongs to it too.
+        list = filter(1:length(faceMk)) do f
+            faceMk[f] == obs.marker && return true
+            faceMk[f] == 0 || return false
+            all(abs(pts[faceVerts[f, k], d] - cen[d]) <= half[d] + tol for k in 1:3, d in 1:3)
+        end
+        dev = zeros(length(list))
+        if obs.shape == "box"
+            box_face_deviation_3d_kernel(length(list), list, faceVerts, pts, cen[1], cen[2], cen[3], half[1], half[2], half[3], dev)
+        else
+            a3 = obs.axis
+            a1 = a3 == 1 ? 2 : 1
+            a2 = a3 == 3 ? 2 : 3
+            nSeg = max(8, ceil(Int, 2.0 * pi * obs.radius / hObs))
+            inner = obs.radius * (1.0 - 1.1 * (1.0 - cos(pi / nSeg)))
+            cylinder_face_deviation_3d_kernel(length(list), list, faceVerts, pts, cen[a1], cen[a2], cen[a3], a1, a2, a3,
+                                              obs.radius, obs.half_length, inner, dev)
+        end
+        nOff = count(>(tol), dev)
+        nOff == 0 && continue
+        f = list[argmax(dev)]
+        mid = [round(sum(pts[faceVerts[f, k], d] for k in 1:3) / 3, sigdigits = 6) for d in 1:3]
+        part = obs.shape == "box" ? "a corner or an edge of the box" : "a rim of the cylinder"
+        error("obstacle $(i - 1): the mesh cuts off $part. $nOff boundary faces of the body are not on its surface. " *
+              "One of them has its center at ($(mid[1]), $(mid[2]), $(mid[3])). This is a fault of the writer, so report it with the " *
+              "config file. A different 'mesh_size_obstacle' or layer thickness can avoid it.")
+    end
+    return nothing
+end
+
+# Stop when the mesh does not have a corner of a body on its boundary. The cells then cover a part
+# of the body, or they leave a part of the fluid out. No other check finds this fault, because the
+# mesh stays closed and each boundary edge keeps a marker. The bodies with corners are the
+# rectangle and the polygon shapes. A circle has no corner.
+#
+# pts: the vertices of the mesh. edges, c2e: the edge table.
+# obstacleMeta: the records of the bodies. scale: the size of the box, for the tolerance.
+function _check_body_corners2(pts::Matrix{Float64}, edges::Matrix{Int}, c2e, obstacleMeta, scale::Float64)
+    isempty(obstacleMeta) && return nothing
+    bnd = findall(==(1), _boundary_edge_flags(c2e, size(edges, 1)))
+    tol = 1.0e-7 * scale
+    for (i, obs) in enumerate(obstacleMeta)
+        if haskey(obs, :outline)
+            x = collect(Float64, obs.outline.x); y = collect(Float64, obs.outline.y)
+        elseif obs.shape == "rectangle"
+            cx, cy = obs.center; hx, hy = obs.half_extents
+            x = [cx - hx, cx + hx, cx + hx, cx - hx]
+            y = [cy - hy, cy - hy, cy + hy, cy + hy]
+        else
+            continue
+        end
+        # Only the boundary edges near the body can hold a corner of it.
+        xlo, xhi = extrema(x); ylo, yhi = extrema(y)
+        list = filter(bnd) do e
+            a, b = edges[e, 1], edges[e, 2]
+            max(pts[a, 1], pts[b, 1]) >= xlo - tol && min(pts[a, 1], pts[b, 1]) <= xhi + tol &&
+                max(pts[a, 2], pts[b, 2]) >= ylo - tol && min(pts[a, 2], pts[b, 2]) <= yhi + tol
+        end
+        n = length(x)
+        dist = fill(Inf, n)
+        isempty(list) || point_edge_distance_2d_kernel(n, x, y, length(list), list, edges, pts, dist)
+        k = argmax(dist)
+        dist[k] <= tol && continue
+        error("obstacle $(i - 1): the mesh does not have the corner ($(round(x[k], sigdigits = 8)), $(round(y[k], sigdigits = 8))) of the body " *
+              "on its boundary. $(count(>(tol), dist)) of its $n corners are not on the boundary. This is a fault of the writer, so report it " *
+              "with the config file. A different 'mesh_size_obstacle' or layer thickness can avoid it.")
+    end
+    return nothing
+end
+
 # Build one triangle mesh of a box with obstacles from a config.
 function _build_triangle(logBuf::IOBuffer, cfg::Dict)
+    _mark_half_ellipses2!(cfg["obstacles"], cfg["box_length"], cfg["step"])
     isempty(get(cfg, "boundary_layers", NamedTuple[])) || return _build_triangle_layers(logBuf, cfg)
     Lx, Ly = cfg["box_length"]
     per = cfg["periodic"]
@@ -8285,7 +11318,7 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     opts = cfg["mesh_options"]
     step = cfg["step"]
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : opts.meshSizeObstacle
-    _validate_obstacles2(logBuf, obstacles, cfg["box_length"], hObs, step)
+    touch = _validate_obstacles2(logBuf, obstacles, cfg["box_length"], hObs, step, per)
 
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
@@ -8294,31 +11327,47 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     obsHx = zeros(Float64, nObs)
     obsHy = zeros(Float64, nObs)
     obstacleMeta = NamedTuple[]
+    polyStart = ones(Int, nObs + 1)
+    polyX = Float64[]
+    polyY = Float64[]
     for (i, obs) in enumerate(obstacles)
-        c = Float64.(obs["center"])
-        obsCx[i] = c[1]
-        obsCy[i] = c[2]
-        if obs["shape"] == "circle"
-            obsKind[i] = 1
-            obsHx[i] = Float64(obs["radius"])
-            obsHy[i] = Float64(obs["radius"])
+        if obs["shape"] in _polygon_shapes_2d()
+            # A polygon body: the mesher gets the outline with each edge split into pieces of at most hObs.
+            px, py = _obstacle_outline2(obs, i - 1, hObs)
+            sx, sy = _presplit_polygon2(px, py, hObs)
+            seed = _polygon_interior_point2(px, py)
+            obsKind[i] = 3
+            obsCx[i], obsCy[i] = seed
+            append!(polyX, sx); append!(polyY, sy)
         else
-            obsKind[i] = 2
-            he = Float64.(obs["half_extents"])
-            obsHx[i] = he[1]
-            obsHy[i] = he[2]
+            c = Float64.(obs["center"])
+            obsCx[i] = c[1]
+            obsCy[i] = c[2]
+            if obs["shape"] == "circle"
+                obsKind[i] = 1
+                obsHx[i] = Float64(obs["radius"])
+                obsHy[i] = Float64(obs["radius"])
+            else
+                obsKind[i] = 2
+                he = Float64.(obs["half_extents"])
+                obsHx[i] = he[1]
+                obsHy[i] = he[2]
+            end
         end
-        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1)))
+        polyStart[i + 1] = length(polyX) + 1
+        push!(obstacleMeta, _obstacle_record2(obs, 10 + (i - 1), hObs, i - 1, touch[i]))
     end
 
     pts, cells, edges, c2e, ptMk, edgeMk, info = _triangulate_domain2(logBuf,
         Lx, Ly, per[1], per[2], obsKind, obsCx, obsCy, obsHx, obsHy,
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height,
+        polyStart, polyX, polyY, touch)
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
+    _check_body_corners2(pts, edges, c2e, obstacleMeta, max(Lx, Ly))
     return _builder_result(pts, cells, ptMk, edgeMk, edges, c2e, obstacleMeta,
                            cfg["box_length"], info, :given, (), step)
 end
@@ -9120,11 +12169,50 @@ function _layer_repair_orders(faceCols::Matrix{Int}, nums::Vector{Int}, colIds::
     return out, nChanged, true
 end
 
+# Give the marker to the vertices on the surface of a cylinder. A vertex that has a marker already keeps it.
+# A body on a face of the box has its rim on the face, and the rim keeps the marker of the face.
+function _mark_cylinder_points3!(ptMk::Vector{Int32}, pts::Matrix{Float64}, obs, marker::Int, tol::Float64)
+    cd = _cylinder_data3(obs, marker - 100)
+    c = Float64.(obs["center"])
+    for v in 1:size(pts, 1)
+        ptMk[v] == 0 || continue
+        rho2 = 0.0
+        for a in 1:3
+            a == cd.axis || (rho2 += (pts[v, a] - c[a])^2)
+        end
+        rho = sqrt(rho2)
+        aa = abs(pts[v, cd.axis] - c[cd.axis])
+        (rho <= cd.radius + tol && aa <= cd.halfLength + tol) || continue
+        (rho >= cd.radius - tol || aa >= cd.halfLength - tol) && (ptMk[v] = Int32(marker))
+    end
+    return nothing
+end
+
+# Give the marker to the vertices on the surface of an ellipsoid. A vertex that has a marker already keeps it.
+# The test uses the distance along the smallest semi-axis, so the tolerance is the one of the other bodies.
+function _mark_ellipsoid_points3!(ptMk::Vector{Int32}, pts::Matrix{Float64}, obs, marker::Int, tol::Float64)
+    c = Float64.(obs["center"])
+    r = Float64.(obs["radii"])
+    for v in 1:size(pts, 1)
+        ptMk[v] == 0 || continue
+        sq = 0.0
+        for a in 1:3
+            sq += ((pts[v, a] - c[a]) / r[a])^2
+        end
+        abs(sqrt(sq) - 1.0) * minimum(r) < tol && (ptMk[v] = Int32(marker))
+    end
+    return nothing
+end
+
 # Build one tetrahedral mesh of a box with boundary layers. The mesher
 # makes the reduced domain. The layers fill the space between its
 # boundary and the walls. See the comment at the top of the section on
 # boundary layers.
 function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
+    for (i, obs) in enumerate(cfg["obstacles"])
+        isempty(_wall_contacts3(obs, cfg["box_length"], cfg["step"])) || obs["shape"] in ("box", "sphere", "cylinder", "ellipsoid") ||
+            error("obstacle $(i - 1): boundary_layers do not work with a body on a wall yet")
+    end
     per = cfg["periodic"]
     obstacles = cfg["obstacles"]
     opts = cfg["mesh_options"]
@@ -9133,14 +12221,16 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
     walls0 = _layer_walls(cfg, recs, 3)
     red = _layer_reduced_domain(cfg, recs, walls0, 3)
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : red.hBody
+    touchR = zeros(Int, length(obstacles))
     try
-        _validate_obstacles3(logBuf, red.obstacles, red.box, hObs, red.step)
+        touchR = _validate_obstacles3(logBuf, red.obstacles, red.box, hObs, red.step, per)
     catch e
         e isa ErrorException || rethrow()
         error("boundary_layers: the reduced domain is not valid. " * e.msg)
     end
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
+    obsOffR = zeros(Float64, nObs)
     obsCx = zeros(Float64, nObs); obsCy = zeros(Float64, nObs); obsCz = zeros(Float64, nObs)
     obsHx = zeros(Float64, nObs); obsHy = zeros(Float64, nObs); obsHz = zeros(Float64, nObs)
     for (i, obs) in enumerate(red.obstacles)
@@ -9148,6 +12238,15 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         if obs["shape"] == "sphere"
             obsKind[i] = 1
             obsHx[i] = obs["radius"]; obsHy[i] = obs["radius"]; obsHz[i] = obs["radius"]
+            obsOffR[i] = Float64(get(obs, "wall_offset", 0.0))
+        elseif obs["shape"] == "cylinder"
+            cdR = _cylinder_data3(obs, i - 1)
+            obsKind[i] = 3
+            obsHx[i] = cdR.radius; obsHy[i] = cdR.halfLength; obsHz[i] = Float64(cdR.axis)
+        elseif obs["shape"] == "ellipsoid"
+            obsKind[i] = 4
+            obsHx[i], obsHy[i], obsHz[i] = Float64.(obs["radii"])
+            obsOffR[i] = Float64(get(obs, "wall_offset", 0.0))
         else
             obsKind[i] = 2
             obsHx[i], obsHy[i], obsHz[i] = obs["half_extents"]
@@ -9158,7 +12257,7 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR)
     nR = size(ptsR0, 1)
     ptsR = zeros(Float64, nR, 3)
     for a in 1:3
@@ -9325,15 +12424,26 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         cxT[i], cyT[i], czT[i] = c
         if obs["shape"] == "sphere"
             kindT[i] = 1; hxT[i] = Float64(obs["radius"]); hyT[i] = hxT[i]; hzT[i] = hxT[i]
+        elseif obs["shape"] == "cylinder"
+            cdT = _cylinder_data3(obs, i - 1)
+            kindT[i] = 3; hxT[i] = cdT.radius; hyT[i] = cdT.halfLength; hzT[i] = Float64(cdT.axis)
+        elseif obs["shape"] == "ellipsoid"
+            # The marker kernel has no ellipsoid. A negative size gives it no match. The vertices get their marker below.
+            kindT[i] = 4; hxT[i] = -1.0e30; hyT[i] = 0.0; hzT[i] = 0.0
         else
             kindT[i] = 2; hxT[i], hyT[i], hzT[i] = Float64.(obs["half_extents"])
         end
-        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1)))
+        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1), touchR[i]))
     end
     stepL = stepQ === nothing ? 0.0 : stepQ.length
     stepH = stepQ === nothing ? 0.0 : stepQ.height
     ptMk = zeros(Int32, nPts)
     point_markers_3d_domain_kernel(ptsAll, nPts, boxQ[1], boxQ[2], boxQ[3], tol, kindT, cxT, cyT, czT, hxT, hyT, hzT, nObs, stepL, stepH, ptMk)
+    # The kernel knows spheres and boxes only. A vertex on the surface of a cylinder gets its marker here.
+    for (i, obs) in enumerate(obstacles)
+        obs["shape"] == "cylinder" && _mark_cylinder_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
+        obs["shape"] == "ellipsoid" && _mark_ellipsoid_points3!(ptMk, ptsAll, obs, 100 + (i - 1), tol)
+    end
     info = (nVertices = nPts, nCells = nCells, nEdges = size(edges, 1), boxSize = boxQ, step = stepQ,
             sweepsDone = infoR.sweepsDone)
     layers = (kind = "boundary_layers", records = recs, walls = walls, cellLayer = cellLayer,
@@ -9350,7 +12460,7 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
     opts = cfg["mesh_options"]
     step = cfg["step"]
     hObs = (isempty(obstacles) && step === nothing) ? opts.meshSize : opts.meshSizeObstacle
-    _validate_obstacles3(logBuf, obstacles, L, hObs, step)
+    touch = _validate_obstacles3(logBuf, obstacles, L, hObs, step, per)
 
     nObs = length(obstacles)
     obsKind = zeros(Int, nObs)
@@ -9363,19 +12473,27 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
         if obs["shape"] == "sphere"
             obsKind[i] = 1
             obsHx[i] = Float64(obs["radius"]); obsHy[i] = obsHx[i]; obsHz[i] = obsHx[i]
+        elseif obs["shape"] == "cylinder"
+            cd = _cylinder_data3(obs, i - 1)
+            obsKind[i] = 3
+            obsHx[i] = cd.radius; obsHy[i] = cd.halfLength; obsHz[i] = Float64(cd.axis)
+        elseif obs["shape"] == "ellipsoid"
+            obsKind[i] = 4
+            ra = Float64.(obs["radii"])
+            obsHx[i] = ra[1]; obsHy[i] = ra[2]; obsHz[i] = ra[3]
         else
             obsKind[i] = 2
             he = Float64.(obs["half_extents"])
             obsHx[i] = he[1]; obsHy[i] = he[2]; obsHz[i] = he[3]
         end
-        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1)))
+        push!(obstacleMeta, _obstacle_record3(obs, 100 + (i - 1), touch[i]))
     end
 
     pts, cells, edges, c2e, ptMk, info = _triangulate_domain3(logBuf,
         L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch)
     _log(logBuf, "  tetra: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  dihedral angles: smallest $(round(info.minDihedralDeg, digits = 2)), largest $(round(info.maxDihedralDeg, digits = 2)) degrees")
     _log(logBuf, "  cells with a dihedral angle below $(info.goalDeg) degrees: $(info.nBelowStart) before the flips, $(info.nBelowGoal) at the end ($(info.flipsDone) flips)")
@@ -9533,6 +12651,9 @@ end
 # Move the midpoints in ptsF onto the curved obstacles. The rows nV + 1
 # and after hold the midpoints. Return the number of moved midpoints.
 function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int, dim::Int)
+    if dim == 3 && any(o -> o.shape in ("cylinder", "ellipsoid"), res.obstacles)
+        return _project_midpoints_bodies3!(ptsF, res, edges, nV, nE) + _project_rim_midpoints3!(ptsF, res, edges, nV, nE)
+    end
     table = _curved_obstacle_table(res, dim)
     size(table, 1) == 0 && return 0
     before = copy(ptsF)
@@ -9544,7 +12665,236 @@ function _project_midpoints!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV:
             break
         end
     end
+    dim == 3 && (moved += _project_rim_midpoints3!(ptsF, res, edges, nV, nE))
     return moved
+end
+
+# The weight of the projection of a midpoint at the distance s from a body. It is 1 up to the thickness s0
+# of the layers and falls smoothly to 0 over the width.
+function _projection_weight(s::Float64, s0::Float64, width::Float64)
+    t = min(1.0, max(0.0, (s - s0) / width))
+    return 1.0 - t * t * (3.0 - 2.0 * t)
+end
+
+# Move the midpoints in ptsF onto the bodies of a 3-D mesh with a cylinder or an ellipsoid. The rows nV + 1
+# and after hold the midpoints. Each midpoint follows the body that is nearest to it. An edge with both ends
+# on a box side stays. Return the number of moved midpoints. The rules for each shape are these.
+#   Sphere: the radius from the center becomes the mean radius of the two ends.
+#   Ellipsoid inside: the midpoint goes along the ray from the center. It gets the mean ellipsoidal radius of the ends.
+#   Ellipsoid outside: the midpoint goes along the normal of its nearest point on the ellipsoid.
+#     It gets the mean distance of the two ends. So the layers keep their columns.
+#   Cylinder: a midpoint beside the side goes along the radius from the axis.
+#     It gets the mean distance of the ends to the axis. An edge of the rim goes to the circle.
+#     The edge of a rim belongs to a cap and to the side. A cap is flat and stays.
+#     The layers of a cylinder move with it.
+# The weight is 1 up to the thickness of the layers and falls to 0 over the width of the body.
+function _project_midpoints_bodies3!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int)
+    obs = [o for o in res.obstacles if o.shape in ("sphere", "cylinder", "ellipsoid")]
+    isempty(obs) && return 0
+    hasLayers = hasproperty(res, :layers) && res.layers !== nothing
+    thick = [0.0 for _ in obs]
+    for (i, o) in enumerate(obs)
+        if hasLayers
+            for w in res.layers.walls
+                w.marker == o.marker && (thick[i] = w.T)
+            end
+        end
+    end
+    ptMk = res.ptMk
+    a = edges[:, 1]
+    b = edges[:, 2]
+    flat = [ptMk[a[e]] >= 1 && ptMk[b[e]] >= 1 && max(ptMk[a[e]], ptMk[b[e]]) < 100 for e in 1:nE]
+    mid = ptsF[nV + 1:nV + nE, :]
+    pa = ptsF[a, :]
+    pb = ptsF[b, :]
+    scale = maximum(abs, ptsF[1:nV, :])
+    tol = 1.0e-9 * scale
+    # The distance of each midpoint to each body. The nearest body owns the midpoint.
+    nO = length(obs)
+    sAll = zeros(Float64, nE, nO)
+    feetAll = [zeros(Float64, nE, 3) for _ in 1:nO]
+    for (i, o) in enumerate(obs)
+        c = Float64.(collect(o.center))
+        if o.shape == "sphere"
+            for e in 1:nE
+                sAll[e, i] = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3)) - o.radius
+            end
+        elseif o.shape == "ellipsoid"
+            r = Float64.(collect(o.half_extents))
+            closest_point_ellipsoid_kernel(nE, mid, c, r, feetAll[i], view(sAll, :, i))
+            for e in 1:nE
+                # A midpoint inside has the distance 0. Its signed distance is negative.
+                rho = sqrt(sum(((mid[e, k] - c[k]) / r[k])^2 for k in 1:3))
+                rho < 1.0 && (sAll[e, i] = (rho - 1.0) * minimum(r))
+            end
+        else
+            ax = o.axis
+            for e in 1:nE
+                rho = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3 if k != ax))
+                aa = abs(mid[e, ax] - c[ax])
+                sAll[e, i] = max(rho - o.radius, aa - o.half_length)
+            end
+        end
+    end
+    owner = [argmin(@view sAll[e, :]) for e in 1:nE]
+    # The edges of the rim of a cylinder: both ends on one cap, and the edge lies in a face of the side.
+    rimEdge = falses(nE)
+    if any(o -> o.shape == "cylinder", obs)
+        edgeIndex = Dict{Tuple{Int,Int},Int}()
+        for e in 1:nE
+            edgeIndex[(min(a[e], b[e]), max(a[e], b[e]))] = e
+        end
+        faceV, _ = _boundary_faces3(res.cells::Matrix{Int}, res.pts::Matrix{Float64})
+        pts0 = res.pts::Matrix{Float64}
+        for (i, o) in enumerate(obs)
+            o.shape == "cylinder" || continue
+            c = Float64.(collect(o.center))
+            ax = o.axis
+            onCap(v) = abs(abs(pts0[v, ax] - c[ax]) - o.half_length) < tol
+            for f in 1:size(faceV, 1)
+                v1, v2, v3 = faceV[f, 1], faceV[f, 2], faceV[f, 3]
+                (ptMk[v1] == o.marker && ptMk[v2] == o.marker && ptMk[v3] == o.marker) || continue
+                # A face of the cap has its 3 vertices on the plane of one cap. The other faces belong to the side.
+                (onCap(v1) && onCap(v2) && onCap(v3) && abs(pts0[v1, ax] - pts0[v2, ax]) < tol && abs(pts0[v1, ax] - pts0[v3, ax]) < tol) && continue
+                for (p, q) in ((v1, v2), (v1, v3), (v2, v3))
+                    onCap(p) && onCap(q) && abs(pts0[p, ax] - pts0[q, ax]) < tol || continue
+                    e = get(edgeIndex, (min(p, q), max(p, q)), 0)
+                    e > 0 && (rimEdge[e] = true)
+                end
+            end
+        end
+    end
+    moved = 0
+    newMid = copy(mid)
+    for (i, o) in enumerate(obs)
+        sel = [e for e in 1:nE if owner[e] == i && !flat[e]]
+        isempty(sel) && continue
+        c = Float64.(collect(o.center))
+        if o.shape == "sphere"
+            for e in sel
+                rm = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3))
+                rm > 0 || continue
+                target = 0.5 * (sqrt(sum((pa[e, k] - c[k])^2 for k in 1:3)) + sqrt(sum((pb[e, k] - c[k])^2 for k in 1:3)))
+                w = _projection_weight(sAll[e, i], thick[i], o.radius)
+                sc = 1.0 + w * (target / rm - 1.0)
+                newMid[e, :] = c .+ (mid[e, :] .- c) .* sc
+            end
+        elseif o.shape == "ellipsoid"
+            r = Float64.(collect(o.half_extents))
+            wid = minimum(r)
+            gauge(p) = sqrt(sum(((p[k] - c[k]) / r[k])^2 for k in 1:3))
+            dA = zeros(Float64, nE); dB = zeros(Float64, nE)
+            closest_point_ellipsoid_kernel(nE, pa, c, r, zeros(Float64, nE, 3), dA)
+            closest_point_ellipsoid_kernel(nE, pb, c, r, zeros(Float64, nE, 3), dB)
+            for e in sel
+                w = _projection_weight(sAll[e, i], thick[i], wid)
+                rho = gauge(mid[e, :])
+                if rho <= 1.0
+                    # Inside: along the ray from the center to the mean gauge of the ends.
+                    rho > 0 || continue
+                    target = 0.5 * (gauge(pa[e, :]) + gauge(pb[e, :]))
+                    sc = 1.0 + w * (target / rho - 1.0)
+                    newMid[e, :] = c .+ (mid[e, :] .- c) .* sc
+                else
+                    # Outside: along the normal from the nearest point of the ellipsoid.
+                    d = sAll[e, i]
+                    d > 0 || continue
+                    nrm = (mid[e, :] .- feetAll[i][e, :]) ./ d
+                    dt = 0.5 * (dA[e] + dB[e])
+                    newMid[e, :] = mid[e, :] .+ w .* ((feetAll[i][e, :] .+ dt .* nrm) .- mid[e, :])
+                end
+            end
+        else
+            ax = o.axis
+            for e in sel
+                rm = sqrt(sum((mid[e, k] - c[k])^2 for k in 1:3 if k != ax))
+                rm > 0 || continue
+                # A midpoint beside the side (below the plane of the caps) and the rim edges move. A midpoint on a cap
+                # stays. Above a cap only the midpoints outside the radius move.
+                dz = abs(mid[e, ax] - c[ax]) - o.half_length
+                (rimEdge[e] || dz < -tol || rm > o.radius) || continue
+                # A vertex on the wall counts as exactly on the cylinder. The mesher puts the vertices of a flat facet
+                # inside the true cylinder, and the projection must not keep that gap.
+                dA = ptMk[a[e]] == o.marker ? 0.0 : sqrt(sum((pa[e, k] - c[k])^2 for k in 1:3 if k != ax)) - o.radius
+                dB = ptMk[b[e]] == o.marker ? 0.0 : sqrt(sum((pb[e, k] - c[k])^2 for k in 1:3 if k != ax)) - o.radius
+                target = o.radius + 0.5 * (dA + dB)
+                # The distance to the cylinder, and a ramp that switches the move off near the axis.
+                sOut = sqrt(max(rm - o.radius, 0.0)^2 + max(dz, 0.0)^2)
+                ramp = min(1.0, max(0.0, (rm - 0.2 * o.radius) / (0.3 * o.radius)))
+                w = rimEdge[e] ? 1.0 : _projection_weight(sOut, thick[i], o.radius) * ramp * ramp * (3.0 - 2.0 * ramp)
+                sc = 1.0 + w * (target / rm - 1.0)
+                for k in 1:3
+                    k == ax || (newMid[e, k] = c[k] + (mid[e, k] - c[k]) * sc)
+                end
+            end
+        end
+    end
+    for e in 1:nE
+        if newMid[e, :] != mid[e, :]
+            moved += 1
+            ptsF[nV + e, :] = newMid[e, :]
+        end
+    end
+    return moved
+end
+
+# Move the midpoint of each edge of the rim of a round body that stands on a face, in 3-D. The face is a
+# side of the box, the step floor or the step face. The rim is the circle or the ellipse where the body meets it. Both ends of such an edge have the marker of the
+# side, so the other rules of the projection keep the edge straight. The side has a hole inside the rim.
+# So an edge on the side with both ends on the rim, or a little inside it, is an edge of the rim. The
+# midpoint moves onto the rim along the ray from the center of the rim. A vertex of level 0 that lies
+# inside the rim stays there. The rows nV + 1 and after of ptsF hold the midpoints. Return the number of
+# moved midpoints.
+function _project_rim_midpoints3!(ptsF::Matrix{Float64}, res, edges::Matrix{Int}, nV::Int, nE::Int)
+    tol = 1.0e-9 * maximum(abs, view(ptsF, 1:nV, :))
+    moved = 0
+    for o in res.obstacles
+        (o.shape in ("sphere", "cylinder", "ellipsoid") && hasproperty(o, :wall)) || continue
+        c = Float64.(collect(o.center))
+        r = o.shape == "ellipsoid" ? Float64.(collect(o.half_extents)) : fill(Float64(o.radius), 3)
+        d = _face_axis(o.wall)
+        coord = _face_coord(o.wall, res.boxSize, res.step)
+        k1 = d == 1 ? 2 : 1
+        k2 = d == 3 ? 2 : 3
+        # The radius of a point relative to the rim. It is 1 on the rim.
+        gauge(i) = sqrt(((ptsF[i, k1] - c[k1]) / r[k1])^2 + ((ptsF[i, k2] - c[k2]) / r[k2])^2)
+        for e in 1:nE
+            a = edges[e, 1]
+            b = edges[e, 2]
+            (abs(ptsF[a, d] - coord) < tol && abs(ptsF[b, d] - coord) < tol) || continue
+            ga = gauge(a)
+            gb = gauge(b)
+            (0.7 <= ga <= 1.0 + 1.0e-8 && 0.7 <= gb <= 1.0 + 1.0e-8) || continue
+            gm = gauge(nV + e)
+            gm > 0 || continue
+            ptsF[nV + e, k1] = c[k1] + (ptsF[nV + e, k1] - c[k1]) / gm
+            ptsF[nV + e, k2] = c[k2] + (ptsF[nV + e, k2] - c[k2]) / gm
+            moved += 1
+        end
+    end
+    return moved
+end
+
+# Pull the projected midpoints of the flipped fine cells back toward their straight places. A sliver cell on
+# a curved wall can flip when its midpoints move by more than its thickness. Each round halves the move of
+# every midpoint of a flipped cell. The vertices of the coarse mesh never move. The rounds stop when no cell is
+# flipped or after 8 rounds. The arrays ptsF and meas are updated. Return the number of rounds that were needed.
+function _damp_flipped_children3!(ptsF::Matrix{Float64}, ptsStraight::Matrix{Float64}, cellsF::Matrix{Int}, nV::Int,
+                                  meas::Vector{Float64}, measStraight::Vector{Float64})
+    nChild = length(meas)
+    for round in 1:8
+        flipped = Int[c for c in 1:nChild if meas[c] * measStraight[c] <= 0.0]
+        isempty(flipped) && return round - 1
+        for c in flipped, k in 1:4
+            v = cellsF[c, k]
+            v > nV || continue
+            for d in 1:3
+                ptsF[v, d] = 0.5 * (ptsF[v, d] + ptsStraight[v, d])
+            end
+        end
+        signed_measure_3d_kernel(cellsF, ptsF, nChild, meas)
+    end
+    return 8
 end
 
 # Stop when a projected child has changed its orientation. The caller
@@ -9659,7 +13009,7 @@ end
 # marker of the obstacle. A face on a box side has the number of the
 # side, and the lowest number wins. The function returns 0 when no rule
 # applies.
-function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing)
+function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing, wallBodies = ())
     ma = Int(ptMk[a])
     if ma >= 100 && ma == ptMk[b] && ma == ptMk[c]
         return ma
@@ -9686,7 +13036,43 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
         onFloor && return floorMk
         onFace && return faceMk
     end
+    # A face of a body on a wall. Its vertices on the wall have the marker of the box side, so the
+    # test uses the faces of the body. The box sides above have priority.
+    for wb in wallBodies
+        if wb.round
+            # A boundary face that is not on a box side and lies in the box of a round body is on the body.
+            inBox = true
+            for v in (a, b, c), e in 1:3
+                inBox = inBox && pts[v, e] >= wb.lo[e] - tol && pts[v, e] <= wb.hi[e] + tol
+            end
+            inBox && return wb.marker
+            continue
+        end
+        for d in 1:3, plane in (wb.lo[d], wb.hi[d])
+            onPlane = true
+            for v in (a, b, c)
+                onPlane = onPlane && abs(pts[v, d] - plane) < tol
+                for e in 1:3
+                    onPlane = onPlane && pts[v, e] >= wb.lo[e] - tol && pts[v, e] <= wb.hi[e] + tol
+                end
+            end
+            onPlane && return wb.marker
+        end
+    end
     return 0
+end
+
+# Return the boxes of the bodies on a wall, with their markers. The list is empty for a mesh with no such body.
+function _wall_bodies3(obstacles)
+    out = NamedTuple[]
+    for obs in obstacles
+        hasproperty(obs, :wall) || continue
+        # A face of a round body has vertices on the rim, so the test uses the box that holds the body.
+        half = hasproperty(obs, :half_extents) ? collect(obs.half_extents) : fill(Float64(obs.radius), 3)
+        push!(out, (lo = collect(obs.center) .- half, hi = collect(obs.center) .+ half, marker = obs.marker,
+                    round = obs.shape != "box"))
+    end
+    return out
 end
 
 # Find the boundary faces of a mesh of tetrahedra. A boundary face belongs
@@ -9699,6 +13085,11 @@ end
 # in one integer. A face goes into the bucket of its lowest vertex. The
 # function sorts each bucket. A face is a boundary face when its key occurs
 # once in its bucket. The vertex numbers must be less than 2^31.
+#
+# The function stops when a face belongs to more than two cells. The sorted
+# buckets show this: the key of such a face is there three times or more.
+# It also stops when the two cells of a face lie on the same side of it. Each
+# of the two cells adds its side to the place of the face, and the sum must be 0.
 function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
     nC = size(cells, 1)
     nV = nC == 0 ? 0 : maximum(cells)
@@ -9727,12 +13118,23 @@ function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
             slot[lo] += 1
         end
     end
+    nShared = 0
+    shared = Int[]      # The vertices of the first face with more than two cells.
     for v in 1:nV
         first = start[v]; last = start[v + 1] - 1
         first < last && sort!(view(skeys, first:last))
+        for i in first:last - 2
+            # Count each face once, at the first of its keys.
+            if skeys[i] == skeys[i + 2] && (i == first || skeys[i - 1] != skeys[i])
+                nShared += 1
+                nShared == 1 && (shared = [v, skeys[i] >> 32, skeys[i] & 0xffffffff])
+            end
+        end
     end
+    nShared == 0 || _stop_shared_facets(pts, shared, nShared, "face")
     boundCell = Int[]
     boundLocal = Int[]
+    sides = zeros(Int8, 4 * nC)     # The sum of the sides of the two cells of a face.
     for c in 1:nC, f in 1:4
         fv = _face3(f)
         a = cells[c, fv[1]]; b = cells[c, fv[2]]; d = cells[c, fv[3]]
@@ -9753,7 +13155,16 @@ function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
         if i0 + 1 == start[lo + 1] || skeys[i0 + 1] != key
             push!(boundCell, c)
             push!(boundLocal, f)
+        else
+            # Both cells take the vertices in the order lo, mid, hi, so they use the same plane.
+            sides[i0] += _face_side(pts, lo, mid, hi, cells[c, f])
         end
+    end
+    nFold = count(!=(0), sides)
+    if nFold > 0
+        i = findfirst(!=(0), sides)
+        v = searchsortedlast(start, i)      # The bucket that holds the place i.
+        _stop_folded_facets(pts, [v, skeys[i] >> 32, skeys[i] & 0xffffffff], nFold, "face")
     end
     nB = length(boundCell)
     faceVerts = Matrix{Int}(undef, nB, 3)
@@ -9778,12 +13189,12 @@ end
 
 # Return the marker of each boundary face, and the number of faces that
 # have no marker. The rule is the rule of _boundary_face_marker3.
-function _boundary_face_markers3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, faceVerts::Matrix{Int}, step = nothing)
+function _boundary_face_markers3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, faceVerts::Matrix{Int}, step = nothing, wallBodies = ())
     nB = size(faceVerts, 1)
     faceMk = zeros(Int32, nB)
     nNone = 0
     for i in 1:nB
-        mk = _boundary_face_marker3(pts, ptMk, box, faceVerts[i, 1], faceVerts[i, 2], faceVerts[i, 3], step)
+        mk = _boundary_face_marker3(pts, ptMk, box, faceVerts[i, 1], faceVerts[i, 2], faceVerts[i, 3], step, wallBodies)
         faceMk[i] = Int32(mk)
         mk == 0 && (nNone += 1)
     end
@@ -9837,6 +13248,7 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     if project
         measStraight = zeros(Float64, 8 * nC)
         signed_measure_3d_kernel(cellsF, ptsStraight, 8 * nC, measStraight)
+        _damp_flipped_children3!(ptsF, ptsStraight, cellsF, nV, meas, measStraight)
         _check_projected_children(meas, measStraight, 3)
     end
     fix_orientation_kernel(meas, 8 * nC, 4, cellsF)
@@ -9852,10 +13264,11 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     ptMkF[1:nV] = ptMk
     nNoMarker = 0
     firstBad = zeros(Float64, 3, 3)
+    wallBodies = _wall_bodies3(res.obstacles)
     for c in 1:nC, f in 1:4
         nbr[c, f] == 0 || continue
         fv = _face3(f)
-        mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step)
+        mk = _boundary_face_marker3(pts, ptMk, res.boxSize, cells[c, fv[1]], cells[c, fv[2]], cells[c, fv[3]], res.step, wallBodies)
         if mk == 0
             nNoMarker += 1
             nNoMarker == 1 && (firstBad = [pts[cells[c, fv[r]], d] for r in 1:3, d in 1:3])
@@ -9885,9 +13298,16 @@ function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64
     exact = 0.0
     for obs in obstacles
         if obs.shape == "circle"
-            exact += pi * obs.radius^2
+            # A circle on a wall is a half disk.
+            exact += (hasproperty(obs, :wall) ? 0.5 : 1.0) * pi * obs.radius^2
+        elseif obs.shape in _polygon_shapes_2d()
+            exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))
         elseif obs.shape == "sphere"
             exact += 4.0 / 3.0 * pi * obs.radius^3
+        elseif obs.shape == "cylinder"
+            exact += pi * obs.radius^2 * 2.0 * obs.half_length
+        elseif obs.shape == "ellipsoid"
+            exact += 4.0 / 3.0 * pi * prod(obs.half_extents)
         else
             exact += 2.0^dim * prod(obs.half_extents)
         end
@@ -10703,6 +14123,18 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                 else
                     attrs(og)["half_extents"] = collect(obs.half_extents)
                 end
+                if obs.shape == "cylinder"
+                    attrs(og)["axis"] = obs.axis
+                    attrs(og)["cylinder_radius"] = obs.radius
+                    attrs(og)["half_length"] = obs.half_length
+                end
+                # The box side that a 2-D body touches. Only a body on a wall has this attribute.
+                haskey(obs, :wall) && (attrs(og)["wall"] = obs.wall)
+                if haskey(obs, :outline)
+                    attrs(og)["points_x"] = collect(Float64, obs.outline.x)
+                    attrs(og)["points_y"] = collect(Float64, obs.outline.y)
+                    attrs(og)["curve_error"] = obs.curve_error
+                end
             end
         end
     end
@@ -10975,11 +14407,23 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
     if dim == 3
         _log(logBuf, "Finding the boundary faces …")
         faceVerts, faceCell = _boundary_faces3(cells, pts3d)
-        faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step)
-        nNoMarker > 0 && _log(logBuf, "  [warn] $nNoMarker boundary faces have no marker")
+        faceMk, _ = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step, _wall_bodies3(res.obstacles))
+        # Level 0 holds every corner and rim. A finer level keeps its vertices.
+        if mt == "tetra" && (hier === nothing || hier.level == 0)
+            _check_body_faces3(pts3d, faceVerts, faceMk, res.obstacles, res.boxSize, Float64(cfg["mesh_options"].meshSizeObstacle))
+        end
+        # After the check of the bodies, which says more about a cut body.
+        _check_boundary_marked(pts3d, faceVerts, findall(==(0), faceMk), "face")
         _log(logBuf, "  $(length(faceCell)) boundary faces")
         faceVertsOut = faceVerts .- 1
         faceCellOut = faceCell .- 1
+    else
+        _check_edge_share(pts3d, edges, c2e)
+        _check_edge_sides(pts3d, cells, edges, c2e)
+    end
+    if dim == 2 && edgeMk !== nothing
+        isBnd = _boundary_edge_flags(c2e, size(edges, 1))
+        _check_boundary_marked(pts3d, edges, filter(e -> isBnd[e] == 1 && edgeMk[e] == 0, 1:size(edges, 1)), "edge")
     end
     _log(logBuf, "Pairing the edges and the faces of the periodic sides …")
     edgePairs, facePairs = _periodic_edge_face_pairs(logBuf, nPts, edgesOut, faceVertsOut, perPairs)
