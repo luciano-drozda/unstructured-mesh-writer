@@ -4942,12 +4942,34 @@ function _obstacle_outline2(obs, idx::Int, hObs::Float64)
             a, b = Float64.(r)
             ang = deg2rad(Float64(get(obs, "angle", 0.0)))
             perim = pi * (3.0 * (a + b) - sqrt((3.0 * a + b) * (a + 3.0 * b)))
-            n = max(16, ceil(Int, perim / hObs))
-            for i in 0:n - 1
-                th = 2.0 * pi * i / n
-                u = a * cos(th); w = b * sin(th)
-                push!(px, cx + cos(ang) * u - sin(ang) * w)
-                push!(py, cy + sin(ang) * u + cos(ang) * w)
+            cut = get(obs, "_wall_cut", nothing)
+            if cut === nothing
+                n = max(16, ceil(Int, perim / hObs))
+                for i in 0:n - 1
+                    th = 2.0 * pi * i / n
+                    u = a * cos(th); w = b * sin(th)
+                    push!(px, cx + cos(ang) * u - sin(ang) * w)
+                    push!(py, cy + sin(ang) * u + cos(ang) * w)
+                end
+            else
+                # A half ellipse on a wall (see _mark_half_ellipses2!). The height above the wall is
+                # A cos(th) + B sin(th). The half with a height of 0 or more stays. Its chord is the footprint.
+                axisW, sgn, coordW = cut
+                A = sgn * a * (axisW == 1 ? cos(ang) : sin(ang))
+                B = sgn * b * (axisW == 1 ? -sin(ang) : cos(ang))
+                th0 = atan(B, A) - 0.5 * pi
+                n = max(8, ceil(Int, 0.5 * perim / hObs))
+                for i in 0:n
+                    th = th0 + pi * i / n
+                    u = a * cos(th); w = b * sin(th)
+                    x = cx + cos(ang) * u - sin(ang) * w
+                    y = cy + sin(ang) * u + cos(ang) * w
+                    # The two ends lie exactly on the wall.
+                    if i == 0 || i == n
+                        axisW == 1 ? (x = coordW) : (y = coordW)
+                    end
+                    push!(px, x); push!(py, y)
+                end
             end
         end
     end
@@ -5123,6 +5145,36 @@ function _wall_coord2(side::Int, Lx::Float64, Ly::Float64, sL::Float64, sH::Floa
 end
 _wall_name2(side::Int) = side == 5 ? "the step floor (5)" : side == 6 ? "the step face (6)" : "the box side $side"
 
+
+# An ellipse with its center on a wall is a half ellipse. Give its record the hidden key _wall_cut,
+# so that every later outline of the body is the half that lies in the domain. The key holds the
+# axis normal to the wall, the direction of the domain (+1 or -1) and the coordinate of the wall.
+# A record with other faults is left as it is. The check of the bodies reports them.
+function _mark_half_ellipses2!(obstacles, box::Tuple, step = nothing)
+    tol = 1.0e-9 * max(box[1], box[2])
+    sL = step === nothing ? 0.0 : Float64(step.length)
+    sH = step === nothing ? 0.0 : Float64(step.height)
+    for (i, obs) in enumerate(obstacles)
+        delete!(obs, "_wall_cut")
+        get(obs, "shape", nothing) == "ellipse" || continue
+        c = get(obs, "center", nothing)
+        (c isa AbstractVector && length(c) == 2 && all(v -> v isa Real, c)) || continue
+        sides = Int[]
+        for side in 1:(step === nothing ? 4 : 6)
+            d = _wall_axis2(side)
+            abs(c[d] - _wall_coord2(side, box[1], box[2], sL, sH)) <= tol || continue
+            # The floor and the face of the step end at the edge of the step.
+            side == 5 && !(c[1] < sL) && continue
+            side == 6 && !(c[2] < sH) && continue
+            push!(sides, side)
+        end
+        length(sides) > 1 && error("obstacle $(i - 1): touches more than one side of the box (sides $(join(sides, ", "))). A body may touch one side only")
+        isempty(sides) && continue
+        side = sides[1]
+        obs["_wall_cut"] = (_wall_axis2(side), _wall_low2(side) ? 1.0 : -1.0, _wall_coord2(side, box[1], box[2], sL, sH))
+    end
+    return nothing
+end
 
 # Check the bodies of a 2-D mesh. Return a Vector with the box side that each body touches (0 for
 # none). per tells which box directions are periodic.
@@ -9858,7 +9910,8 @@ end
 # at the exact wall coordinate. The result is an open chain. The function stops with an error when the
 # outline does not cross the wall in 2 points.
 function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vector{Float64}, oy::Vector{Float64}, T::Float64,
-                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0, sL::Float64 = 0.0, sH::Float64 = 0.0)
+                             side::Int, Lx::Float64, Ly::Float64, idx::Int, tW::Float64 = 0.0, sL::Float64 = 0.0, sH::Float64 = 0.0,
+                             curved::Bool = false)
     n = length(px)
     tol = 1.0e-9 * max(Lx, Ly)
     # The height above the wall, in the domain.
@@ -9901,15 +9954,38 @@ function _clip_outline_wall2(px::Vector{Float64}, py::Vector{Float64}, ox::Vecto
             cx[q], cy[q] = aW == 1 ? (wc + sgn * tW, cy[q]) : (cx[q], wc + sgn * tW)
             # The end must lie on a straight offset edge, at the distance T from the body. Else the layers of the side
             # and of the body overlap near a corner of the body, and the reduced domain would leave a gap.
-            dEnd = Inf
-            for k in eachindex(ox)
-                k2 = k == length(ox) ? 1 : k + 1
-                ex = ox[k2] - ox[k]; ey = oy[k2] - oy[k]
-                tt = max(0.0, min(1.0, ((cx[q] - ox[k]) * ex + (cy[q] - oy[k]) * ey) / (ex * ex + ey * ey)))
-                dEnd = min(dEnd, hypot(cx[q] - ox[k] - tt * ex, cy[q] - oy[k] - tt * ey))
+            function distBody(x, y)
+                d = Inf
+                for k in eachindex(ox)
+                    k2 = k == length(ox) ? 1 : k + 1
+                    ex = ox[k2] - ox[k]; ey = oy[k2] - oy[k]
+                    tt = max(0.0, min(1.0, ((x - ox[k]) * ex + (y - oy[k]) * ey) / (ex * ex + ey * ey)))
+                    d = min(d, hypot(x - ox[k] - tt * ex, y - oy[k] - tt * ey))
+                end
+                return d
             end
-            abs(dEnd - T) <= 1.0e-6 * T ||
-                error("obstacle $idx: the layers of the box side $side and of the body overlap near a corner of the body. The thickness $(round(T, sigdigits = 4)) is too large for the height of the body. Use thinner layers or a bigger body.")
+            dEnd = distBody(cx[q], cy[q])
+            overlapText = "obstacle $idx: the layers of the box side $side and of the body overlap near a corner of the body. The thickness $(round(T, sigdigits = 4)) is too large for the height of the body. Use thinner layers or a bigger body."
+            if curved
+                # The offset of a curved outline has short chords and mitre points, so the end can be up to
+                # 1 percent off the distance T. A half ellipse must be taller than T. The end then moves along
+                # the reduced side to the exact distance, or the column of the end would miss the body.
+                (abs(dEnd - T) <= 0.01 * T && maximum(hOf(ox[k], oy[k]) for k in eachindex(ox)) > T) || error(overlapText)
+                # The direction along the side that leads away from the middle of the footprint.
+                uOf = aW == 1 ? oy : ox
+                foot = [uOf[k] for k in eachindex(ox) if abs(hOf(ox[k], oy[k])) <= tol]
+                uAway = sign((aW == 1 ? cy[q] : cx[q]) - 0.5 * (minimum(foot) + maximum(foot)))
+                at(s) = aW == 1 ? (cx[q], cy[q] + uAway * s) : (cx[q] + uAway * s, cy[q])
+                lo = -0.5 * T; hi = 0.5 * T
+                (distBody(at(lo)...) <= T <= distBody(at(hi)...)) || error(overlapText)
+                for _ in 1:80
+                    mid = 0.5 * (lo + hi)
+                    distBody(at(mid)...) < T ? (lo = mid) : (hi = mid)
+                end
+                cx[q], cy[q] = at(0.5 * (lo + hi))
+            else
+                abs(dEnd - T) <= 1.0e-6 * T || error(overlapText)
+            end
             continue
         end
         cx[q], cy[q] = _wall_snap2(side, cx[q], cy[q], Lx, Ly, sL, sH)
@@ -10135,14 +10211,14 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                           obs["center"][d] + (obs["shape"] == "circle" ? Float64(obs["radius"]) : Float64(obs["half_extents"][d]))
                     top < (d == 1 ? sL2 : sH2) || error("obstacle $(i - 1): the body is too close to the edge of the step, or reaches past it. It must stay on one face")
                 end
-                tW > 0 && !(obs["shape"] in ("rectangle", "circle", "polygon")) &&
-                    error("obstacle $(i - 1): $wname has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle or a polygon can do this yet.")
-                tW > 0 && obs["shape"] in ("circle", "polygon") && tObs[i] == 0 &&
-                    error("obstacle $(i - 1): $wname has layers, so the $(obs["shape"] == "circle" ? "half disk" : "polygon") on it needs layers of the same thickness. Put both in one record.")
+                tW > 0 && !(obs["shape"] in ("rectangle", "circle", "polygon", "ellipse")) &&
+                    error("obstacle $(i - 1): $wname has layers and a $(obs["shape"]) body stands on it. Only a rectangle, a circle, a polygon or an ellipse can do this yet.")
+                tW > 0 && obs["shape"] in ("circle", "polygon", "ellipse") && tObs[i] == 0 &&
+                    error("obstacle $(i - 1): $wname has layers, so the $(obs["shape"] == "circle" ? "half disk" : obs["shape"] == "ellipse" ? "half ellipse" : "polygon") on it needs layers of the same thickness. Put both in one record.")
                 tW > 0 && tObs[i] > 0 && abs(tObs[i] - tW) > 1.0e-9 * tW &&
                     error("obstacle $(i - 1): the layers of the body and of $wname need the same thickness. Put both in one record.")
                 tObs[i] > 0 && !(obs["shape"] in ("circle", "rectangle")) && !(obs["shape"] in _polygon_shapes_2d()) &&
-                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle, a rectangle or a polygon.")
+                    error("obstacle $(i - 1): layers on a $(obs["shape"]) body on a wall are not possible yet. Use a circle, a rectangle, a polygon or an ellipse.")
             end
         end
         if obs["shape"] in _polygon_shapes_2d()
@@ -10153,7 +10229,7 @@ function _layer_reduced_domain(cfg::Dict, recs, walls, dim::Int)
                 px, py = _offset_outline2(px, py, tObs[i], opts.meshSizeObstacle, i - 1)
                 sidesP = dim == 2 ? _wall_contacts2(obs, i - 1, opts.meshSizeObstacle, Tuple(L), step) : Int[]
                 if !isempty(sidesP)
-                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, sideT2(sidesP[1]), sL2, sH2)
+                    (px, py) = _clip_outline_wall2(px, py, trueX, trueY, tObs[i], sidesP[1], L[1], L[2], i - 1, sideT2(sidesP[1]), sL2, sH2, haskey(obs, "_wall_cut"))
                 end
             end
             push!(obsR, Dict{String,Any}("shape" => "polygon", "points" => [[px[k] - lowT[1], py[k] - lowT[2]] for k in eachindex(px)]))
@@ -10588,6 +10664,64 @@ function _layer_number_columns(ptsR::Matrix{Float64}, topV::Vector{Int}, feet::M
     return ptsAll, colIds
 end
 
+# A polygon body on a side with layers. A column next to the side must not jump past a corner of
+# the body, or the layer cells would cut the corner off. This happens when the first edges above the
+# side are shorter than the layers are thick. Walk from each end of the body along its columns.
+# Move a foot back to the first corner that it jumped past. topFeet changes in place.
+#
+# topFeet: the foot of each column. topMask: the walls of each column. walls: the wall table.
+# nbr: for each column, the columns that share an edge of the reduced boundary with it.
+function _snap_feet_to_corners2!(topFeet::Matrix{Float64}, topMask, walls, nbr::Vector{Vector{Int}})
+    for (j, w) in enumerate(walls)
+        w.kind == :polygon || continue
+        n = length(w.px) - 1
+        # The position of a point along the closed outline, from 0 to n. Vertex i has the position i - 1.
+        function position(x, y)
+            best = 0.0; dBest = Inf
+            for i in 1:n
+                ex = w.px[i + 1] - w.px[i]; ey = w.py[i + 1] - w.py[i]
+                t = max(0.0, min(1.0, ((x - w.px[i]) * ex + (y - w.py[i]) * ey) / (ex * ex + ey * ey)))
+                d = hypot(x - w.px[i] - t * ex, y - w.py[i] - t * ey)
+                d < dBest && (dBest = d; best = i - 1 + t)
+            end
+            return best
+        end
+        for e0 in axes(topFeet, 1)
+            topMask[e0, j] || continue
+            plane = findfirst(k -> walls[k].kind == :plane && topMask[e0, k], eachindex(walls))
+            plane === nothing && continue
+            aN = walls[plane].axis
+            onSide(i) = abs((aN == 1 ? w.px[i] : w.py[i]) - walls[plane].coord) <= 1.0e-9 * maximum(abs, w.px)
+            s0 = position(topFeet[e0, 1], topFeet[e0, 2])
+            i0 = mod(round(Int, s0), n) + 1
+            abs(s0 - round(s0)) < 1.0e-6 && onSide(i0) || continue
+            # The direction along the outline that leaves the side.
+            dir = onSide(mod1(i0 + 1, n)) ? -1 : 1
+            reached = 0.0
+            prev = 0
+            c = e0
+            while true
+                next = [k for k in nbr[c] if k != prev && topMask[k, j]]
+                isempty(next) && break
+                prev = c
+                c = next[1]
+                any(k -> walls[k].kind == :plane && topMask[c, k], eachindex(walls)) && break
+                r = mod(dir * (position(topFeet[c, 1], topFeet[c, 2]) - (i0 - 1)), Float64(n))
+                r > n - 1.0e-6 && (r = 0.0)
+                corner = floor(Int, reached + 1.0e-6) + 1
+                if r > corner + 1.0e-6
+                    i = mod1(i0 + dir * corner, n)
+                    topFeet[c, 1] = w.px[i]; topFeet[c, 2] = w.py[i]
+                    reached = Float64(corner)
+                elseif r > 1.0e-6
+                    break
+                end
+            end
+        end
+    end
+    return nothing
+end
+
 # Build one triangle mesh of a box with boundary layers. The mesher makes
 # the reduced domain. The layers fill the space between its boundary and
 # the walls. See the comment at the top of the section on boundary layers.
@@ -10665,6 +10799,15 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     topIndex = zeros(Int, nR)
     for (j, v) in enumerate(topV)
         topIndex[v] = j
+    end
+    if any(w -> w.kind == :polygon, walls)
+        nbr = [Int[] for _ in eachindex(topV)]
+        for e in bndEdges
+            ju, jw = topIndex[edgesR[e, 1]], topIndex[edgesR[e, 2]]
+            (ju > 0 && jw > 0) || continue
+            push!(nbr[ju], jw); push!(nbr[jw], ju)
+        end
+        _snap_feet_to_corners2!(topFeet, topMask, walls, nbr)
     end
     ptsAll, colIds = _layer_number_columns(ptsR, topV, topFeet, recOf, recs, 2, scale)
 
@@ -10885,6 +11028,7 @@ end
 
 # Build one triangle mesh of a box with obstacles from a config.
 function _build_triangle(logBuf::IOBuffer, cfg::Dict)
+    _mark_half_ellipses2!(cfg["obstacles"], cfg["box_length"], cfg["step"])
     isempty(get(cfg, "boundary_layers", NamedTuple[])) || return _build_triangle_layers(logBuf, cfg)
     Lx, Ly = cfg["box_length"]
     per = cfg["periodic"]

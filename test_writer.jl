@@ -4836,6 +4836,105 @@ let
     check("wall: the contact finder gives nothing for a body inside the box", isempty(W._wall_contacts2(Dict("shape" => "circle", "center" => [2.0, 1.0], "radius" => 0.5), 0, 0.1, (6.0, 3.0))))
 end
 
+println("Half ellipses on a wall (2-D)")
+let
+    ellDir = joinpath(dir, "half_ellipses")
+    mkpath(ellDir)
+    stepY = "step:\n  length: 2.0\n  height: 1.0\n"
+    ell(x, y, a, b; ang = 0) = "  - shape: ellipse\n    center: [$x, $y]\n    radii: [$a, $b]\n    angle: $ang\n"
+    poly(p) = "  - shape: polygon\n    points: $p\n"
+    bl(w...; fh = 0.01, n = 5) = "boundary_layers:\n  - walls: [$(join(w, ", "))]\n    first_height: $fh\n    growth: 1.3\n    layers: $n\n"
+    yamlText(body, extra, ho, per) = "mesh_type: triangle\nbox_length: [6.0, 3.0]\nperiodic: $per\n" * extra * "obstacles:\n" * body *
+                                     "mesh_options:\n  mesh_size: 0.3\n  mesh_size_obstacle: $ho\n"
+    # Run a config. Return the area, the number of the wall, and whether the boundary is one closed set of marked edges.
+    function runEll(name, body; extra = "", ho = 0.1)
+        yf = joinpath(ellDir, name * ".yaml")
+        write(yf, yamlText(body, extra, ho, "[false, false]"))
+        redirect_stdout(devnull) do
+            genmain(yf)
+        end
+        return HDF5.h5open(joinpath(ellDir, name * ".h5"), "r") do f
+            cells = HDF5.read(f["cell_to_vertex"]) .+ 1
+            em = HDF5.read(f["boundary/edge_markers"])
+            vol = HDF5.read(f["cell_vol"])
+            cnt = Dict{Tuple{Int,Int},Int}()
+            for c in 1:size(cells, 2), (i, j) in ((1, 2), (2, 3), (3, 1))
+                k = minmax(cells[i, c], cells[j, c])
+                cnt[k] = get(cnt, k, 0) + 1
+            end
+            bnd = [k for (k, v) in cnt if v == 1]
+            deg = Dict{Int,Int}()
+            for (a, b) in bnd
+                deg[a] = get(deg, a, 0) + 1
+                deg[b] = get(deg, b, 0) + 1
+            end
+            at = HDF5.attributes(f["obstacles/obstacle_0"])
+            (area = sum(vol), ok = minimum(vol) > 0 && all(==(2), values(deg)) && count(!=(0), em) == length(bnd),
+             wall = haskey(at, "wall") ? HDF5.read(at["wall"]) : 0, curveError = haskey(at, "curve_error") ? HDF5.read(at["curve_error"]) : -1.0)
+        end
+    end
+    half(a, b) = 0.5pi * a * b
+    plain = (("floor", ell(2.0, 0.0, 0.8, 0.4), "", 18.0 - half(0.8, 0.4), 1),
+             ("top", ell(3.0, 3.0, 0.8, 0.4), "", 18.0 - half(0.8, 0.4), 3),
+             ("right", ell(6.0, 1.5, 0.3, 0.7), "", 18.0 - half(0.3, 0.7), 2),
+             ("left_turned", ell(0.0, 1.5, 0.7, 0.3; ang = 90), "", 18.0 - half(0.7, 0.3), 4),
+             ("tilted", ell(3.0, 0.0, 0.8, 0.4; ang = 25), "", 18.0 - half(0.8, 0.4), 1),
+             ("step_floor", ell(0.9, 1.0, 0.5, 0.3), stepY, 16.0 - half(0.5, 0.3), 5),
+             ("step_face", ell(2.0, 0.5, 0.2, 0.35), stepY, 16.0 - half(0.2, 0.35), 6))
+    for (name, body, extra, area, side) in plain
+        r = runEll(name, body; extra = extra)
+        check("half ellipse: $name, the area is within 0.05 percent of the exact area", abs(r.area - area) < 5e-4 * area && r.wall == side)
+        check("half ellipse: $name, the boundary is closed and marked, and the curve error is small", r.ok && 0 < r.curveError < 6e-3)
+    end
+    # With layers the fluid area is the area of the same mesh without layers: no corner of the body is cut off.
+    layered = (("floor", ell(2.0, 0.0, 0.3, 0.6), "", (1, 10), 0.01, 5, 0.1),
+               ("deep", ell(2.0, 0.0, 0.8, 0.5), "", (1, 10), 0.02, 7, 0.05),
+               ("tilted", ell(3.0, 0.0, 0.8, 0.5; ang = 20), "", (1, 10), 0.02, 7, 0.05),
+               ("body_only", ell(2.0, 0.0, 0.8, 0.4), "", (10,), 0.01, 5, 0.1),
+               ("right", ell(6.0, 1.5, 0.7, 0.3; ang = 90), "", (2, 10), 0.01, 5, 0.1),
+               ("step_floor", ell(0.9, 1.0, 0.5, 0.3), stepY, (5, 6, 10), 0.01, 5, 0.1),
+               ("step_face", ell(2.0, 0.5, 0.2, 0.3), stepY, (5, 6, 10), 0.01, 5, 0.1))
+    for (name, body, extra, walls, fh, n, ho) in layered
+        r0 = runEll("n_" * name, body; extra = extra, ho = ho)
+        r = runEll("L_" * name, body; extra = extra * bl(walls...; fh = fh, n = n), ho = ho)
+        check("half ellipse with layers: $name, the area is the area without layers", abs(r.area - r0.area) < 1e-9)
+        check("half ellipse with layers: $name, the boundary is closed and marked and the cells are positive", r.ok)
+    end
+    # A polygon whose first edges above the side are shorter than the layers are thick keeps its corners too.
+    rS = runEll("short_edge", poly("[[2.0,0.0],[3.0,0.0],[2.98,0.05],[2.9,0.4],[2.1,0.4],[2.02,0.05]]"); extra = bl(1, 10))
+    check("wall: a polygon with a short first edge keeps its corners under the layers", rS.ok && abs(rS.area - 17.643) < 1e-9)
+    function ellErr(name, body; extra = "", per = "[false, false]")
+        yf = joinpath(ellDir, name * ".yaml")
+        write(yf, yamlText(body, extra, 0.1, per))
+        return errmsg(() -> redirect_stdout(() -> genmain(yf), devnull))
+    end
+    for (name, body, extra, per, word) in (("cross", ell(2.0, 0.2, 0.8, 0.4), "", "[false, false]", "crosses or touches"),
+                                           ("corner", ell(0.0, 0.0, 0.8, 0.4), "", "[false, false]", "more than one side"),
+                                           ("periodic", ell(2.0, 0.0, 0.8, 0.4), "", "[false, true]", "periodic"),
+                                           ("near", ell(0.82, 0.0, 0.8, 0.4), "", "[false, false]", "too close to a corner"),
+                                           ("flat", ell(2.0, 0.0, 0.8, 0.08), bl(1, 10), "[false, false]", "too large for the height"),
+                                           ("no_body_layers", ell(2.0, 0.0, 0.8, 0.4), bl(1), "[false, false]", "half ellipse on it needs layers"),
+                                           ("past_step", ell(1.7, 1.0, 0.5, 0.3), stepY, "[false, false]", "edge of the step"))
+        e = ellErr("e_" * name, body; extra = extra, per = per)
+        check("half ellipse: the error for $name", e !== nothing && occursin(word, e))
+    end
+    # A hierarchy with layers keeps the area and the markers on every level.
+    yh = joinpath(ellDir, "h.yaml")
+    write(yh, yamlText(ell(2.0, 0.0, 0.8, 0.4), bl(1, 10; fh = 0.005), 0.12, "[false, false]") * "hierarchy:\n  levels: 2\n  boundary: projected\n")
+    redirect_stdout(devnull) do
+        genmain(yh)
+    end
+    ar = [HDF5.h5open(f -> sum(HDF5.read(f["cell_vol"])), joinpath(ellDir, "h_L$l.h5"), "r") for l in 0:1]
+    check("half ellipse: a projected hierarchy keeps the polygon of level 0", abs(ar[1] - ar[2]) < 1e-9)
+    # Kernel level: the mark and the outline of a half ellipse.
+    obsM = [Dict{String,Any}("shape" => "ellipse", "center" => [2.0, 0.0], "radii" => [0.8, 0.4]),
+            Dict{String,Any}("shape" => "ellipse", "center" => [2.0, 1.5], "radii" => [0.8, 0.4])]
+    W._mark_half_ellipses2!(obsM, (6.0, 3.0))
+    check("half ellipse: only a center on a side is marked", haskey(obsM[1], "_wall_cut") && !haskey(obsM[2], "_wall_cut"))
+    hx, hy = W._obstacle_outline2(obsM[1], 0, 0.1)
+    check("half ellipse: the outline lies on the side of the domain and ends on the side", minimum(hy) == 0.0 && count(==(0.0), hy) == 2 && maximum(hy) > 0.39)
+end
+
 println("Bodies on a wall (3-D)")
 let
     wall3Dir = joinpath(dir, "walls3")

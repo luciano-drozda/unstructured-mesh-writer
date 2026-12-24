@@ -576,27 +576,28 @@ obstacles:
 | `naca4` | `code`: 4 digits. `chord`, `center`. `angle_of_attack` (default 0), `trailing_edge` (`sharp` by default). The outline follows the closed form of the thickness with the cosine spacing. The spacing follows the size `mesh_size_obstacle`. |
 | `ellipse` | `radii` (2 entries), `center`, `angle` (default 0). The polygon is inscribed in the ellipse. |
 
-The writer checks each outline. The polygon must be simple, with no crossing or touching edges. It must have an area. It must not touch another body. It can stand on one side of the box (see the next section). A corner closer than 0.25 times `mesh_size_obstacle` to its neighbour gives a `[warn]` line. The writer writes the outline in the group of the obstacle, as the attributes `points_x` and `points_y`. For `naca4` and `ellipse` the attribute `curve_error` gives the largest distance from the polygon to the exact curve, measured at the middle of each edge. It falls by about 4 when `mesh_size_obstacle` is halved.
+The writer checks each outline. The polygon must be simple, with no crossing or touching edges. It must have an area. It must not touch another body. A `polygon` can stand on one side of the box, and an `ellipse` can stand there as a half ellipse (see the next section). A corner closer than 0.25 times `mesh_size_obstacle` to its neighbour gives a `[warn]` line. The writer writes the outline in the group of the obstacle, as the attributes `points_x` and `points_y`. For `naca4` and `ellipse` the attribute `curve_error` gives the largest distance from the polygon to the exact curve, measured at the middle of each edge. It falls by about 4 when `mesh_size_obstacle` is halved.
 
 A corner with an interior angle below 60 degrees is a tip. The writer splits the 2 edges at a tip into pieces of the same length, and the mesher refines the tip in rings of power-of-two radius. A tip of a body with equal sides, for example a wedge or a sharp trailing edge, gives a minimum angle near 20 degrees or more. A tip with 2 sides of different length and an angle near 14 degrees stops with the error "refinement does not end". Round such a tip or use a blunt trailing edge.
 
-`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A `polygon` body on a wall takes layers when it has a flat edge on the wall (see "Layers on a body on a wall (2-D)"). A `naca4` or `ellipse` body cannot stand on a wall.
+`boundary_layers` work with these shapes (see "Boundary layers on polygon bodies"). A `polygon` body on a wall takes layers when it has a flat edge on the wall (see "Layers on a body on a wall (2-D)"). An `ellipse` with its center on a wall is a half ellipse, and it takes layers too. A `naca4` body cannot stand on a wall.
 
 ### Boundary layers on polygon bodies
 
 A record of `boundary_layers` can name the marker of a `polygon`, `naca4` or `ellipse` body. The record has the same keys as for a circle. The writer meshes a reduced domain. The reduced body is the outline at the distance of the layer thickness T from the polygon. At a convex corner the offset outline has an arc with chords of at most `mesh_size_obstacle` and at most 15 degrees. At a concave corner it has the point where the two offset edges meet. The layers fill the space between the reduced body and the polygon. Each vertex on the reduced body has a column of layers down to its foot, the closest point of the polygon. Columns of the vertices on one arc end in the same corner, so the cells of a fan have no area and the writer removes them.
 
-The writer stops with an error when the offset line crosses itself, for example in a narrow concave corner with a large T. The message gives the body and the thickness. A smaller thickness or a smaller `first_height` solves it. The final markers follow the polygon itself: the edges on the polygon have the marker of the body. A polygon body on a wall with layers stops with an error.
+The writer stops with an error when the offset line crosses itself, for example in a narrow concave corner with a large T. The message gives the body and the thickness. A smaller thickness or a smaller `first_height` solves it. The final markers follow the polygon itself: the edges on the polygon have the marker of the body.
 
 ### Bodies on a wall (2-D and 3-D)
 
-A `triangle` body can stand on one side of the box, for example a block, a ramp or a half cylinder on a floor. A `tetra` body of the shape `box`, `cylinder`, `sphere` or `ellipsoid` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
+A `triangle` body can stand on one side of the box, for example a block, a ramp, a half cylinder or a half ellipse on a floor. A `tetra` body of the shape `box`, `cylinder`, `sphere` or `ellipsoid` can stand on one face of the box (see the end of this section). The writer sees the contact from the shape.
 
 | Shape | Contact |
 |---|---|
 | `rectangle` | One side of the rectangle lies on a side of the box. |
 | `polygon` | One edge lies on a side of the box. The points on the side must be one run of edges. A polygon that touches the side at one point is an error. |
 | `circle` | The center lies on a side of the box. The body is a half disk. The radius stays the radius of the circle. |
+| `ellipse` | The center lies on a side of the box. The body is the half of the ellipse inside the box. The `angle` can have any value. |
 
 ```yaml
 obstacles:
@@ -610,6 +611,8 @@ obstacles:
 
 The mesh has no cell under the footprint. The boundary of the domain runs along the side, over the body and down to the side again. The edges of the body have the marker 10 + i. The edges of the side have the marker of the side. A vertex on the side and on the body has the lower marker, which is the marker of the side. The group of the obstacle has the attribute `wall`, the number of the side (1 bottom, 2 right, 3 top, 4 left). A body that is not on a wall has no such attribute. The captured area in the log is the area of the half disk for a circle.
 
+A half ellipse is a polygon that is inscribed in the curve, as a free ellipse is. Its 2 ends lie exactly on the side. The number of its edges follows `mesh_size_obstacle`, with at least 8. `curve_error` gives the distance to the curve. A hierarchy keeps the polygon of level 0, also with `boundary: projected`. An ellipse that crosses a side and has its center off that side is an error.
+
 Some rules:
 
 - A body can touch one side only. A body in a corner, a body that joins two sides, and a body that crosses a side are errors.
@@ -617,8 +620,8 @@ Some rules:
 - The side that carries the body cannot be periodic. The other direction can be periodic, and the bodies on a side keep the periodic pairs of the sides.
 - If the body has an obtuse corner on the wall, the domain has an acute corner there. The mesher refines it in rings. A corner of 20 degrees meshes, as the tests show.
 - Hierarchies work. With `boundary: projected` the points of a half disk go to the circle, and the points on the side stay on the side.
-- `boundary_layers` work with a circle, a rectangle or a polygon on a wall (see "Layers on a body on a wall"). A step works too (see "A body in a box with a step (2-D)").
-- `naca4` and `ellipse` bodies cannot touch the side, because their outline has no flat edge.
+- `boundary_layers` work with a circle, a rectangle, a polygon or a half ellipse on a wall (see "Layers on a body on a wall"). A step works too (see "A body in a box with a step (2-D)").
+- A `naca4` body cannot touch the side, because its outline has no flat edge.
 
 **3-D.** A `box` body stands on a face of the box when one face of the body lies on the face of the box, for example a cube on a floor.
 
@@ -648,11 +651,15 @@ The face of the box has a round hole. The lattice has a square around the footpr
 
 ### Layers on a body on a wall (2-D)
 
-A circle, a rectangle or a polygon on a side of the box can have layers. The side can have layers too. A `polygon` body with a flat edge on a side can have layers too. The writer cuts the offset outline of the body at the side. Each end of the footprint needs an angle of 90 degrees or more between the side and the body, measured in the fluid. A body that meets the side at a sharper angle gives an error. A `naca4` or `ellipse` body has no flat edge, so it cannot stand on a side.
+A circle, a rectangle, a polygon or a half ellipse on a side of the box can have layers. The side can have layers too. A `polygon` body with a flat edge on a side can have layers too. The writer cuts the offset outline of the body at the side. Each end of the footprint needs an angle of 90 degrees or more between the side and the body, measured in the fluid. A body that meets the side at a sharper angle gives an error. A `naca4` body has no flat edge, so it cannot stand on a side.
 
 The reduced body keeps its place on the side. A half disk gets the radius r + T. A rectangle grows by T along the side and away from it. The columns of the layers start on the reduced body and end on the true body. The column at the side runs along the side. Its edges are boundary edges with the marker of the side. The body meets the side at a right angle, so the columns meet the side at a right angle. The hierarchy works with `boundary: frozen` and `boundary: projected`.
 
-The side that carries the body can have layers too. The body can be a rectangle, a circle or a polygon. The layers of the side and of the body must have the same thickness, so one record names the side and the body. A rectangle without layers can stand on a side with layers. A half disk or a polygon on a side with layers needs layers too, and the writer stops with an error if it has none. The polygon is cut at the reduced side, and the corner column of the layers runs from the corner of the polygon on the side to the mitre vertex. This works for any angle between the side and the body. A very sharp angle gives a long corner column. At the corner of the side and the body the layers form a mitre. The corner column runs from the corner of the reduced domain to the corner of the body. The reduced half disk is a circular cap. It has the radius r + T, and its center lies outside the reduced side at the distance T. The cap meets the reduced side at an obtuse angle. The corner column is a little longer than T, about 1.3 T for a half disk of radius 0.5 and T = 0.3.
+The side that carries the body can have layers too. The body can be a rectangle, a circle, a polygon or a half ellipse. The layers of the side and of the body must have the same thickness, so one record names the side and the body. A rectangle without layers can stand on a side with layers. A half disk, a half ellipse or a polygon on a side with layers needs layers too, and the writer stops with an error if it has none. The polygon is cut at the reduced side, and the corner column of the layers runs from the corner of the polygon on the side to the mitre vertex. This works for any angle between the side and the body. A very sharp angle gives a long corner column. At the corner of the side and the body the layers form a mitre. The corner column runs from the corner of the reduced domain to the corner of the body. The reduced half disk is a circular cap. It has the radius r + T, and its center lies outside the reduced side at the distance T. The cap meets the reduced side at an obtuse angle. The corner column is a little longer than T, about 1.3 T for a half disk of radius 0.5 and T = 0.3.
+
+A half ellipse is cut at the reduced side like a polygon. Each end of its reduced outline lies at the distance T from the body. The body must be higher than T. A body that is not higher than T gives an error.
+
+When the first edges of a body above a side are shorter than the layers are thick, the columns next to the side keep the corners of the body. Versions before 0.0.95 could cut such a corner off under the layers of a `polygon` body, so the area of the mesh was slightly wrong. Make those meshes again.
 
 ### Layers on a body on a wall (3-D)
 
@@ -706,7 +713,7 @@ The tests give a closed boundary with a marker on every face, positive volumes, 
 
 ### A body in a box with a step (2-D)
 
-A circle, a rectangle or a polygon can stand on any wall of a box with a step. The walls are the 4 sides of the box, the step floor (marker 5) and the step face (marker 6). A body sees the contact from its shape, as for a side of the box.
+A circle, a rectangle, a polygon or a half ellipse can stand on any wall of a box with a step. The walls are the 4 sides of the box, the step floor (marker 5) and the step face (marker 6). A body sees the contact from its shape, as for a side of the box.
 
 ```yaml
 mesh_type: triangle
@@ -734,7 +741,7 @@ Rules:
 - A body stays on one wall. A body that reaches past the edge of the step is an error.
 - A body needs a gap of at least `0.5 * mesh_size_obstacle` to the edge of the step, to the corners and to the other bodies on the same wall.
 - A body that is not on a step wall must not touch or cross the step.
-- With layers, put the body and its wall in one record with one thickness. When a step wall is in the record, the other step wall is in it too. A rectangle without layers can stand on a step wall with layers. A circle or a polygon cannot.
+- With layers, put the body and its wall in one record with one thickness. When a step wall is in the record, the other step wall is in it too. A rectangle without layers can stand on a step wall with layers. A circle, a polygon or a half ellipse cannot.
 - A hierarchy with `boundary: projected` moves the new vertices of a half disk onto the circle, also on the step walls.
 
 ### A body in a box with a step (3-D)
@@ -842,7 +849,7 @@ Limits:
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4653 checks and no failure (v0.0.94, 112 parts, 82 outputs compared, on 2 cores in about 75 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4692 checks and no failure (v0.0.95, 113 parts, 82 outputs compared, on 2 cores in about 86 minutes). See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -851,7 +858,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 112 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 75 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2139606, v0.0.94) all 112 parts took 703 s (12 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (698 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.94 has 4655 checks, and the sandbox run has 4653. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 113 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 86 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2139606, v0.0.94) all 112 parts took 703 s (12 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (698 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.94 has 4655 checks, and the sandbox run of v0.0.94 had 4653. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)
