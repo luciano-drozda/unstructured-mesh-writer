@@ -3479,6 +3479,40 @@ function point_markers_3d_domain_kernel(pts, n, Lx, Ly, Lz, tol, obsKind, obsCx,
     return nothing
 end
 
+# point_edge_distance_2d_kernel(n, x, y, nE, list, edges, pts, dist)
+#
+# The distance from each point to the nearest of the listed edges, in 2-D.
+#
+# n: the number of points
+# x, y: the coordinates of the points
+# nE: the number of listed edges, at least 1
+# list: the numbers of the edges to use
+# edges: the 2 vertices of each edge
+# pts: the coordinates of the vertices
+# dist: the distance of each point, filled in place
+function point_edge_distance_2d_kernel(n::Int64, x, y, nE::Int64, list, edges, pts, dist)
+    for i = 1:n
+        # The smallest squared distance so far. It is carried over the edges.
+        best = 1.0e300
+        for k = 1:nE
+            e = list[k]
+            a = edges[e, 1]
+            b = edges[e, 2]
+            ax = pts[a, 1]
+            ay = pts[a, 2]
+            ex = pts[b, 1] - ax
+            ey = pts[b, 2] - ay
+            # The closest point of the edge is at the fraction t, held between 0 and 1.
+            t = max(0.0, min(1.0, ((x[i] - ax) * ex + (y[i] - ay) * ey) / max(ex * ex + ey * ey, 1.0e-300)))
+            dx = x[i] - ax - t * ex
+            dy = y[i] - ay - t * ey
+            best = min(best, dx * dx + dy * dy)
+        end
+        dist[i] = sqrt(best)
+    end
+    return nothing
+end
+
 # =====================================================================
 # end of computing kernels
 # =====================================================================
@@ -10903,6 +10937,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
     point_markers_2d_domain_kernel(pts2, nPts, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, ptMk)
     edgeMk = zeros(Int32, nEdges)
     edge_markers_2d_domain_kernel(pts2, edges, isBnd, nEdges, Lx, Ly, tol, kindT, cxT, cyT, hxT, hyT, polyStartT, polyXT, polyYT, nObsT, stepL, stepH, edgeMk)
+    _check_body_corners2(pts2, edges, c2e, obstacleMeta, scale)
     worst = _max_ratio2(pts2, cells)
     info = (nVertices = nPts, nCells = nCells, nEdges = nEdges, maxRatio = worst,
             minAngleDeg = asind(1.0 / (2.0 * worst)), sweepsDone = infoR.sweepsDone)
@@ -11026,6 +11061,46 @@ function _layer_quality(pts3d::Matrix{Float64}, cells::Matrix{Int}, cellVol::Vec
     return q
 end
 
+# Stop when the mesh does not have a corner of a body on its boundary. The cells then cover a part
+# of the body, or they leave a part of the fluid out. No other check finds this fault, because the
+# mesh stays closed and each boundary edge keeps a marker. The bodies with corners are the
+# rectangle and the polygon shapes. A circle has no corner.
+#
+# pts: the vertices of the mesh. edges, c2e: the edge table.
+# obstacleMeta: the records of the bodies. scale: the size of the box, for the tolerance.
+function _check_body_corners2(pts::Matrix{Float64}, edges::Matrix{Int}, c2e, obstacleMeta, scale::Float64)
+    isempty(obstacleMeta) && return nothing
+    bnd = findall(==(1), _boundary_edge_flags(c2e, size(edges, 1)))
+    tol = 1.0e-7 * scale
+    for (i, obs) in enumerate(obstacleMeta)
+        if haskey(obs, :outline)
+            x = collect(Float64, obs.outline.x); y = collect(Float64, obs.outline.y)
+        elseif obs.shape == "rectangle"
+            cx, cy = obs.center; hx, hy = obs.half_extents
+            x = [cx - hx, cx + hx, cx + hx, cx - hx]
+            y = [cy - hy, cy - hy, cy + hy, cy + hy]
+        else
+            continue
+        end
+        # Only the boundary edges near the body can hold a corner of it.
+        xlo, xhi = extrema(x); ylo, yhi = extrema(y)
+        list = filter(bnd) do e
+            a, b = edges[e, 1], edges[e, 2]
+            max(pts[a, 1], pts[b, 1]) >= xlo - tol && min(pts[a, 1], pts[b, 1]) <= xhi + tol &&
+                max(pts[a, 2], pts[b, 2]) >= ylo - tol && min(pts[a, 2], pts[b, 2]) <= yhi + tol
+        end
+        n = length(x)
+        dist = fill(Inf, n)
+        isempty(list) || point_edge_distance_2d_kernel(n, x, y, length(list), list, edges, pts, dist)
+        k = argmax(dist)
+        dist[k] <= tol && continue
+        error("obstacle $(i - 1): the mesh does not have the corner ($(round(x[k], sigdigits = 8)), $(round(y[k], sigdigits = 8))) of the body " *
+              "on its boundary. $(count(>(tol), dist)) of its $n corners are not on the boundary. This is a fault of the writer, so report it " *
+              "with the config file. A different 'mesh_size_obstacle' or layer thickness can avoid it.")
+    end
+    return nothing
+end
+
 # Build one triangle mesh of a box with obstacles from a config.
 function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     _mark_half_ellipses2!(cfg["obstacles"], cfg["box_length"], cfg["step"])
@@ -11085,6 +11160,7 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
+    _check_body_corners2(pts, edges, c2e, obstacleMeta, max(Lx, Ly))
     return _builder_result(pts, cells, ptMk, edgeMk, edges, c2e, obstacleMeta,
                            cfg["box_length"], info, :given, (), step)
 end

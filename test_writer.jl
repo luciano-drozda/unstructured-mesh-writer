@@ -4935,6 +4935,33 @@ let
     check("half ellipse: the outline lies on the side of the domain and ends on the side", minimum(hy) == 0.0 && count(==(0.0), hy) == 2 && maximum(hy) > 0.39)
 end
 
+println("Corners of bodies on the boundary (2-D)")
+let
+    # Kernel level: the distance from points to the listed edges.
+    pts = [0.0 0.0; 2.0 0.0; 0.0 2.0]
+    edges = [1 2; 2 3; 3 1]
+    x = [1.0, 1.0, 3.0, 0.5]; y = [0.0, 1.0, 0.0, 0.5]
+    dist = zeros(4)
+    W.point_edge_distance_2d_kernel(4, x, y, 3, [1, 2, 3], edges, pts, dist)
+    check("corners: a point on an edge has the distance 0", dist[1] == 0.0 && abs(dist[2]) < 1e-15)
+    check("corners: the distance past the end of an edge and inside the triangle", abs(dist[3] - 1.0) < 1e-15 && abs(dist[4] - 0.5) < 1e-15)
+    W.point_edge_distance_2d_kernel(4, x, y, 1, [3], edges, pts, dist)
+    check("corners: only the listed edges count", abs(dist[1] - 1.0) < 1e-15)
+    # The check on a mesh of one triangle. All 3 edges are on the boundary. The edge table counts from 0.
+    c2e = [0 1 2]
+    body(x, y) = NamedTuple[(shape = "polygon", outline = (x = x, y = y))]
+    run(meta) = errmsg(() -> W._check_body_corners2(pts, edges, c2e, meta, 2.0))
+    check("corners: a body with all corners on the boundary passes", run(body([0.0, 2.0, 0.0], [0.0, 0.0, 2.0])) === nothing)
+    e = run(body([0.0, 2.0, 0.5], [0.0, 0.0, 0.5]))
+    check("corners: a corner off the boundary stops with its place", e !== nothing && occursin("corner (0.5, 0.5)", e) && occursin("1 of its 3 corners", e))
+    check("corners: a rectangle with a corner off the boundary stops",
+          run(NamedTuple[(shape = "rectangle", center = (0.5, 0.25), half_extents = (0.5, 0.25))]) !== nothing)
+    check("corners: a circle has no corner", run(NamedTuple[(shape = "circle", center = (0.5, 0.5), radius = 0.1)]) === nothing)
+    # A corner cut off by 1e-3 is found. A corner that differs by the rounding of a number is not.
+    check("corners: a small cut is found and rounding is not",
+          run(body([0.0, 2.0, 0.999], [0.0, 0.0, 0.999])) !== nothing && run(body([0.0, 2.0, 1.0 - 1e-12], [0.0, 0.0, 1.0 - 1e-12])) === nothing)
+end
+
 println("Bodies on a wall (3-D)")
 let
     wall3Dir = joinpath(dir, "walls3")
