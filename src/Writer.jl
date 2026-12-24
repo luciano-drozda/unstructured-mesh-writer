@@ -11137,6 +11137,22 @@ function _layer_quality(pts3d::Matrix{Float64}, cells::Matrix{Int}, cellVol::Vec
     return q
 end
 
+# Stop when a boundary edge (2-D) or face (3-D) has no marker. It lies on no side of the box, no step
+# wall and no body, so the mesh has a gap or a fault there. A solver then has no boundary condition
+# for it.
+#
+# pts: the vertices of the mesh. facets: the vertices of each edge or face, one row each.
+# list: the numbers of the boundary rows that have no marker. what: "edge" or "face".
+function _check_boundary_marked(pts::Matrix{Float64}, facets::Matrix{Int}, list::Vector{Int}, what::String)
+    isempty(list) && return nothing
+    f = list[1]
+    n = size(facets, 2)
+    mid = [round(sum(pts[facets[f, k], d] for k in 1:n) / n, sigdigits = 6) for d in 1:size(facets, 2)]
+    error("$(length(list)) boundary $(what)s have no marker. They lie on no side of the box, no step wall and no body, so the mesh " *
+          "has a gap or a fault. The first one has its center at ($(join(mid, ", "))). This is a fault of the writer, so report " *
+          "it with the config file. A different mesh size can avoid it.")
+end
+
 # Stop when a face of a box or of a cylinder does not lie on the surface of its body. The mesh then
 # cuts off a corner, an edge or a rim. No other check finds this fault, because the mesh stays
 # closed. A sphere and an ellipsoid have no corner and no rim.
@@ -14297,15 +14313,19 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
     if dim == 3
         _log(logBuf, "Finding the boundary faces …")
         faceVerts, faceCell = _boundary_faces3(cells, pts3d)
-        faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step, _wall_bodies3(res.obstacles))
-        nNoMarker > 0 && _log(logBuf, "  [warn] $nNoMarker boundary faces have no marker")
+        faceMk, _ = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step, _wall_bodies3(res.obstacles))
         # Level 0 holds every corner and rim. A finer level keeps its vertices.
         if mt == "tetra" && (hier === nothing || hier.level == 0)
             _check_body_faces3(pts3d, faceVerts, faceMk, res.obstacles, res.boxSize, Float64(cfg["mesh_options"].meshSizeObstacle))
         end
+        # After the check of the bodies, which says more about a cut body.
+        _check_boundary_marked(pts3d, faceVerts, findall(==(0), faceMk), "face")
         _log(logBuf, "  $(length(faceCell)) boundary faces")
         faceVertsOut = faceVerts .- 1
         faceCellOut = faceCell .- 1
+    elseif edgeMk !== nothing
+        isBnd = _boundary_edge_flags(c2e, size(edges, 1))
+        _check_boundary_marked(pts3d, edges, filter(e -> isBnd[e] == 1 && edgeMk[e] == 0, 1:size(edges, 1)), "edge")
     end
     _log(logBuf, "Pairing the edges and the faces of the periodic sides …")
     edgePairs, facePairs = _periodic_edge_face_pairs(logBuf, nPts, edgesOut, faceVertsOut, perPairs)

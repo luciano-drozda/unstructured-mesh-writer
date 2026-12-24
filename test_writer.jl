@@ -5000,6 +5000,45 @@ let
           run(pts, faces, [100, 100, 100], NamedTuple[(shape = "sphere", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), radius = 1.0, marker = 100)]) === nothing)
 end
 
+println("Boundary edges and faces without a marker")
+let
+    pts = [0.0 0.0 0.0; 2.0 0.0 0.0; 0.0 2.0 0.0; 0.0 0.0 2.0]
+    faces = [1 2 3; 1 2 4]
+    check("markers: no face without a marker passes", errmsg(() -> W._check_boundary_marked(pts, faces, Int[], "face")) === nothing)
+    e = errmsg(() -> W._check_boundary_marked(pts, faces, [2, 1], "face"))
+    check("markers: a face without a marker stops with its center",
+          e !== nothing && occursin("2 boundary faces have no marker", e) && occursin("(0.666667, 0.0, 0.666667)", e))
+    e = errmsg(() -> W._check_boundary_marked(pts, [1 2; 2 3], [1], "edge"))
+    check("markers: an edge without a marker stops with its center", e !== nothing && occursin("1 boundary edges", e) && occursin("(1.0, 0.0)", e))
+    # The step that writes a mesh stops too, and it writes no mesh file.
+    mkDir = joinpath(dir, "unmarked")
+    mkpath(mkDir)
+    function writeRecord(name, text, spoil!)
+        yf = joinpath(mkDir, name * ".yaml")
+        write(yf, text)
+        cfg = W.load_config(yf)
+        res = Base.invokelatest(W._build_mesh, IOBuffer(), cfg)
+        spoil!(res)
+        stem = joinpath(mkDir, name)
+        err = errmsg(() -> redirect_stdout(() -> Base.invokelatest(W._write_level, IOBuffer(), yf, text, stem, cfg, res, nothing), devnull))
+        return err, isfile(stem * ".h5")
+    end
+    tri = "mesh_type: triangle\nbox_length: [2.0, 1.0]\nperiodic: [false, false]\nmesh_options:\n  mesh_size: 0.3\n"
+    err, wrote = writeRecord("good2", tri, res -> nothing)
+    check("markers: a 2-D mesh with all markers is written", err === nothing && wrote)
+    err, wrote = writeRecord("bad2", tri, res -> (res.edgeMk[findfirst(>(0), res.edgeMk)] = 0))
+    check("markers: a 2-D boundary edge without a marker stops the run", err !== nothing && occursin("1 boundary edges have no marker", err) && !wrote)
+    kuhn = "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\nperiodic: [false, false, false]\n"
+    err, wrote = writeRecord("good3", kuhn, res -> nothing)
+    check("markers: a 3-D mesh with all markers is written", err === nothing && wrote)
+    # A vertex in the middle of the side x = 0 moves into the box. Its faces then lie on no side.
+    err, wrote = writeRecord("bad3", kuhn, res -> begin
+        v = findfirst(i -> res.pts[i, 1] == 0.0 && res.pts[i, 2] == 0.5 && res.pts[i, 3] == 0.5, 1:size(res.pts, 1))
+        res.pts[v, 1] = 0.1
+    end)
+    check("markers: a 3-D boundary face without a marker stops the run", err !== nothing && occursin("boundary faces have no marker", err) && !wrote)
+end
+
 println("Bodies on a wall (3-D)")
 let
     wall3Dir = joinpath(dir, "walls3")
