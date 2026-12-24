@@ -5000,6 +5000,52 @@ let
           run(pts, faces, [100, 100, 100], NamedTuple[(shape = "sphere", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), radius = 1.0, marker = 100)]) === nothing)
 end
 
+println("Faces and edges with more than two cells")
+let
+    # The face (2, 3, 4) has one cell on each side. A third and a fourth cell add a fault.
+    pts = [0.0 0.0 0.0; 1.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 1.0; 1.0 1.0 1.0; 2.0 2.0 2.0; 3.0 3.0 3.0]
+    for (n, cells) in ((3, [1 2 3 4; 2 3 4 5; 2 3 4 6]), (4, [1 2 3 4; 2 3 4 5; 2 3 4 6; 2 3 4 7]))
+        e = errmsg(() -> W._boundary_faces3(cells, pts))
+        check("shared: a face of $n cells stops, and it counts once",
+              e !== nothing && occursin("faces that belong to more than two cells is 1.", e) && occursin("(0.333333, 0.333333, 0.333333)", e))
+    end
+    edges = [1 2; 2 3; 1 3; 2 4; 1 4; 2 5; 1 5]
+    flat = [0.0 0.0 0.0; 2.0 0.0 0.0; 0.0 1.0 0.0; 0.0 -1.0 0.0; 1.0 2.0 0.0]
+    check("shared: an edge of 2 cells passes", errmsg(() -> W._check_edge_share(flat, edges, [0 1 2; 0 3 4])) === nothing)
+    e = errmsg(() -> W._check_edge_share(flat, edges, [0 1 2; 0 3 4; 0 5 6]))
+    check("shared: an edge of 3 cells stops with its center",
+          e !== nothing && occursin("edges that belong to more than two cells is 1.", e) && occursin("(1.0, 0.0)", e))
+    # The step that writes a mesh stops too, and it writes no mesh file.
+    shDir = joinpath(dir, "shared")
+    mkpath(shDir)
+    function writeSpoiled(name, text, spoil!)
+        yf = joinpath(shDir, name * ".yaml")
+        write(yf, text)
+        cfg = W.load_config(yf)
+        res = Base.invokelatest(W._build_mesh, IOBuffer(), cfg)
+        spoil!(res)
+        stem = joinpath(shDir, name)
+        err = errmsg(() -> redirect_stdout(() -> Base.invokelatest(W._write_level, IOBuffer(), yf, text, stem, cfg, res, nothing), devnull))
+        return err, isfile(stem * ".h5")
+    end
+    tri = "mesh_type: triangle\nbox_length: [2.0, 1.0]\nperiodic: [false, false]\nmesh_options:\n  mesh_size: 0.3\n"
+    # The last cell takes an edge that already has two cells.
+    err, wrote = writeSpoiled("bad2", tri, res -> begin
+        inner = first(k for k in res.c2e[1, :] if count(==(k), res.c2e) == 2)
+        c = findlast(i -> !(inner in res.c2e[i, :]), 1:size(res.c2e, 1))
+        res.c2e[c, 1] = inner
+    end)
+    check("shared: a 2-D mesh with such an edge is not written", err !== nothing && occursin("more than two cells", err) && !wrote)
+    kuhn = "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\nperiodic: [false, false, false]\n"
+    # A second copy of one cell takes the place of the last cell.
+    err, wrote = writeSpoiled("bad3", kuhn, res -> begin
+        n = size(res.cells, 1)
+        inner = findfirst(c -> count(v -> all(x -> x == 0.0 || x == 1.0, res.pts[v, :]), res.cells[c, :]) < 3, 1:n - 1)
+        res.cells[n, :] .= res.cells[inner, :]
+    end)
+    check("shared: a 3-D mesh with such a face is not written", err !== nothing && occursin("more than two cells", err) && !wrote)
+end
+
 println("Boundary edges and faces without a marker")
 let
     pts = [0.0 0.0 0.0; 2.0 0.0 0.0; 0.0 2.0 0.0; 0.0 0.0 2.0]

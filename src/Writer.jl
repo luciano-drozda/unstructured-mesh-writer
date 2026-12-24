@@ -9608,6 +9608,32 @@ function _boundary_edge_flags(c2e::Matrix{Int}, nEdges::Int)
     return isBnd
 end
 
+# Stop because faces or edges belong to more than two cells. A face of a valid mesh has one cell on
+# each side at most. More cells mean that cells overlap or that the mesh is badly connected there.
+#
+# pts: the vertices of the mesh. verts: the vertex numbers of the first face or edge of this kind.
+# num: how many there are. what: "edge" or "face".
+function _stop_shared_facets(pts::Matrix{Float64}, verts::Vector{Int}, num::Int, what::String)
+    mid = [round(sum(pts[v, d] for v in verts) / length(verts), sigdigits = 6) for d in 1:length(verts)]
+    error("The number of $(what)s that belong to more than two cells is $num. Cells overlap or the mesh is badly connected " *
+          "there. The first $what of this kind has its center at ($(join(mid, ", "))). This is a fault of the writer, so " *
+          "report it with the config file. A different mesh size can avoid it.")
+end
+
+# Stop when an edge of a 2-D mesh belongs to more than two cells. _boundary_faces3 does the same
+# for the faces of a 3-D mesh.
+#
+# pts: the vertices of the mesh. edges: the edge table. c2e: the edges of each cell, 0-based.
+function _check_edge_share(pts::Matrix{Float64}, edges::Matrix{Int}, c2e::Matrix{Int})
+    num = zeros(Int, size(edges, 1))
+    for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+        num[c2e[c, k] + 1] += 1
+    end
+    bad = findall(>(2), num)
+    isempty(bad) && return nothing
+    _stop_shared_facets(pts, edges[bad[1], :], length(bad), "edge")
+end
+
 # ── Builders ─────────────────────────────────────────────────────────────
 #
 # A builder takes the checked config. It returns one NamedTuple, made by
@@ -13016,6 +13042,9 @@ end
 # in one integer. A face goes into the bucket of its lowest vertex. The
 # function sorts each bucket. A face is a boundary face when its key occurs
 # once in its bucket. The vertex numbers must be less than 2^31.
+#
+# The function stops when a face belongs to more than two cells. The sorted
+# buckets show this: the key of such a face is there three times or more.
 function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
     nC = size(cells, 1)
     nV = nC == 0 ? 0 : maximum(cells)
@@ -13044,10 +13073,20 @@ function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
             slot[lo] += 1
         end
     end
+    nShared = 0
+    shared = Int[]      # The vertices of the first face with more than two cells.
     for v in 1:nV
         first = start[v]; last = start[v + 1] - 1
         first < last && sort!(view(skeys, first:last))
+        for i in first:last - 2
+            # Count each face once, at the first of its keys.
+            if skeys[i] == skeys[i + 2] && (i == first || skeys[i - 1] != skeys[i])
+                nShared += 1
+                nShared == 1 && (shared = [v, skeys[i] >> 32, skeys[i] & 0xffffffff])
+            end
+        end
     end
+    nShared == 0 || _stop_shared_facets(pts, shared, nShared, "face")
     boundCell = Int[]
     boundLocal = Int[]
     for c in 1:nC, f in 1:4
@@ -14323,7 +14362,10 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
         _log(logBuf, "  $(length(faceCell)) boundary faces")
         faceVertsOut = faceVerts .- 1
         faceCellOut = faceCell .- 1
-    elseif edgeMk !== nothing
+    else
+        _check_edge_share(pts3d, edges, c2e)
+    end
+    if dim == 2 && edgeMk !== nothing
         isBnd = _boundary_edge_flags(c2e, size(edges, 1))
         _check_boundary_marked(pts3d, edges, filter(e -> isBnd[e] == 1 && edgeMk[e] == 0, 1:size(edges, 1)), "edge")
     end
