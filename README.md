@@ -847,11 +847,15 @@ Limits:
 - A cylinder or an ellipsoid can have `boundary_layers` (see "Layers on a cylinder (3-D)" and "Layers on an ellipsoid (3-D)").
 - A hierarchy with `boundary: projected` moves the midpoints of circles, spheres, cylinders and ellipsoids. A box and a polygon keep the straight edges of level 0.
 
+### Check of corners and rims (3-D)
+
+After it builds a `tetra` mesh, the writer checks the boundary faces of each `box` and `cylinder`, with and without layers. A face of a box lies on one side of the box. A face of a cylinder lies on an end cap or on the side. The side is a band of flat facets, so a vertex on it can lie inside the radius by the sag of one facet. A face that cuts off a corner, an edge or a rim stops the run with an error that gives the body and the place of one face. Such an error is a fault of the writer, so report it. A `sphere` and an `ellipsoid` have no corner and no rim. A cut of a rim that is shallower than the sag of a facet is not found. A hierarchy is checked on level 0.
+
 ## Tests
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4700 checks and no failure (v0.0.96, 114 parts, 82 outputs compared, on 2 cores in about 60 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4712 checks and no failure (v0.0.97, 115 parts, 82 outputs compared, on 2 cores in about 66 minutes). See `tools/README.md` for the other tools.
 
 The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -860,7 +864,7 @@ julia tools/split_suite.jl parts
 WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 ```
 
-The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 114 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 60 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2140300, v0.0.96) all 114 parts took 741 s (12 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (735 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.96 has 4702 checks, and the sandbox run has 4700. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
+The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`. The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 115 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`). On 2 cores the parts took about 66 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2140459, v0.0.97) all 115 parts took 748 s (12 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (742 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.97 has 4714 checks, and the sandbox run has 4712. One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 The comparison is bit by bit, except for the float fields of the configs with `stretching_ratio`. These use a relative tolerance of 1e-13.
 
 ### Test solvers (branch `claude`)

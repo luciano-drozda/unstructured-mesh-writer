@@ -4962,6 +4962,44 @@ let
           run(body([0.0, 2.0, 0.999], [0.0, 0.0, 0.999])) !== nothing && run(body([0.0, 2.0, 1.0 - 1e-12], [0.0, 0.0, 1.0 - 1e-12])) === nothing)
 end
 
+println("Faces of boxes and cylinders on their surfaces (3-D)")
+let
+    # A box of half sizes 1 about the origin. The faces: on a side, across an edge, across a corner, beyond the side.
+    pts = [1.0 -1.0 -1.0; 1.0 1.0 -1.0; 1.0 1.0 1.0;          # on x = 1
+           1.0 0.9 -1.0; 0.9 1.0 -1.0;                        # the two ends of a chamfer of the edge x = 1, y = 1
+           1.0 -1.0 -1.0; 1.0 1.5 -1.0]                       # beyond the box
+    faces = [1 2 3; 4 5 3; 6 7 3]
+    dev = zeros(3)
+    W.box_face_deviation_3d_kernel(3, [1, 2, 3], faces, pts, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, dev)
+    check("faces: a face on a side of the box has the deviation 0", dev[1] == 0.0)
+    check("faces: a face across an edge of the box and a face beyond the side do not", abs(dev[2] - 0.1) < 1e-12 && abs(dev[3] - 0.5) < 1e-12)
+    # A cylinder of radius 1 and half length 1 along z. The faces: on the top cap, on the side, and across the top rim.
+    q = [0.0 0.0 1.0; 1.0 0.0 1.0; 0.0 1.0 1.0;
+         1.0 0.0 0.0; 0.0 1.0 -1.0; 0.98 0.0 0.5;
+         0.7 0.0 1.0; 1.0 0.0 0.8; 0.0 1.0 0.8]
+    fq = [1 2 3; 4 5 6; 7 8 9]
+    W.cylinder_face_deviation_3d_kernel(3, [1, 2, 3], fq, q, 0.0, 0.0, 0.0, 1, 2, 3, 1.0, 1.0, 0.9, dev)
+    check("faces: a face on a cap and a face on the facets of the side of a cylinder have the deviation 0", dev[1] == 0.0 && dev[2] == 0.0)
+    check("faces: a face across a rim of a cylinder does not", abs(dev[3] - 0.2) < 1e-12)
+    # The check stops for a cut edge and a cut rim, with the part and the number of faces.
+    boxMeta = NamedTuple[(shape = "box", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), marker = 100)]
+    cylMeta = NamedTuple[(shape = "cylinder", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), radius = 1.0,
+                          half_length = 1.0, axis = 3, marker = 100)]
+    run(p, f, mk, meta; hObs = 0.5) = errmsg(() -> W._check_body_faces3(p, f, Int32.(mk), meta, (4.0, 4.0, 4.0), hObs))
+    check("faces: a box whose faces lie on its sides passes", run(pts, faces[1:1, :], [100], boxMeta) === nothing)
+    e = run(pts, faces[1:2, :], [100, 100], boxMeta)
+    check("faces: a cut edge of a box stops the run", e !== nothing && occursin("corner or an edge of the box", e) && occursin("1 boundary faces", e))
+    check("faces: a face with no marker inside the box of the body counts", run(pts, faces[2:2, :], [0], boxMeta) !== nothing)
+    check("faces: a face of a box side does not count", run(pts, faces[2:2, :], [3], boxMeta) === nothing)
+    check("faces: a cylinder whose faces lie on a cap and on the side passes", run(q, fq[1:2, :], [100, 100], cylMeta) === nothing)
+    e = run(q, fq, [100, 100, 100], cylMeta)
+    check("faces: a cut rim stops the run", e !== nothing && occursin("a rim of the cylinder", e))
+    # The sag of a facet follows the segments. With a fine size a vertex at 98 percent of the radius is off the side.
+    check("faces: the limit of the sag follows the size on the body", run(q, fq[2:2, :], [100], cylMeta; hObs = 0.1) !== nothing)
+    check("faces: a sphere has no corner and no rim",
+          run(pts, faces, [100, 100, 100], NamedTuple[(shape = "sphere", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), radius = 1.0, marker = 100)]) === nothing)
+end
+
 println("Bodies on a wall (3-D)")
 let
     wall3Dir = joinpath(dir, "walls3")

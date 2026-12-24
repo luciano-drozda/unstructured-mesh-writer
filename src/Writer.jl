@@ -3513,6 +3513,82 @@ function point_edge_distance_2d_kernel(n::Int64, x, y, nE::Int64, list, edges, p
     return nothing
 end
 
+# box_face_deviation_3d_kernel(nF, list, faces, pts, cx, cy, cz, hx, hy, hz, dev)
+#
+# How far each listed face is from the surface of a box. The value is 0 when the face lies on one
+# side of the box. A face that cuts off a corner or an edge of the box has a value above 0.
+#
+# nF: the number of listed faces
+# list: the numbers of the faces
+# faces: the 3 vertices of each face
+# pts: the coordinates of the vertices
+# cx, cy, cz: the center of the box
+# hx, hy, hz: the half sizes of the box
+# dev: the value of each listed face, filled in place
+function box_face_deviation_3d_kernel(nF::Int64, list, faces, pts, cx, cy, cz, hx, hy, hz, dev)
+    for i = 1:nF
+        f = list[i]
+        a = faces[f, 1]
+        b = faces[f, 2]
+        c = faces[f, 3]
+        ax = pts[a, 1] - cx
+        ay = pts[a, 2] - cy
+        az = pts[a, 3] - cz
+        bx = pts[b, 1] - cx
+        by = pts[b, 2] - cy
+        bz = pts[b, 3] - cz
+        dx = pts[c, 1] - cx
+        dy = pts[c, 2] - cy
+        dz = pts[c, 3] - cz
+        # The largest distance of the 3 vertices from each of the 6 planes. The nearest plane counts.
+        onX = min(max(abs(ax - hx), abs(bx - hx), abs(dx - hx)), max(abs(ax + hx), abs(bx + hx), abs(dx + hx)))
+        onY = min(max(abs(ay - hy), abs(by - hy), abs(dy - hy)), max(abs(ay + hy), abs(by + hy), abs(dy + hy)))
+        onZ = min(max(abs(az - hz), abs(bz - hz), abs(dz - hz)), max(abs(az + hz), abs(bz + hz), abs(dz + hz)))
+        # No vertex may lie outside the box.
+        out = max(abs(ax) - hx, abs(bx) - hx, abs(dx) - hx, abs(ay) - hy, abs(by) - hy, abs(dy) - hy,
+                  abs(az) - hz, abs(bz) - hz, abs(dz) - hz, 0.0)
+        dev[i] = max(min(onX, onY, onZ), out)
+    end
+    return nothing
+end
+
+# cylinder_face_deviation_3d_kernel(nF, list, faces, pts, c1, c2, c3, a1, a2, a3, radius, halfLength, inner, dev)
+#
+# How far each listed face is from the surface of a cylinder. The value is 0 when the face lies on an
+# end cap. It is 0 too when the vertices lie between the radius inner and the radius of the cylinder.
+# A face that cuts off a rim goes from the inside of a cap to the side, so its value is above 0.
+#
+# nF: the number of listed faces
+# list: the numbers of the faces
+# faces: the 3 vertices of each face
+# pts: the coordinates of the vertices
+# c1, c2, c3: the center along the two directions across the axis and along the axis
+# a1, a2, a3: the numbers of those directions, a3 for the axis
+# radius, halfLength: the size of the cylinder
+# inner: the smallest radius of a point on a flat facet of the side
+# dev: the value of each listed face, filled in place
+function cylinder_face_deviation_3d_kernel(nF::Int64, list, faces, pts, c1, c2, c3, a1::Int64, a2::Int64, a3::Int64, radius, halfLength, inner, dev)
+    for i = 1:nF
+        f = list[i]
+        low = 0.0
+        high = 0.0
+        side = 0.0
+        out = 0.0
+        # The largest deviation over the 3 vertices of the face.
+        for k = 1:3
+            v = faces[f, k]
+            r = sqrt((pts[v, a1] - c1)^2 + (pts[v, a2] - c2)^2)
+            z = pts[v, a3] - c3
+            low = max(low, abs(z + halfLength))
+            high = max(high, abs(z - halfLength))
+            side = max(side, inner - r)
+            out = max(out, r - radius, abs(z) - halfLength)
+        end
+        dev[i] = max(min(low, high, side), out)
+    end
+    return nothing
+end
+
 # =====================================================================
 # end of computing kernels
 # =====================================================================
@@ -11061,6 +11137,52 @@ function _layer_quality(pts3d::Matrix{Float64}, cells::Matrix{Int}, cellVol::Vec
     return q
 end
 
+# Stop when a face of a box or of a cylinder does not lie on the surface of its body. The mesh then
+# cuts off a corner, an edge or a rim. No other check finds this fault, because the mesh stays
+# closed. A sphere and an ellipsoid have no corner and no rim.
+#
+# The side of a cylinder is a band of flat facets. A vertex on it can lie inside the radius by the
+# sag of a facet. The sag follows the number of segments of the mesher, with 10 percent to spare.
+#
+# pts: the vertices of the mesh. faceVerts, faceMk: the boundary faces and their markers.
+# obstacles: the records of the bodies. box: the size of the box. hObs: the target size on the bodies.
+function _check_body_faces3(pts::Matrix{Float64}, faceVerts::Matrix{Int}, faceMk::Vector{Int32}, obstacles, box, hObs::Float64)
+    isempty(obstacles) && return nothing
+    tol = 1.0e-7 * max(box[1], box[2], box[3])
+    for (i, obs) in enumerate(obstacles)
+        obs.shape == "box" || obs.shape == "cylinder" || continue
+        cen = collect(Float64, obs.center)
+        half = collect(Float64, obs.half_extents)
+        # The faces of the body. A face with no marker inside the bounding box belongs to it too.
+        list = filter(1:length(faceMk)) do f
+            faceMk[f] == obs.marker && return true
+            faceMk[f] == 0 || return false
+            all(abs(pts[faceVerts[f, k], d] - cen[d]) <= half[d] + tol for k in 1:3, d in 1:3)
+        end
+        dev = zeros(length(list))
+        if obs.shape == "box"
+            box_face_deviation_3d_kernel(length(list), list, faceVerts, pts, cen[1], cen[2], cen[3], half[1], half[2], half[3], dev)
+        else
+            a3 = obs.axis
+            a1 = a3 == 1 ? 2 : 1
+            a2 = a3 == 3 ? 2 : 3
+            nSeg = max(8, ceil(Int, 2.0 * pi * obs.radius / hObs))
+            inner = obs.radius * (1.0 - 1.1 * (1.0 - cos(pi / nSeg)))
+            cylinder_face_deviation_3d_kernel(length(list), list, faceVerts, pts, cen[a1], cen[a2], cen[a3], a1, a2, a3,
+                                              obs.radius, obs.half_length, inner, dev)
+        end
+        nOff = count(>(tol), dev)
+        nOff == 0 && continue
+        f = list[argmax(dev)]
+        mid = [round(sum(pts[faceVerts[f, k], d] for k in 1:3) / 3, sigdigits = 6) for d in 1:3]
+        part = obs.shape == "box" ? "a corner or an edge of the box" : "a rim of the cylinder"
+        error("obstacle $(i - 1): the mesh cuts off $part. $nOff boundary faces of the body are not on its surface. " *
+              "One of them has its center at ($(mid[1]), $(mid[2]), $(mid[3])). This is a fault of the writer, so report it with the " *
+              "config file. A different 'mesh_size_obstacle' or layer thickness can avoid it.")
+    end
+    return nothing
+end
+
 # Stop when the mesh does not have a corner of a body on its boundary. The cells then cover a part
 # of the body, or they leave a part of the fluid out. No other check finds this fault, because the
 # mesh stays closed and each boundary edge keeps a marker. The bodies with corners are the
@@ -14177,6 +14299,10 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
         faceVerts, faceCell = _boundary_faces3(cells, pts3d)
         faceMk, nNoMarker = _boundary_face_markers3(pts3d, ptMk, res.boxSize, faceVerts, res.step, _wall_bodies3(res.obstacles))
         nNoMarker > 0 && _log(logBuf, "  [warn] $nNoMarker boundary faces have no marker")
+        # Level 0 holds every corner and rim. A finer level keeps its vertices.
+        if mt == "tetra" && (hier === nothing || hier.level == 0)
+            _check_body_faces3(pts3d, faceVerts, faceMk, res.obstacles, res.boxSize, Float64(cfg["mesh_options"].meshSizeObstacle))
+        end
         _log(logBuf, "  $(length(faceCell)) boundary faces")
         faceVertsOut = faceVerts .- 1
         faceCellOut = faceCell .- 1
