@@ -379,6 +379,18 @@ The sphere in the duct (`flow_sphere_duct`) gave the orders 1.4 and 1.5 on three
 - **Inlet pressure.** The mean pressure at the inlet does not converge in either variant. The differences between the levels 1 to 3 grow: +0.0007 and +0.0044 (frozen), +0.0044 and +0.0054 (projected). The cause is not known. The kinetic energy and the drag converge in the same runs. The pressure at the inlet is a boundary mean of a P1 field from the pressure correction, and it could depend on the outflow condition. This was not tested.
 - **Cost.** Level 3 took 2.6 hours (frozen) and 2.1 hours (projected) on one A30 each. The job of the frozen sphere took about 3 hours in all.
 
+## T45: half ellipses on the walls of a 2-D box with a step, with layers (v0.0.95)
+
+The case `flow_wall2d_ellipse` has a box of 6.0 by 3.0 with a step of length 2.0 and height 1.0. A half ellipse (radii 0.45 and 0.25) stands on the step floor. A half ellipse (radii 0.15 and 0.25) stands on the step face. A half ellipse (radii 0.5 and 0.25) with the angle 25 degrees stands on the bottom behind the step. The bottom, the two step walls and the three bodies are in one record with 4 layers, the first height 0.004 and the growth 1.25. The top side has its own record. The hierarchy has 3 levels with a projected boundary. The job (2140105) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 3614, 14456 and 57824 cells. Every boundary edge of every level has a marker (checked in the sandbox). The fluid area is 15.570364 on all levels, because a half ellipse keeps the polygon of level 0. The exact value is 15.568031.
+
+| Level | Cells | CPU and GPU, largest relative difference after 20 steps | Momentum iterations (CPU / GPU) | Pressure iterations (CPU / GPU) |
+|---|---|---|---|---|
+| 0 | 3614 | 1.7e-12 (pressure) | 32, 35 / 32, 35 | 392 / 392 |
+| 1 | 14456 | 5.1e-11 (pressure) | 85, 78 / 86, 85 | 32 / 32 |
+| 2 | 57824 | 1.3e-10 (velocity y) | 197, 169 / 197, 190 | 39 / 39 |
+
+The pressure iteration counts are equal on the CPU and on the GPU. The momentum counts are equal on level 0 only. On levels 1 and 2 they differ, by 21 iterations in one solve of level 2, and the fields still agree. The finite checks pass. The march of 60 steps on the finest level gives the kinetic energy 0.56690, the largest speed 0.46841 and the change 2.0e-3. The flow is not steady after 60 steps. The march took 13.8 s.
+
 ## T44: bodies on the step floor and step face of a 2-D box, with layers (v0.0.94)
 
 The case `flow_wall2d_step` has a box of 6.0 by 3.0 with a step of length 2.0 and height 1.0. A half disk (radius 0.4) stands on the step floor. A rectangle (0.4 by 0.4) stands on the step face. A half disk (radius 0.3) stands on the bottom behind the step. The bottom, the two step walls and the three bodies are in one record with 4 layers, the first height 0.004 and the growth 1.25. The top side has its own record. The hierarchy has 3 levels with a projected boundary. The job (2139607) ran on an A30 (node krakenngpu01, Julia 1.11.9). The meshes have 3344, 13376 and 53504 cells. Every boundary edge of every level has a marker. The fluid areas are 15.449522, 15.447858 and 15.447440, and the exact value is 15.447301.
@@ -736,6 +748,8 @@ The fields on the GPU agree with the fields on the CPU to 3e-11. The coefficient
 37. **Bodies on the faces of a step on the GPU (v0.0.93).** A box with a step, with bodies on the step floor, on the step face and on the bottom, all with layers, runs on the A30. The GPU and the CPU agree to 3.3e-10 or better. On level 1 the iteration counts differ by a few iterations (T43).
 
 38. **2-D bodies on the step walls on the GPU (v0.0.94).** A box with a step, with bodies on the step floor, on the step face and on the bottom, all with layers, works with the flow solver. The solver reads the markers of the step walls and of the bodies with no change. The CPU and the GPU agree on all three levels (T44).
+
+39. **2-D half ellipses on walls on the GPU (v0.0.95).** Half ellipses with layers on the step floor, on the step face and on the bottom work with the flow solver. The CPU and the GPU fields agree on all three levels, although the momentum iteration counts differ on levels 1 and 2 (T45).
 
 ## Reproduce
 
