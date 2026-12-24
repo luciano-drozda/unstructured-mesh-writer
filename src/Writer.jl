@@ -9634,6 +9634,49 @@ function _check_edge_share(pts::Matrix{Float64}, edges::Matrix{Int}, c2e::Matrix
     _stop_shared_facets(pts, edges[bad[1], :], length(bad), "edge")
 end
 
+# Return the side of the face (a, b, c) on which the point s lies: 1 or -1. Return 2 when s lies in
+# the plane of the face, so that a sum of two sides is 0 only for 1 and -1.
+function _face_side(pts::Matrix{Float64}, a::Int, b::Int, c::Int, s::Int)
+    ux = pts[b, 1] - pts[a, 1]; uy = pts[b, 2] - pts[a, 2]; uz = pts[b, 3] - pts[a, 3]
+    vx = pts[c, 1] - pts[a, 1]; vy = pts[c, 2] - pts[a, 2]; vz = pts[c, 3] - pts[a, 3]
+    d = (uy * vz - uz * vy) * (pts[s, 1] - pts[a, 1]) +
+        (uz * vx - ux * vz) * (pts[s, 2] - pts[a, 2]) +
+        (ux * vy - uy * vx) * (pts[s, 3] - pts[a, 3])
+    return d > 0 ? Int8(1) : d < 0 ? Int8(-1) : Int8(2)
+end
+
+# Stop because the two cells of faces or edges lie on the same side. The two cells then overlap, or
+# one of them has no volume.
+#
+# The arguments are those of _stop_shared_facets.
+function _stop_folded_facets(pts::Matrix{Float64}, verts::Vector{Int}, num::Int, what::String)
+    mid = [round(sum(pts[v, d] for v in verts) / length(verts), sigdigits = 6) for d in 1:length(verts)]
+    error("The number of $(what)s with both cells on the same side is $num. The two cells overlap there, or one of them is " *
+          "flat. The first $what of this kind has its center at ($(join(mid, ", "))). This is a fault of the writer, so " *
+          "report it with the config file. A different mesh size can avoid it.")
+end
+
+# Stop when the two cells of an edge of a 2-D mesh lie on the same side of it. The function
+# _boundary_faces3 does the same for the faces of a 3-D mesh.
+#
+# pts: the vertices of the mesh. cells: the triangles. edges: the edge table. c2e: the edges of each
+# cell, 0-based.
+function _check_edge_sides(pts::Matrix{Float64}, cells::Matrix{Int}, edges::Matrix{Int}, c2e::Matrix{Int})
+    num = zeros(Int, size(edges, 1))
+    sides = zeros(Int, size(edges, 1))
+    for c in 1:size(c2e, 1), k in 1:size(c2e, 2)
+        e = c2e[c, k] + 1
+        a = edges[e, 1]; b = edges[e, 2]
+        s = cells[c, 1] + cells[c, 2] + cells[c, 3] - a - b      # The vertex that is not on the edge.
+        d = (pts[b, 1] - pts[a, 1]) * (pts[s, 2] - pts[a, 2]) - (pts[b, 2] - pts[a, 2]) * (pts[s, 1] - pts[a, 1])
+        num[e] += 1
+        sides[e] += d > 0 ? 1 : d < 0 ? -1 : 2
+    end
+    bad = findall(e -> num[e] == 2 && sides[e] != 0, 1:size(edges, 1))
+    isempty(bad) && return nothing
+    _stop_folded_facets(pts, edges[bad[1], :], length(bad), "edge")
+end
+
 # ── Builders ─────────────────────────────────────────────────────────────
 #
 # A builder takes the checked config. It returns one NamedTuple, made by
@@ -13045,6 +13088,8 @@ end
 #
 # The function stops when a face belongs to more than two cells. The sorted
 # buckets show this: the key of such a face is there three times or more.
+# It also stops when the two cells of a face lie on the same side of it. Each
+# of the two cells adds its side to the place of the face, and the sum must be 0.
 function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
     nC = size(cells, 1)
     nV = nC == 0 ? 0 : maximum(cells)
@@ -13089,6 +13134,7 @@ function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
     nShared == 0 || _stop_shared_facets(pts, shared, nShared, "face")
     boundCell = Int[]
     boundLocal = Int[]
+    sides = zeros(Int8, 4 * nC)     # The sum of the sides of the two cells of a face.
     for c in 1:nC, f in 1:4
         fv = _face3(f)
         a = cells[c, fv[1]]; b = cells[c, fv[2]]; d = cells[c, fv[3]]
@@ -13109,7 +13155,16 @@ function _boundary_faces3(cells::Matrix{Int}, pts::Matrix{Float64})
         if i0 + 1 == start[lo + 1] || skeys[i0 + 1] != key
             push!(boundCell, c)
             push!(boundLocal, f)
+        else
+            # Both cells take the vertices in the order lo, mid, hi, so they use the same plane.
+            sides[i0] += _face_side(pts, lo, mid, hi, cells[c, f])
         end
+    end
+    nFold = count(!=(0), sides)
+    if nFold > 0
+        i = findfirst(!=(0), sides)
+        v = searchsortedlast(start, i)      # The bucket that holds the place i.
+        _stop_folded_facets(pts, [v, skeys[i] >> 32, skeys[i] & 0xffffffff], nFold, "face")
     end
     nB = length(boundCell)
     faceVerts = Matrix{Int}(undef, nB, 3)
@@ -14364,6 +14419,7 @@ function _write_level(logBuf::IOBuffer, yamlPath::AbstractString, yamlText::Abst
         faceCellOut = faceCell .- 1
     else
         _check_edge_share(pts3d, edges, c2e)
+        _check_edge_sides(pts3d, cells, edges, c2e)
     end
     if dim == 2 && edgeMk !== nothing
         isBnd = _boundary_edge_flags(c2e, size(edges, 1))

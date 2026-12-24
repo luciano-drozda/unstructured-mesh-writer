@@ -5000,6 +5000,57 @@ let
           run(pts, faces, [100, 100, 100], NamedTuple[(shape = "sphere", center = (0.0, 0.0, 0.0), half_extents = (1.0, 1.0, 1.0), radius = 1.0, marker = 100)]) === nothing)
 end
 
+println("Two cells on the same side of a face or edge")
+let
+    # Two tetrahedra share a face. The fifth point sets the second cell.
+    base = [0.0 0.0 0.0; 1.0 0.0 0.0; 0.0 1.0 0.0; 0.0 0.0 1.0]
+    two = [1 2 3 4; 1 2 3 5]
+    check("same side: a cell on each side passes", errmsg(() -> W._boundary_faces3(two, vcat(base, [0.2 0.2 -0.5]))) === nothing)
+    for (name, point) in (("a fold", [0.2 0.2 0.5]), ("a flat cell", [1.0 1.0 0.0]))
+        e = errmsg(() -> W._boundary_faces3(two, vcat(base, point)))
+        check("same side: $name in 3-D stops with the center of the face",
+              e !== nothing && occursin("faces with both cells on the same side is 1.", e) && occursin("(0.333333, 0.333333, 0.0)", e))
+    end
+    e = errmsg(() -> W._boundary_faces3(two, [0.0 0.0 0.0; 1.0 0.0 0.0; 0.0 1.0 0.0; 1.0 1.0 0.0; 2.0 2.0 0.0]))
+    check("same side: two flat cells on a face stop", e !== nothing && occursin("both cells on the same side is 1.", e))
+    edges = [1 2; 2 3; 1 3; 2 4; 1 4]
+    c2e = [0 1 2; 0 3 4]
+    cells = [1 2 3; 1 2 4]
+    flat(y) = [0.0 0.0 0.0; 2.0 0.0 0.0; 0.0 1.0 0.0; 0.5 y 0.0]
+    check("same side: an edge with a cell on each side passes", errmsg(() -> W._check_edge_sides(flat(-1.0), cells, edges, c2e)) === nothing)
+    for (name, y) in (("a fold", 0.5), ("a flat cell", 0.0))
+        e = errmsg(() -> W._check_edge_sides(flat(y), cells, edges, c2e))
+        check("same side: $name in 2-D stops with the center of the edge",
+              e !== nothing && occursin("edges with both cells on the same side is 1.", e) && occursin("(1.0, 0.0)", e))
+    end
+    # The step that writes a mesh stops too, and it writes no mesh file.
+    foDir = joinpath(dir, "folded")
+    mkpath(foDir)
+    function writeFolded(name, text, spoil!)
+        yf = joinpath(foDir, name * ".yaml")
+        write(yf, text)
+        cfg = W.load_config(yf)
+        res = Base.invokelatest(W._build_mesh, IOBuffer(), cfg)
+        spoil!(res)
+        stem = joinpath(foDir, name)
+        err = errmsg(() -> redirect_stdout(() -> Base.invokelatest(W._write_level, IOBuffer(), yf, text, stem, cfg, res, nothing), devnull))
+        return err, isfile(stem * ".h5")
+    end
+    tri = "mesh_type: triangle\nbox_length: [2.0, 1.0]\nperiodic: [false, false]\nmesh_options:\n  mesh_size: 0.3\n"
+    # A vertex inside the box moves past its neighbors.
+    err, wrote = writeFolded("bad2", tri, res -> begin
+        v = argmin([res.ptMk[i] == 0 ? hypot(res.pts[i, 1] - 1.0, res.pts[i, 2] - 0.5) : Inf for i in 1:size(res.pts, 1)])
+        res.pts[v, 1] += 0.6
+    end)
+    check("same side: a 2-D mesh with a fold is not written", err !== nothing && occursin("on the same side", err) && !wrote)
+    kuhn = "mesh_type: kuhn\nbox_length: [1.0, 1.0, 1.0]\nn_divisions: [2, 2, 2]\nperiodic: [false, false, false]\n"
+    err, wrote = writeFolded("bad3", kuhn, res -> begin
+        v = findfirst(i -> all(==(0.5), res.pts[i, :]), 1:size(res.pts, 1))
+        res.pts[v, 1] = 1.2
+    end)
+    check("same side: a 3-D mesh with a fold is not written", err !== nothing && occursin("on the same side", err) && !wrote)
+end
+
 println("Faces and edges with more than two cells")
 let
     # The face (2, 3, 4) has one cell on each side. A third and a fourth cell add a fault.
