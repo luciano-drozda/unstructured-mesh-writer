@@ -10,7 +10,7 @@ julia --project=. tools/hierarchy_multigrid_check.jl [NAME ...]
 
 Without a name, the script runs all 18 test hierarchies. It exits with code 1 if a check fails.
 
-Spell each name exactly. The script skips an unknown name without a message. If all the names are unknown, it checks nothing and still prints `All checks passed.`
+If a name is unknown, the script prints it with the list of known names. Then it exits with code 1 and runs no check.
 
 ## The model problem
 

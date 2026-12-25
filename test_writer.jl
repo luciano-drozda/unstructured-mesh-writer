@@ -4178,6 +4178,13 @@ begin
             check("multigrid check: the script ran all 10 hierarchies",
                   all(n -> occursin("== $n:", text), ("kuhn_box", "gridsplit_stretched", "gridsplit_step", "kuhn_step", "triangle_step", "tetra_step", "tetra_step_periodic", "kuhn_periodic", "triangle_periodic", "kuhn_fully_periodic")))
             check("multigrid check: the periodic hierarchies were checked for periodic images", count("periodic images", text) >= 3)
+            # one good and one wrong name: nothing runs
+            errFile = joinpath(hierDir, "mg_check.err")
+            bad = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot $script kuhn_box no_such_name`);
+                               stdout = outFile, stderr = errFile))
+            check("multigrid check: an unknown name gives exit code 1", bad.exitcode == 1)
+            check("multigrid check: the message holds the unknown name", occursin("Unknown hierarchy name: no_such_name", read(errFile, String)))
+            check("multigrid check: no check runs when a name is unknown", isempty(read(outFile, String)))
         end
     end
 

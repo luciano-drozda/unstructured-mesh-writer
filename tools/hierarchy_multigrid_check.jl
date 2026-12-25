@@ -27,6 +27,7 @@
 # grow a little with the number of levels on unstructured 3-D meshes.
 # Usage: julia --project=. tools/hierarchy_multigrid_check.jl [NAME ...]
 # NAME is one of the names that _configs() returns. Without a name, the script runs all.
+# An unknown name stops the script with exit code 1.
 using SparseArrays, LinearAlgebra, Random
 using Writer
 import Writer: load_hierarchy, writer_file
@@ -657,10 +658,19 @@ hierarchy:
 end
 
 function run_all()
+    configs = _configs()
+    known = [c[1] for c in configs]
+    names = isempty(ARGS) ? known : ARGS
+    # Stop before any work when a name is wrong. Without this, the script
+    # would skip it and report that all checks passed.
+    unknown = filter(n -> !(n in known), names)
+    if !isempty(unknown)
+        println(stderr, "Unknown hierarchy name: ", join(unknown, ", "))
+        println(stderr, "The known names are: ", join(known, ", "))
+        exit(1)
+    end
     dir = mktempdir()
     failed = String[]
-    configs = _configs()
-    names = isempty(ARGS) ? [c[1] for c in configs] : ARGS
     for (name, text) in configs
         name in names || continue
         yamlPath = joinpath(dir, name * ".yaml")
