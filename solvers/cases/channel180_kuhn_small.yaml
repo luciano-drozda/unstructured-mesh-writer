@@ -1,0 +1,7 @@
+# Small channel for the CPU against GPU check of solvers/channel/: route G.
+mesh_type: kuhn
+box_length: [6.283185307179586, 2.0, 3.141592653589793]
+n_divisions: [24, 32, 24]
+periodic: [true, false, true]
+stretching_first_height: [0.0, 0.0044, 0.0]
+stretching_symmetric: [false, true, false]

@@ -1,0 +1,15 @@
+# Channel flow at Re_tau = 182, route L: boundary layers on both walls, unstructured tetrahedra between them.
+# Half height 1. In wall units: first layer 0.8 high, about 9 between the vertices on a wall. See solvers/channel/.
+mesh_type: tetra
+box_length: [6.283185307179586, 2.0, 3.141592653589793]
+periodic: [true, false, true]
+mesh_options:
+  mesh_size: 0.07
+  max_dihedral: 150.0
+  min_dihedral: 15.0
+  max_vertices: 3000000
+boundary_layers:
+  - walls: [3, 4]
+    first_height: 0.0044
+    growth: 1.2
+    layers: 11

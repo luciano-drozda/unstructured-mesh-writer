@@ -1,0 +1,8 @@
+# Channel flow at Re_tau = 182, route G, refined along x: a resolution check of channel180_kuhn. In wall units:
+# spacing 8.9 along x and 6.0 along z, first cell 0.8 high. See solvers/channel/.
+mesh_type: kuhn
+box_length: [6.283185307179586, 2.0, 3.141592653589793]
+n_divisions: [128, 112, 96]
+periodic: [true, false, true]
+stretching_first_height: [0.0, 0.0044, 0.0]
+stretching_symmetric: [false, true, false]

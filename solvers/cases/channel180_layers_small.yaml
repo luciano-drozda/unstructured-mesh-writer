@@ -1,0 +1,13 @@
+# Small channel for the CPU against GPU check of solvers/channel/: route L.
+mesh_type: tetra
+box_length: [6.283185307179586, 2.0, 3.141592653589793]
+periodic: [true, false, true]
+mesh_options:
+  mesh_size: 0.25
+  max_dihedral: 150.0
+  min_dihedral: 15.0
+boundary_layers:
+  - walls: [3, 4]
+    first_height: 0.0044
+    growth: 1.4
+    layers: 10

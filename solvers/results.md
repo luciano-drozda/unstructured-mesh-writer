@@ -81,6 +81,35 @@ Chebyshev multigrid as a preconditioner for conjugate gradients. The point smoot
 
 The cycle always converges. The iteration count rises with the aspect ratio.
 
+## T21: turbulent channel at Re_tau = 182 (2026-12-25)
+
+This run uses the channel solver of `channel/` (see `channel/README.md`), not `flow.jl`. The box is 2 pi x 2 x pi, periodic in x and z. The reference is the DNS of Lee and Moser (2015) at Re_tau = 182.088. The limits were set before the first cluster run: friction Reynolds number and mean velocity U+ within 5 %, the peak of each Reynolds stress within 10 %. Each run goes from a disturbed start to t = 25 (in half heights over friction velocity) and takes statistics after t = 10.
+
+| | Graded grid (route G) | Layer mesh (route L) | Graded grid, finer along x (check) |
+|---|---|---|---|
+| Config | `channel180_kuhn` | `channel180_layers` | `channel180_kuhn_x128` |
+| Cells / unknowns | 6.19 M / 1.04 M | 3.26 M / 0.54 M | 8.26 M / 1.39 M |
+| Spacing on the wall, in wall units | 11.9 (x), 6.0 (z) | about 9 | 8.9 (x), 6.0 (z) |
+| Largest dihedral angle | 90 deg | 169 deg (core), 150 deg (layers) | 90 deg |
+| Time step / steps | 1.0e-3 / 25 000 | 6.0e-4 / 41 667 | 8.0e-4 / 31 250 |
+| Time per step on the A30 | 0.033 s | 0.019 s | 0.043 s |
+| Friction Reynolds number | +1.1 % | +2.2 % | -0.1 % |
+| U+, worst height | -2.4 % | -3.0 % | +1.6 % |
+| Peak u'u'+ | +7.5 % | +9.0 % | +6.7 % |
+| Peak v'v'+ | -4.8 % | +0.7 % | -3.7 % |
+| Peak w'w'+ | **-11.4 %** | -8.1 % | **-12.2 %** |
+| Peak -u'v'+ | +4.2 % | +8.1 % | +3.8 % |
+| All limits met | no (w'w') | yes | no (w'w') |
+
+Raw results: `results/channel180_*.json`. `channel/compare.py` prints the table and makes the plot from them.
+
+- The layer mesh meets every limit. The graded grid misses the w'w' limit by 1.4 points.
+- The finer spacing along x does not raise w'w'. The cause of the miss is not known. Spanwise spacing, the box size, the averaging time and the common diagonal of the Kuhn tetrahedra were not tested.
+- The statistical error of the averages was not estimated.
+- The layer mesh has slivers in its unstructured core. Its layer cells reach 150 deg. So this run does not test layers with the 166 to 173 deg that the extrusion trial of the plan gave.
+- GPU parity: on small versions of both meshes, ten steps on the CPU and on the A30 differ by less than 1e-15 in velocity and 2e-13 in pressure.
+- Three failures came before these runs. A consistent mass matrix with a lumped velocity correction made the pressure grow at every time step. The extrapolation weights (2, -1) limited the time step. The layer mesh became unbounded at a time step of 1.0e-3 and ran at 6.0e-4.
+
 ## T18: large Poisson solve on the A30
 
 Hierarchy of a sphere in a box, with layers. Smooth-solution error against the interpolated exact solution.
