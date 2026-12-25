@@ -857,7 +857,7 @@ After it builds a `tetra` mesh, the writer checks the boundary faces of each `bo
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
 Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4734 checks and no failure (v0.0.100, 118 parts, 82 outputs compared, on 2 cores in about 99 minutes). See `tools/README.md` for the other tools.
 
-The whole suite takes about 40 minutes on 2 cores. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
+The whole suite took 61 to 99 minutes on 2 cores in the full runs of v0.0.98 to v0.0.100. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
 ```
 julia tools/split_suite.jl parts
