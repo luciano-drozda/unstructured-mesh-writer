@@ -1,5 +1,7 @@
 # Tools
 
+`testing.md` explains how to run the test suite and the test solvers, and gives the results of the last full run.
+
 - `gen_configs.py OUTDIR`: writes the reference config set (groups `structured`, `triangle`, `tetra`, `hierarchy`, `step`).
   The group `hierarchy` has 8 configs that cover every mesh type, with 3 or 4 levels. Each one gives one `.h5` file for each level.
   The group `step` has 6 configs with a backward-facing step: `gridsplit`, `kuhn`, `kuhn` with periodic z, `triangle` with a circle, `tetra` and `tetra` with periodic z. Two of them have a hierarchy.
