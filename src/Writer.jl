@@ -33,10 +33,12 @@ Keys in the YAML file:
     stretching_first_height  gridsplit and kuhn. Error.
     boundary_layers     Error.                  Optional.
     obstacles           Error if not empty.     Optional.
+    size_boxes          Error.                  Optional.
     mesh_options        Error.                  Required.
     step                Optional. Not for       Optional.
                         equilateral.
     hierarchy           Optional.               Optional.
+    extrude             Optional. 2-D types.    Optional. triangle only.
     diff_mode           Optional: adjoint or    Optional: adjoint or
                         tangent. Default:       tangent. Default:
                         adjoint.                adjoint.
@@ -108,6 +110,23 @@ step floor (y = h, x <= xs) has the marker 5 in 2-D and 7 in 3-D. The
 step face (x = xs, y <= h) has the marker 6 in 2-D and 8 in 3-D. The
 lowest marker wins at a shared vertex. The file gets a group domain with
 the attributes kind, step_length and step_height.
+
+The key extrude makes a 3-D mesh of tetrahedra from the 2-D mesh of a
+config. It has the keys length (the span along z) and cells (the number
+of equal steps along z, 2 or more). All other keys describe the 2-D
+mesh. The writer copies the vertices to cells + 1 levels and splits each
+prism into 3 tetrahedra. _extrude_order gives the order that splits
+them. The z direction is periodic. The markers become the 3-D markers.
+A vertex takes the marker 5 or 6 only when it has no other marker.
+An obstacle keeps its 2-D shape name and gets the attribute
+extruded_length. A hierarchy works with boundary frozen only.
+
+The key size_boxes makes the cells smaller in parts of the domain. It is
+a list of boxes. Each box has the keys min and max (2 numbers for
+triangle, 3 for tetra) and size, the target edge length in the box. The
+target size at a point is the smallest of mesh_size, the size from the
+obstacles and the size from each box. Outside a box its size grows by
+grading per unit of distance. A box does not wrap around a periodic side.
 
 Keys in mesh_options:
     mesh_size           Target edge length far from obstacles. Required.
@@ -1118,6 +1137,37 @@ function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, po
     return nothing
 end
 
+# size_box_2d_kernel(px, py, n, boxLo, boxHi, boxSize, nBox, grading, h)
+#
+# Lower the target size at each query point with the size boxes. Inside a
+# box the target size is not above the size of the box. Outside the box this
+# limit grows with the distance to the box. The kernel never raises a size.
+#
+# px: x coordinate of each query point
+# py: y coordinate of each query point
+# n: number of query points
+# boxLo: nBox by 2 array, the low corner of each box
+# boxHi: nBox by 2 array, the high corner of each box
+# boxSize: target size in each box
+# nBox: number of boxes
+# grading: growth of the target size per unit of distance
+# h: length-n array of target sizes, lowered in place
+function size_box_2d_kernel(px, py, n, boxLo, boxHi, boxSize, nBox, grading, h)
+    for i = 1:n
+        x = px[i]
+        y = py[i]
+        s = h[i]
+        # The loop over boxes carries a running minimum.
+        for k = 1:nBox
+            ox = max(max(boxLo[k, 1] - x, x - boxHi[k, 1]), 0.0)
+            oy = max(max(boxLo[k, 2] - y, y - boxHi[k, 2]), 0.0)
+            s = min(s, boxSize[k] + grading * sqrt(ox * ox + oy * oy))
+        end
+        h[i] = s
+    end
+    return nothing
+end
+
 # box_side_vertices_kernel(nx, ny, px, py, vx, vy)
 #
 # Fill the vertices on the four box sides. The order is counterclockwise.
@@ -1714,6 +1764,39 @@ function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx
             d = min(d, sqrt(sx * sx + sy * sy))
         end
         h[i] = min(hMax, hObs + grading * d)
+    end
+    return nothing
+end
+
+# size_box_3d_kernel(px, py, pz, n, boxLo, boxHi, boxSize, nBox, grading, h)
+#
+# The 3-D form of size_box_2d_kernel. Lower the target size at each query
+# point with the size boxes. The kernel never raises a size.
+#
+# px: x coordinate of each query point
+# py: y coordinate of each query point
+# pz: z coordinate of each query point
+# n: number of query points
+# boxLo: nBox by 3 array, the low corner of each box
+# boxHi: nBox by 3 array, the high corner of each box
+# boxSize: target size in each box
+# nBox: number of boxes
+# grading: growth of the target size per unit of distance
+# h: length-n array of target sizes, lowered in place
+function size_box_3d_kernel(px, py, pz, n, boxLo, boxHi, boxSize, nBox, grading, h)
+    for i = 1:n
+        x = px[i]
+        y = py[i]
+        z = pz[i]
+        s = h[i]
+        # The loop over boxes carries a running minimum.
+        for k = 1:nBox
+            ox = max(max(boxLo[k, 1] - x, x - boxHi[k, 1]), 0.0)
+            oy = max(max(boxLo[k, 2] - y, y - boxHi[k, 2]), 0.0)
+            oz = max(max(boxLo[k, 3] - z, z - boxHi[k, 3]), 0.0)
+            s = min(s, boxSize[k] + grading * sqrt(ox * ox + oy * oy + oz * oz))
+        end
+        h[i] = s
     end
     return nothing
 end
@@ -3589,6 +3672,116 @@ function cylinder_face_deviation_3d_kernel(nF::Int64, list, faces, pts, c1, c2, 
     return nothing
 end
 
+# extrude_points_kernel(pts2, nV, nz, lz, out)
+#
+# Copy the points of a 2-D mesh to nz + 1 levels along z. Level k,
+# counted from 0, holds the rows k nV + 1 to (k + 1) nV. Level 0 is at
+# z = 0 and level nz is at z = lz.
+#
+# pts2: array of the 2-D points, x then y
+# nV: number of 2-D points
+# nz: number of equal steps along z
+# lz: length of the extrusion along z
+# out: nV (nz + 1)-by-3 output array
+function extrude_points_kernel(pts2, nV, nz, lz, out)
+    for idx = 1:nV * (nz + 1)
+        k = div(idx - 1, nV)
+        a = mod(idx - 1, nV) + 1
+        out[idx, 1] = pts2[a, 1]
+        out[idx, 2] = pts2[a, 2]
+        # k / nz is 1 at the last level, so its z is lz with no rounding
+        out[idx, 3] = lz * (k / nz)
+    end
+    return nothing
+end
+
+# extrude_cells_kernel(tri, key, nV, nC, nz, cells)
+#
+# Split the prisms of an extruded triangle mesh into tetrahedra, 3 for
+# each prism. The points of one 2-D vertex form a column. The keys order
+# the columns. For the columns a, b, d of a triangle in increasing order
+# of their keys, with 0 for the lower end and 1 for the upper end of a
+# prism, the tetrahedra are (a0, b0, d0, d1), (a0, b0, b1, d1) and
+# (a0, a1, b1, d1). The diagonal of a side face of a prism then goes from
+# the lower end of the column with the smaller key to the upper end of
+# the other. It depends on the two columns only, so two prisms that share
+# a side face split it in the same way. The orientation of the
+# tetrahedra is not fixed here.
+#
+# tri: nC-by-3 cell-to-vertex array of the 2-D mesh, 1-based
+# key: length-nV array. key[a] is m nV + a for a whole number m of 0 or more
+# nV: number of 2-D points
+# nC: number of 2-D cells
+# nz: number of steps along z
+# cells: 3 nC nz-by-4 output array. The prisms of step k of cell c are
+#     the rows 3 (k nC + c) - 2 to 3 (k nC + c)
+function extrude_cells_kernel(tri, key, nV, nC, nz, cells)
+    for idx = 1:nC * nz
+        k = div(idx - 1, nC)
+        c = mod(idx - 1, nC) + 1
+        i = tri[c, 1]
+        j = tri[c, 2]
+        m = tri[c, 3]
+        keyI = key[i]
+        keyJ = key[j]
+        keyM = key[m]
+        # sort the three keys, then take the column number out of each
+        low = min(keyI, keyJ, keyM)
+        high = max(keyI, keyJ, keyM)
+        mid = keyI + keyJ + keyM - low - high
+        a0 = k * nV + mod(low - 1, nV) + 1
+        b0 = k * nV + mod(mid - 1, nV) + 1
+        d0 = k * nV + mod(high - 1, nV) + 1
+        a1 = a0 + nV
+        b1 = b0 + nV
+        d1 = d0 + nV
+        r = 3 * idx - 2
+        cells[r, 1] = a0
+        cells[r, 2] = b0
+        cells[r, 3] = d0
+        cells[r, 4] = d1
+        cells[r + 1, 1] = a0
+        cells[r + 1, 2] = b0
+        cells[r + 1, 3] = b1
+        cells[r + 1, 4] = d1
+        cells[r + 2, 1] = a0
+        cells[r + 2, 2] = a1
+        cells[r + 2, 3] = b1
+        cells[r + 2, 4] = d1
+    end
+    return nothing
+end
+
+# extrude_markers_kernel(colMk, nV, nz, ptMk)
+#
+# Give the points of an extruded mesh their markers. A point takes the
+# marker of its column. A point of a column with no marker takes the
+# marker 5 on the level z = 0 and the marker 6 on the last level. The z
+# direction is periodic, so the markers 5 and 6 never hide the marker of
+# a side, a step or a body. The marker 0 means no marker.
+#
+# colMk: length-nV array with the marker of each column, in 3-D numbers
+# nV: number of 2-D points
+# nz: number of steps along z
+# ptMk: length nV (nz + 1) output array
+function extrude_markers_kernel(colMk, nV, nz, ptMk)
+    for idx = 1:nV * (nz + 1)
+        k = div(idx - 1, nV)
+        a = mod(idx - 1, nV) + 1
+        mk = colMk[a]
+        if mk == 0
+            if k == 0
+                mk = 5
+            end
+            if k == nz
+                mk = 6
+            end
+        end
+        ptMk[idx] = mk
+    end
+    return nothing
+end
+
 # =====================================================================
 # end of computing kernels
 # =====================================================================
@@ -4099,6 +4292,9 @@ function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        boxLo = Ref{Matrix{Float64}}(zeros(0, 2)),
+        boxHi = Ref{Matrix{Float64}}(zeros(0, 2)),
+        boxSize = Ref{Vector{Float64}}(Float64[]),
         stepL = Ref{Float64}(0.0),
         stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
@@ -4511,6 +4707,9 @@ function _bad_cells2!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccx, M.ccy, M.ccR)
     size_field_2d_kernel(M.ccx, M.ccy, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsHx[], M.obsHy[],
                          M.polyStart[], M.polyX[], M.polyY[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+    if !isempty(M.boxSize[])
+        size_box_2d_kernel(M.ccx, M.ccy, n, M.boxLo[], M.boxHi[], M.boxSize[], length(M.boxSize[]), M.grading[], M.hAt)
+    end
     cell_quality_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     hasApex = !isempty(M.apexList[])
@@ -4879,6 +5078,57 @@ function _resolve_mesh_options2(raw)
     (maxVertices >= 100 && maxVertices == floor(maxVertices)) || error("mesh_options['max_vertices'] must be a whole number, 100 or more")
     return (meshSize = meshSize, meshSizeObstacle = meshSizeObs, grading = grading,
             minAngle = minAngle, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices))
+end
+
+# Check the config value of the key size_boxes. L is the box of the domain. Return a NamedTuple
+# with the low corners, the high corners and the sizes, or nothing when the list is empty.
+function _resolve_size_boxes(raw, L::Tuple)
+    raw isa AbstractVector || error("'size_boxes' must be a list of boxes, each with the keys min, max and size")
+    isempty(raw) && return nothing
+    dim = length(L)
+    lo = zeros(Float64, length(raw), dim)
+    hi = zeros(Float64, length(raw), dim)
+    sz = zeros(Float64, length(raw))
+    finite(v) = v isa Real && !(v isa Bool) && isfinite(v)
+    for (i, box) in enumerate(raw)
+        box isa AbstractDict || error("size_boxes[$i] must be a mapping with the keys min, max and size")
+        for k in keys(box)
+            k in ("min", "max", "size") || error("size_boxes[$i]: unknown key '$k'. Valid keys: min, max, size")
+        end
+        for k in ("min", "max", "size")
+            haskey(box, k) || error("size_boxes[$i]: '$k' is required")
+        end
+        for (key, out) in (("min", lo), ("max", hi))
+            v = box[key]
+            (v isa AbstractVector && length(v) == dim && all(finite, v)) ||
+                error("size_boxes[$i]: '$key' needs $dim numbers, got $(repr(v))")
+            for d in 1:dim
+                out[i, d] = v[d]
+            end
+        end
+        v = box["size"]
+        (finite(v) && v > 0) || error("size_boxes[$i]: 'size' must be a number greater than 0, got $(repr(v))")
+        sz[i] = v
+        for d in 1:dim
+            lo[i, d] < hi[i, d] || error("size_boxes[$i]: 'min' must be below 'max' on every axis")
+            (lo[i, d] < L[d] && hi[i, d] > 0) || error("size_boxes[$i]: the box does not overlap the domain")
+        end
+    end
+    return (lo = lo, hi = hi, size = sz)
+end
+
+# Return the size boxes of a config in the coordinates of the mesher, or nothing. The mesher
+# coordinates are the config coordinates minus shift.
+function _size_boxes(cfg, shift)
+    haskey(cfg, "size_boxes") || return nothing
+    B = cfg["size_boxes"]
+    lo = copy(B.lo)
+    hi = copy(B.hi)
+    for i in axes(lo, 1), d in axes(lo, 2)
+        lo[i, d] -= shift[d]
+        hi[i, d] -= shift[d]
+    end
+    return (lo = lo, hi = hi, size = copy(B.size))
 end
 
 # ── Polygon bodies in 2-D ───────────────────────────────────────────────
@@ -5655,7 +5905,8 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                              polyStart::Vector{Int} = ones(Int, length(obsKind) + 1),
                              polyX::Vector{Float64} = Float64[], polyY::Vector{Float64} = Float64[],
-                             touch::Vector{Int} = zeros(Int, length(obsKind)))
+                             touch::Vector{Int} = zeros(Int, length(obsKind)),
+                             sizeBoxes = nothing)
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (perX || perY) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -5749,6 +6000,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     M.obsTouch[] = touch
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading
     M.stepL[] = stepL; M.stepH[] = stepH
+    if sizeBoxes !== nothing
+        M.boxLo[] = sizeBoxes.lo; M.boxHi[] = sizeBoxes.hi; M.boxSize[] = sizeBoxes.size
+    end
     M.ratioBound[] = 1.0 / (2.0 * sind(minAngle))
     ccx = 0.5 * Lx
     ccy = 0.5 * Ly
@@ -6024,6 +6278,9 @@ function _new_mesher3(capV::Int, capC::Int, capS::Int, capSF::Int, maxVertices::
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        boxLo = Ref{Matrix{Float64}}(zeros(0, 3)),
+        boxHi = Ref{Matrix{Float64}}(zeros(0, 3)),
+        boxSize = Ref{Vector{Float64}}(Float64[]),
         stepL = Ref{Float64}(0.0),
         stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
@@ -8039,6 +8296,9 @@ function _bad_cells3!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccx, M.ccy, M.ccz, M.ccR)
     size_field_3d_kernel(M.ccx, M.ccy, M.ccz, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsCz[],
                          M.obsHx[], M.obsHy[], M.obsHz[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+    if !isempty(M.boxSize[])
+        size_box_3d_kernel(M.ccx, M.ccy, M.ccz, n, M.boxLo[], M.boxHi[], M.boxSize[], length(M.boxSize[]), M.grading[], M.hAt)
+    end
     cell_quality_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     for k in 1:n
@@ -9100,7 +9360,8 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                               touch::Vector{Int} = zeros(Int, length(obsKind)),
-                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)),
+                              sizeBoxes = nothing)
     nTry = any(!=(0), touch) ? 6 : 1
     try
         for t in 0:nTry - 1
@@ -9108,7 +9369,7 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
             try
                 return _triangulate_domain3_once(logBuf, L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
                                                  hMax, hObs, grading, ratioBound, sweeps, maxVertices, minDihedral, maxDihedral,
-                                                 stepL, stepH, touch, obsOff)
+                                                 stepL, stepH, touch, obsOff, sizeBoxes)
             catch err
                 msg = err isa ErrorException ? err.msg : ""
                 retry = startswith(msg, "internal error") || startswith(msg, "two vertices coincide")
@@ -9130,7 +9391,8 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                               touch::Vector{Int} = zeros(Int, length(obsKind)),
-                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)),
+                              sizeBoxes = nothing)
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -9142,6 +9404,9 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
     M.nObs[] = nObs
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading; M.ratioBound[] = ratioBound
     M.stepL[] = stepL; M.stepH[] = stepH
+    if sizeBoxes !== nothing
+        M.boxLo[] = sizeBoxes.lo; M.boxHi[] = sizeBoxes.hi; M.boxSize[] = sizeBoxes.size
+    end
     # The lattice quantum and the fine quantum are powers of two.
     e = ceil(Int, log2(max(L[1], L[2], L[3])))
     qLat = 2.0^(e - 38)
@@ -10952,7 +11217,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
         red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height,
-        polyStart, polyX, polyY, touch)
+        polyStart, polyX, polyY, touch, _size_boxes(cfg, red.shift))
     nR = size(ptsR2, 1)
     ptsR = zeros(Float64, nR, 3)
     ptsR[:, 1] = ptsR2[:, 1] .+ red.shift[1]
@@ -11122,13 +11387,21 @@ function _route_l_layers_record(L, pts3d::Matrix{Float64}, cells::Matrix{Int}, d
         cen[c, a] += pts3d[cells[c, k], a]
     end
     cen ./= (dim + 1)
+    # The walls of an extruded mesh are the walls of the 2-D mesh. The distance is the distance in x and y.
+    wallDim = dim
+    ptsW = pts3d
+    if hasproperty(L, :extruded)
+        wallDim = 2
+        ptsW = hcat(pts3d[:, 1:2], zeros(Float64, n))
+        cen[:, 3] .= 0.0
+    end
     wdV = fill(Inf, n)
     wdC = fill(Inf, nC)
     feetV = zeros(Float64, n, 3); distV = zeros(Float64, n)
     feetC = zeros(Float64, nC, 3); distC = zeros(Float64, nC)
     for w in L.walls
-        _wall_distance_to!(w, pts3d, dim, feetV, distV)
-        _wall_distance_to!(w, cen, dim, feetC, distC)
+        _wall_distance_to!(w, ptsW, wallDim, feetV, distV)
+        _wall_distance_to!(w, cen, wallDim, feetC, distC)
         wdV .= min.(wdV, distV)
         wdC .= min.(wdC, distC)
     end
@@ -11363,7 +11636,7 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
         step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height,
-        polyStart, polyX, polyY, touch)
+        polyStart, polyX, polyY, touch, _size_boxes(cfg, (0.0, 0.0)))
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
@@ -12257,7 +12530,8 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR,
+        _size_boxes(cfg, red.shift))
     nR = size(ptsR0, 1)
     ptsR = zeros(Float64, nR, 3)
     for a in 1:3
@@ -12493,7 +12767,8 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
         L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch,
+        zeros(Float64, length(obsKind)), _size_boxes(cfg, (0.0, 0.0, 0.0)))
     _log(logBuf, "  tetra: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  dihedral angles: smallest $(round(info.minDihedralDeg, digits = 2)), largest $(round(info.maxDihedralDeg, digits = 2)) degrees")
     _log(logBuf, "  cells with a dihedral angle below $(info.goalDeg) degrees: $(info.nBelowStart) before the flips, $(info.nBelowGoal) at the end ($(info.flipsDone) flips)")
@@ -12585,6 +12860,196 @@ function _grid_edge_markers(res, edges::Matrix{Int})
         return _edge_markers_grid_2d(edges, nx, ny)
     end
     return nothing
+end
+
+# ── Extrusion of a 2-D mesh ───────────────────────────────────────
+#
+# The key extrude makes a 3-D mesh of tetrahedra from a finished 2-D mesh
+# of triangles. The geometry has the same cross-section over the whole
+# span. The z direction is periodic. The 2-D mesh does not change.
+
+# Check the config value of the key extrude. Return a NamedTuple with the
+# fields length and cells.
+function _resolve_extrude(raw)
+    raw isa AbstractDict || error("'extrude' must be a mapping with the keys length and cells")
+    known = ("length", "cells")
+    for k in keys(raw)
+        k in known || error("extrude: unknown key '$k'. Valid keys: $(join(known, ", "))")
+    end
+    for k in known
+        haskey(raw, k) || error("extrude: '$k' is required")
+    end
+    len = raw["length"]
+    (len isa Real && !(len isa Bool) && isfinite(len) && len > 0) ||
+        error("extrude['length'] must be a number greater than 0, got $(repr(len))")
+    n = raw["cells"]
+    (n isa Integer && !(n isa Bool) && 2 <= n <= 10^6) ||
+        error("extrude['cells'] must be a whole number from 2 to 1000000, got $(repr(n))")
+    return (length = Float64(len), cells = Int(n))
+end
+
+# Return the 3-D marker for a marker of a 2-D mesh. The box sides 4
+# (left), 2 (right), 1 (bottom) and 3 (top) become the box faces 1, 2, 3
+# and 4. The step markers 5 and 6 become 7 and 8. The obstacle marker
+# 10 + i becomes 100 + i.
+function _extrude_marker(m::Int)
+    m >= 10 && return m + 90
+    m == 0 && return 0
+    return (3, 2, 4, 1, 7, 8)[m]
+end
+
+# Return the record of a 2-D obstacle after the extrusion by lz. It keeps
+# the shape name. The center and the half extents get a third entry.
+function _extrude_obstacle(obs, lz::Float64)
+    half = hasproperty(obs, :half_extents) ? (obs.half_extents[1], obs.half_extents[2], 0.5 * lz) :
+           (obs.radius, obs.radius, 0.5 * lz)
+    new = merge(obs, (center = (obs.center[1], obs.center[2], 0.5 * lz), half_extents = half,
+                      marker = _extrude_marker(obs.marker), extruded_length = lz))
+    hasproperty(obs, :wall) && (new = merge(new, (wall = _extrude_marker(obs.wall),)))
+    return new
+end
+
+# Return the place of each column in the order that splits the prisms. A
+# prism whose triangle has a short edge gets flat tetrahedra when the third
+# column comes between the two columns of that edge. The function therefore
+# joins the vertices in the order of the edge lengths, shortest first, and
+# puts the two groups of an edge next to each other. Each wall-normal column
+# of a layer mesh then stays together. The order works on the periodic
+# master of each vertex, so the two sides of a periodic axis get the same
+# diagonals.
+#
+# pts2: the 2-D points. edges: the vertices of each edge. master: the master
+# of each vertex. The result holds the place of the master of each vertex.
+function _extrude_order(pts2::Matrix{Float64}, edges::Matrix{Int}, master::Vector{Int})
+    nV = size(pts2, 1)
+    nE = size(edges, 1)
+    len2 = zeros(Float64, nE)
+    for e in 1:nE
+        a = edges[e, 1]; b = edges[e, 2]
+        len2[e] = (pts2[a, 1] - pts2[b, 1])^2 + (pts2[a, 2] - pts2[b, 2])^2
+    end
+    # A group is a chain of vertices. Its root holds the first and the last one.
+    parent = collect(1:nV)
+    last = collect(1:nV)
+    follow = zeros(Int, nV)
+    function root(v::Int)
+        while parent[v] != v
+            parent[v] = parent[parent[v]]
+            v = parent[v]
+        end
+        return v
+    end
+    for e in sortperm(len2)
+        a = root(master[edges[e, 1]]); b = root(master[edges[e, 2]])
+        a == b && continue
+        follow[last[a]] = b
+        last[a] = last[b]
+        parent[b] = a
+    end
+    place = zeros(Int, nV)
+    n = 0
+    for v in 1:nV
+        (master[v] == v && parent[v] == v) || continue
+        w = v
+        while w != 0
+            n += 1
+            place[w] = n
+            w = follow[w]
+        end
+    end
+    return Int[place[master[v]] for v in 1:nV]
+end
+
+# Extrude the result record of a 2-D builder. Return the record of the
+# 3-D mesh and the config of that mesh. The config is a copy with three
+# entries for each axis key.
+#
+# _extrude_order gives the order of the columns that splits the prisms.
+function _extrude_mesh(logBuf::IOBuffer, cfg::Dict, res)
+    lz = cfg["extrude"].length
+    nz = cfg["extrude"].cells
+    pts2 = res.pts[:, 1:2]
+    tri = res.cells::Matrix{Int}
+    nV = size(pts2, 1)
+    nC = size(tri, 1)
+    nV3 = nV * (nz + 1)
+    nC3 = 3 * nC * nz
+    _log(logBuf, "Extruding $nC triangles by $lz along z in $nz steps: $nV3 vertices, $nC3 tetrahedra …")
+    nC3 < 2^31 || error("extrude: the mesh would have $nC3 cells. The limit is below 2^31.")
+    need = _memory_estimate(3, Float64(nC3))
+    have = Float64(Sys.total_memory())
+    need > have && error("extrude: the estimate of the peak memory is $(round(need / 2.0^30, digits = 1)) GiB for $nC3 cells. " *
+                         "The machine has $(round(have / 2.0^30, digits = 1)) GiB. Use fewer steps or a coarser mesh.")
+
+    # The periodic partners of the 2-D mesh, and the key of each column.
+    perPairs = _periodic_pairs(IOBuffer(), hcat(pts2, zeros(Float64, nV)), res.boxSize, cfg["periodic"])
+    master = collect(1:nV)
+    for members in values(_periodic_groups(perPairs))
+        first = minimum(members) + 1
+        for v in members
+            master[v + 1] = first
+        end
+    end
+    for c in 1:nC
+        a = master[tri[c, 1]]; b = master[tri[c, 2]]; d = master[tri[c, 3]]
+        (a == b || b == d || a == d) &&
+            error("extrude: a periodic axis of the 2-D mesh is only one cell wide. Use at least 2 cells across it.")
+    end
+    if res.edges === nothing
+        edges, _ = _build_edge_registry(tri, 2)
+    else
+        edges = res.edges::Matrix{Int}
+    end
+    place = _extrude_order(pts2, edges, master)
+    key = Int[(place[a] - 1) * nV + a for a in 1:nV]
+
+    # The marker of each column is the lowest marker of the boundary edges of its vertex.
+    edgeMk = _grid_edge_markers(res, edges)
+    colMk = zeros(Int, nV)
+    for e in 1:size(edges, 1)
+        edgeMk[e] == 0 && continue
+        mk = _extrude_marker(Int(edgeMk[e]))
+        for a in (edges[e, 1], edges[e, 2])
+            colMk[a] = colMk[a] == 0 ? mk : min(colMk[a], mk)
+        end
+    end
+
+    pts = zeros(Float64, nV3, 3)
+    extrude_points_kernel(pts2, nV, nz, lz, pts)
+    cells = zeros(Int, nC3, 4)
+    extrude_cells_kernel(tri, key, nV, nC, nz, cells)
+    meas = zeros(Float64, nC3)
+    signed_measure_3d_kernel(cells, pts, nC3, meas)
+    fix_orientation_kernel(meas, nC3, 4, cells)
+    ptMk = zeros(Int32, nV3)
+    extrude_markers_kernel(colMk, nV, nz, ptMk)
+
+    obstacles = NamedTuple[_extrude_obstacle(o, lz) for o in res.obstacles]
+    # A cell of a prism has the layer number of its triangle. The wall
+    # distance does not depend on z. _route_l_layers_record computes it.
+    layers = res.layers
+    if layers !== nothing
+        cellLayer = Int32[layers.cellLayer[mod(div(i - 1, 3), nC) + 1] for i in 1:nC3]
+        records = [merge(r, (walls = Int[_extrude_marker(m) for m in r.walls],)) for r in layers.records]
+        layers = merge(layers, (records = records, cellLayer = cellLayer, nOuterCells = count(==(0), cellLayer),
+                                extruded = true))
+    end
+
+    cfg3 = copy(cfg)
+    box = (cfg["box_length"]..., lz)
+    cfg3["dim"] = 3
+    cfg3["box_length"] = box
+    cfg3["periodic"] = (cfg["periodic"]..., true)
+    # A graded grid has no graded z axis.
+    if haskey(cfg, "stretching_first_height")
+        cfg3["stretching_first_height"] = Float64[cfg["stretching_first_height"]; 0.0]
+        cfg3["stretching_ratio"] = Float64[cfg["stretching_ratio"]; 1.0]
+        cfg3["stretching_symmetric"] = Bool[cfg["stretching_symmetric"]; false]
+    end
+    res3 = _builder_result(pts, cells, ptMk, nothing, nothing, nothing, obstacles, box, nothing, :none, (),
+                           res.step, layers)
+    # The field extruded tells the refinement that the markers 5 and 6 give way to other markers.
+    return merge(res3, (extruded = true,)), cfg3
 end
 
 # ── Hierarchy: nested refinement ────────────────────────────────────────
@@ -13010,10 +13475,6 @@ end
 # side, and the lowest number wins. The function returns 0 when no rule
 # applies.
 function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, a::Int, b::Int, c::Int, step = nothing, wallBodies = ())
-    ma = Int(ptMk[a])
-    if ma >= 100 && ma == ptMk[b] && ma == ptMk[c]
-        return ma
-    end
     tol = 1e-9 * max(box[1], box[2], box[3])
     for d in 1:3
         if abs(pts[a, d]) < tol && abs(pts[b, d]) < tol && abs(pts[c, d]) < tol
@@ -13022,6 +13483,12 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
         if abs(pts[a, d] - box[d]) < tol && abs(pts[b, d] - box[d]) < tol && abs(pts[c, d] - box[d]) < tol
             return 2 * d
         end
+    end
+    # A face with three vertices of one body. The box sides above have priority. On a z side of an extruded
+    # mesh, a cell of the 2-D mesh can have all of its vertices on a body.
+    ma = Int(ptMk[a])
+    if ma >= 100 && ma == ptMk[b] && ma == ptMk[c]
+        return ma
     end
     # A face on the step floor or on the step face. The box sides above
     # have priority.
@@ -13062,15 +13529,17 @@ function _boundary_face_marker3(pts::Matrix{Float64}, ptMk::Vector{Int32}, box, 
     return 0
 end
 
-# Return the boxes of the bodies on a wall, with their markers. The list is empty for a mesh with no such body.
+# Return the boxes of the bodies on a wall, with their markers. The list also holds every extruded body,
+# because such a body reaches from the box face 5 to the box face 6. It is empty for a mesh with no such body.
 function _wall_bodies3(obstacles)
     out = NamedTuple[]
     for obs in obstacles
-        hasproperty(obs, :wall) || continue
+        extruded = hasproperty(obs, :extruded_length)
+        hasproperty(obs, :wall) || extruded || continue
         # A face of a round body has vertices on the rim, so the test uses the box that holds the body.
         half = hasproperty(obs, :half_extents) ? collect(obs.half_extents) : fill(Float64(obs.radius), 3)
         push!(out, (lo = collect(obs.center) .- half, hi = collect(obs.center) .+ half, marker = obs.marker,
-                    round = obs.shape != "box"))
+                    round = extruded || obs.shape != "box"))
     end
     return out
 end
@@ -13265,6 +13734,9 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
     nNoMarker = 0
     firstBad = zeros(Float64, 3, 3)
     wallBodies = _wall_bodies3(res.obstacles)
+    # In an extruded mesh, the markers of the z faces give way to all other markers.
+    extruded = hasproperty(res, :extruded)
+    weak(x) = extruded && (x == 5 || x == 6)
     for c in 1:nC, f in 1:4
         nbr[c, f] == 0 || continue
         fv = _face3(f)
@@ -13276,8 +13748,12 @@ function _refine_mesh3(res, fixedDiagonal::Int = 0, project::Bool = false)
         end
         for (p, q) in ((fv[1], fv[2]), (fv[1], fv[3]), (fv[2], fv[3]))
             m = nV + c2e[c, localEdge[p, q]] + 1
-            cur = ptMkF[m]
-            ptMkF[m] = cur == 0 ? Int32(mk) : Int32(min(Int(cur), mk))
+            cur = Int(ptMkF[m])
+            if cur == 0 || (weak(cur) && !weak(mk))
+                ptMkF[m] = Int32(mk)
+            elseif !weak(mk) || weak(cur)
+                ptMkF[m] = Int32(min(cur, mk))
+            end
         end
     end
     nNoMarker == 0 || error("hierarchy: $nNoMarker boundary faces have no marker. The marker rule found neither an obstacle nor a box side. The first one has its vertices at $(firstBad[1, :]), $(firstBad[2, :]), $(firstBad[3, :]).")
@@ -13297,11 +13773,13 @@ end
 function _obstacle_capture(obstacles, box::Tuple, dim::Int, totalVolume::Float64, step = nothing)
     exact = 0.0
     for obs in obstacles
+        # An extruded 2-D shape has the volume of its area times its length.
+        span = hasproperty(obs, :extruded_length) ? obs.extruded_length : 1.0
         if obs.shape == "circle"
             # A circle on a wall is a half disk.
-            exact += (hasproperty(obs, :wall) ? 0.5 : 1.0) * pi * obs.radius^2
+            exact += (hasproperty(obs, :wall) ? 0.5 : 1.0) * pi * obs.radius^2 * span
         elseif obs.shape in _polygon_shapes_2d()
-            exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y)))
+            exact += 0.5 * abs(_polygon_area2x(collect(Float64, obs.outline.x), collect(Float64, obs.outline.y))) * span
         elseif obs.shape == "sphere"
             exact += 4.0 / 3.0 * pi * obs.radius^3
         elseif obs.shape == "cylinder"
@@ -13510,6 +13988,26 @@ function _check_config(cfg)
             # Red refinement halves the layer heights. Level 0 holds 2^(levels - 1) times the first height.
             cfg["boundary_layers"] = _resolve_boundary_layers(rawLayers, 2.0^(H.levels - 1))
         end
+    end
+    # ---- Extrusion. A config without the key stays without it.
+    if get(cfg, "extrude", nothing) !== nothing
+        dim == 2 || error("'extrude' is not valid for mesh_type='$mt'. It makes a 3-D mesh from a 2-D mesh.")
+        cfg["extrude"] = _resolve_extrude(cfg["extrude"])
+        cfg["hierarchy"] !== nothing && cfg["hierarchy"].boundary == "projected" &&
+            error("hierarchy: 'boundary: projected' does not work with 'extrude' yet. Use frozen.")
+    else
+        delete!(cfg, "extrude")
+    end
+    # ---- Size boxes. A config without the key stays without it.
+    boxes = nothing
+    if get(cfg, "size_boxes", nothing) !== nothing
+        structured && error("'size_boxes' is not valid for mesh_type='$mt'. A structured grid has no mesher.")
+        boxes = _resolve_size_boxes(cfg["size_boxes"], cfg["box_length"])
+    end
+    if boxes === nothing
+        delete!(cfg, "size_boxes")
+    else
+        cfg["size_boxes"] = boxes
     end
     cfg["mesh_type"] = mt
     cfg["dim"] = dim
@@ -13861,8 +14359,10 @@ function load_mesh(path::AbstractString)
                 oa = attrs(og)
                 shape = String(oa["shape"])
                 extent = haskey(oa, "radius") ? Float64(oa["radius"]) : Float64.(oa["half_extents"])
-                push!(obstacles, (shape = shape, marker = Int(oa["marker"]),
-                                  center = Float64.(oa["center"]), extent = extent))
+                record = (shape = shape, marker = Int(oa["marker"]), center = Float64.(oa["center"]), extent = extent)
+                haskey(oa, "extruded_length") &&
+                    (record = merge(record, (extrudedLength = Float64(oa["extruded_length"]),)))
+                push!(obstacles, record)
             end
         end
         step = nothing
@@ -13948,9 +14448,9 @@ end
 # Return the value of the HDF5 attribute mesh_type. It names the cell
 # type: triangle for every 2-D mesh and tetra for
 # every 3-D mesh. The config key mesh_type records how the mesh was made.
-function _h5_mesh_type(meshType::AbstractString)
-    (meshType == "kuhn" || meshType == "tetra") && return "tetra"
-    return "triangle"
+# An extruded mesh has a 2-D mesh_type and the dimension 3.
+function _h5_mesh_type(dim::Int)
+    return dim == 3 ? "tetra" : "triangle"
 end
 
 # Return the name of the top XDMF grid. It is the same for every mesh
@@ -14006,7 +14506,7 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                     obstacles::Vector, hier, step = nothing, topo = nothing, layers = nothing)
     h5open(h5Path, "w") do f
         attrs(f)["schema_version"] = 1
-        attrs(f)["mesh_type"] = _h5_mesh_type(meshType)
+        attrs(f)["mesh_type"] = _h5_mesh_type(dim)
         attrs(f)["dimension"] = dim
         attrs(f)["box_length"] = collect(box)
         attrs(f)["n_vertices"] = size(pts, 1)
@@ -14128,6 +14628,8 @@ function write_hdf5(logBuf::IOBuffer, h5Path, meshType, pts, cells, edges, c2e, 
                     attrs(og)["cylinder_radius"] = obs.radius
                     attrs(og)["half_length"] = obs.half_length
                 end
+                # Only a body of an extruded mesh has this attribute. It is its length along z.
+                haskey(obs, :extruded_length) && (attrs(og)["extruded_length"] = obs.extruded_length)
                 # The box side that a 2-D body touches. Only a body on a wall has this attribute.
                 haskey(obs, :wall) && (attrs(og)["wall"] = obs.wall)
                 if haskey(obs, :outline)
@@ -14574,6 +15076,7 @@ end
 # levels.
 function writer_engine_entries(cfg::Dict)
     entries = [Symbol("_build_" * cfg["mesh_type"]), :_write_level]
+    haskey(cfg, "extrude") && push!(entries, :_extrude_mesh)
     cfg["hierarchy"] === nothing || push!(entries, :_write_hierarchy)
     return entries
 end
@@ -14742,6 +15245,8 @@ function writer_program_text(cfg::Dict, base::AbstractString, yamlText::Abstract
     writeLine = cfg["hierarchy"] === nothing ?
         "    _write_level(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res, nothing)" :
         "    _write_hierarchy(logBuf, $(repr(yamlName)), _program_yaml(), stem, cfg, res)"
+    # The extrusion changes the mesh and the config, so it comes between the two.
+    extrudeLines = haskey(cfg, "extrude") ? ["    res, cfg = _extrude_mesh(logBuf, cfg, res)"] : String[]
     return join([
         "# Mesh program for the config $yamlName.",
         "# Generated by Writer $versionText. Do not edit this file. Generate it again.",
@@ -14778,6 +15283,7 @@ function writer_program_text(cfg::Dict, base::AbstractString, yamlText::Abstract
         "    cfg = _program_config()",
         "    _log(logBuf, \"Building '\$(cfg[\"mesh_type\"])' mesh …\")",
         "    res = _build_$(cfg["mesh_type"])(logBuf, cfg)",
+        extrudeLines...,
         writeLine,
         "    return nothing",
         "end",
@@ -14850,7 +15356,8 @@ end
 # changed and the derivative file exists, STADE does not run. Return true
 # when STADE ran.
 function writer_make_derivative(cfg::Dict, outDir::AbstractString, base::AbstractString)
-    rootName = writer_root_name(cfg["mesh_type"])
+    # An extruded mesh has tetrahedra, so it takes the root kernel of the type tetra.
+    rootName = writer_root_name(haskey(cfg, "extrude") ? "tetra" : cfg["mesh_type"])
     mode = cfg["diff_mode"]
     stage1 = joinpath(outDir, rootName * ".jl")
     stage2 = joinpath(outDir, base * "_" * mode * ".jl")
