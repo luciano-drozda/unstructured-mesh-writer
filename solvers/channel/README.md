@@ -1,10 +1,12 @@
 # Channel flow at Re_tau = 182
 
-This folder holds a solver for turbulent channel flow on tetrahedra. It tests whether the two mesh routes of the
+This folder holds a solver for turbulent channel flow on tetrahedra. It tests whether the mesh routes of the
 writer give correct turbulence statistics. The reference is the DNS of Lee and Moser (2015).
 
 - Route G: `../cases/channel180_kuhn.yaml`, a graded grid of Kuhn tetrahedra.
 - Route L: `../cases/channel180_layers.yaml`, boundary layers on both walls and unstructured tetrahedra between them.
+- Route E: `../cases/channel180_extruded.yaml` and `../cases/channel180_extruded_z96.yaml`, a 2-D mesh with layers,
+  extruded along z with the key `extrude`.
 
 ## Method
 
@@ -54,7 +56,8 @@ the exact solution, a turbulent start over 800 steps and the state file.
 
 `PARAMS["mode"]` is `run` (production), `check` (GPU parity and timing) or `probe` (short runs at several time
 steps). Time steps that ran: 1.0e-3 for `channel180_kuhn`, 8.0e-4 for `channel180_kuhn_x128` and 6.0e-4 for
-`channel180_layers`, which became unbounded at 1.0e-3. The results are in `../results.md` (T21).
+`channel180_layers`, which became unbounded at 1.0e-3. The extruded cases ran at 6.0e-4. The results are in
+`../results.md` (T21).
 
 The job keeps the mesh and the state of the run in `$WORK/channel_ckpt`. A later job with the same `case` and `tag`
 continues the run.

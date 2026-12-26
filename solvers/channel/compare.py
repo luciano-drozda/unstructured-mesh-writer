@@ -76,7 +76,9 @@ def plot(results, dns, out):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     labels = {"channel180_kuhn": "graded grid (route G)", "channel180_layers": "layer mesh (route L)",
-              "channel180_kuhn_x128": "graded grid, finer along x (check)"}
+              "channel180_kuhn_x128": "graded grid, finer along x (check)",
+              "channel180_extruded": "extruded mesh (route E)",
+              "channel180_extruded_z96": "extruded mesh, finer along z"}
     fig, ax = plt.subplots(1, 3, figsize=(15, 4.4))
     for a in ax[:2]:
         a.set_xscale("log")

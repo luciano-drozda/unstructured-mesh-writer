@@ -110,6 +110,33 @@ Raw results: `results/channel180_*.json`. `channel/compare.py` prints the table 
 - GPU parity: on small versions of both meshes, ten steps on the CPU and on the A30 differ by less than 1e-15 in velocity and 2e-13 in pressure.
 - Three failures came before these runs. A consistent mass matrix with a lumped velocity correction made the pressure grow at every time step. The extrapolation weights (2, -1) limited the time step. The layer mesh became unbounded at a time step of 1.0e-3 and ran at 6.0e-4.
 
+### Extruded meshes, route E (2026-12-26)
+
+The same solver, box, limits, times and DNS, on 2-D triangle meshes with layers on both walls that the key `extrude` turned into tetrahedra. The first layer, the growth and the number of layers are those of route L. Both runs use a time step of 6.0e-4 and 41 667 steps.
+
+| | Route E, 64 cells along z | Route E, 96 cells along z | Route L, for comparison |
+|---|---|---|---|
+| Config | `channel180_extruded` | `channel180_extruded_z96` | `channel180_layers` |
+| Cells / unknowns | 3.12 M / 0.53 M | 4.68 M / 0.79 M | 3.26 M / 0.54 M |
+| Spacing on the wall, in wall units | 9.0 (x), 8.9 (z) | 9.0 (x), 6.0 (z) | about 9 |
+| Largest dihedral angle | 144 deg | 138 deg | 169 deg |
+| Time per step on the A30 | 0.016 s | 0.023 s | 0.019 s |
+| Friction Reynolds number | -1.2 % | -0.5 % | +2.2 % |
+| U+, worst height | +4.8 % | +3.0 % | -3.0 % |
+| Peak u'u'+ | **+16.2 %** | +5.7 % | +9.0 % |
+| Peak v'v'+ | -6.1 % | -4.4 % | +0.7 % |
+| Peak w'w'+ | **-14.0 %** | **-10.1 %** | -8.1 % |
+| Peak -u'v'+ | +5.7 % | +3.4 % | +8.1 % |
+| All limits met | no (u'u', w'w') | no (w'w') | yes |
+
+- With the resolution of route L, the extruded mesh misses two limits. A finer span step brings every quantity closer to the DNS. Only w'w' stays out, by 0.1 point.
+- So at equal cell count the extruded mesh is less accurate than route L in this test. A span step of 6 wall units needs 44 % more cells than route L.
+- The first run was made before the second one was planned. The second run changes the number of cells along z and nothing else.
+- The statistical error of the averages was not estimated. A miss of 0.1 point can be inside that error.
+- The first 2-D mesh has a mean wall spacing of 9.0 wall units, with a range of 5.9 to 11.8. A finer spacing along x was not tested.
+- GPU parity: on a small extruded mesh, ten steps on the CPU and on the A30 differ by less than 1e-15 in velocity and 2e-13 in pressure.
+- Jobs 2142674 and 2142676.
+
 ## T18: large Poisson solve on the A30
 
 Hierarchy of a sphere in a box, with layers. Smooth-solution error against the interpolated exact solution.
