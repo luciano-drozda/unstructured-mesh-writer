@@ -9,6 +9,9 @@ The hill of Mellen et al. (2000) has the height 1. The period is 9, the channel 
 The configs move the crest to x = 4.5, so the hill is one polygon that stands on the floor. The writer needs no
 new feature for it. The coordinate of the literature, with the crest at 0, is (x - 4.5) mod 9.
 
+The config `hill5600_box` adds one size box behind the hill top, from x/h = 0 to 2 and y = 0.55 to 1.25. The target
+size in the box is 0.035, half of the size in the rest of the core. The other settings equal those of `hill5600`.
+
 ## Method
 
 - Kernels, time step and multigrid: `../channel/`.
@@ -20,7 +23,7 @@ new feature for it. The coordinate of the literature, with the crest at 0, is (x
 
 | File | Content |
 |---|---|
-| `make_config.py` | Writes `../cases/hill5600.yaml` and `../cases/hill5600_small.yaml` |
+| `make_config.py` | Writes `hill5600.yaml`, `hill5600_box.yaml` and `hill5600_small.yaml` in `../cases/` |
 | `hill.jl` | Geometry, initial velocity, sample lines, profiles |
 | `run_job.jl` | Main script of the cluster jobs |
 | `test_hill.jl` | CPU tests |
@@ -35,7 +38,7 @@ julia --project=. solvers/hill/test_hill.jl
 ## Cluster run
 
 1. Make the inputs: `julia --project=. solvers/make_loader.jl`, `julia --project=. solvers/make_cluster_inputs.jl
-   hill5600 hill5600_small` and `julia --project=. solvers/channel/make_port.jl`.
+   hill5600_box hill5600_small` and `julia --project=. solvers/channel/make_port.jl`.
 2. Write `job_params.jl` with the constant `PARAMS`. See `run_job.jl` for the keys.
 3. Build the payload with `../make_job.py` and submit it.
 

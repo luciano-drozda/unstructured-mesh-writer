@@ -12,7 +12,7 @@ The writer is a code generator. For each YAML config file, it writes a standalon
 | `kuhn` | 3-D | Grid of boxes with 6 tetrahedra in each box |
 | `tetra` | 3-D | Delaunay refinement (Shewchuk), with obstacles |
 
-**Contents:** [Gallery](#gallery) · [Install](#install) · [Quick start](#quick-start) · [Config file](#config-file) · [Output files](#output-files) · [Mesh checks](#mesh-checks) · [Obstacles](#obstacles) · [Bodies on a wall](#bodies-on-a-wall) · [Boundary layers](#wall-grading-and-boundary-layers) · [Backward-facing step](#backward-facing-step) · [Extrusion](#extrusion-of-a-2-d-mesh) · [Mesh hierarchies](#mesh-hierarchies) · [Mesh quality](#mesh-quality) · [Derivatives and GPU](#generated-programs-derivatives-and-gpu-code) · [Old meshes](#notes-for-old-meshes)
+**Contents:** [Gallery](#gallery) · [Install](#install) · [Quick start](#quick-start) · [Config file](#config-file) · [Size boxes](#size-boxes) · [Output files](#output-files) · [Mesh checks](#mesh-checks) · [Obstacles](#obstacles) · [Bodies on a wall](#bodies-on-a-wall) · [Boundary layers](#wall-grading-and-boundary-layers) · [Backward-facing step](#backward-facing-step) · [Extrusion](#extrusion-of-a-2-d-mesh) · [Mesh hierarchies](#mesh-hierarchies) · [Mesh quality](#mesh-quality) · [Derivatives and GPU](#generated-programs-derivatives-and-gpu-code) · [Old meshes](#notes-for-old-meshes)
 
 ## Gallery
 
@@ -134,6 +134,7 @@ obstacles:
 | `stretching_first_height` | `gridsplit`, `kuhn` | Width of the first cell at a wall. See [First-height grading](#first-height-grading-on-grids). |
 | `mesh_options` | `triangle`, `tetra` | Required. See the next table. |
 | `obstacles` | `triangle`, `tetra` | List of bodies. See [Obstacles](#obstacles). |
+| `size_boxes` | `triangle`, `tetra` | Boxes with a smaller target size. See [Size boxes](#size-boxes). |
 | `boundary_layers` | `triangle`, `tetra` | Layers of thin cells next to walls. |
 | `step` | all except `equilateral` | Backward-facing step. |
 | `hierarchy` | all | Nested meshes for multigrid. |
@@ -155,6 +156,31 @@ Keys of `mesh_options`:
 | `max_dihedral` | `tetra` | 0 | Goal for the largest dihedral angle. 0 (off) or in [90, 180) degrees. |
 | `smoothing_sweeps` | both | 3 | Number of Jacobi smoothing sweeps |
 | `max_vertices` | both | 2000000 (`triangle`), 1000000 (`tetra`) | Safety limit on the vertex count |
+
+## Size boxes
+
+`size_boxes` makes the cells smaller in a part of the domain, for example in the wake of a body or in a shear layer.
+
+```yaml
+mesh_type: triangle
+box_length: [4.0, 2.0]
+mesh_options: {mesh_size: 0.2}
+size_boxes:
+  - {min: [1.0, 0.5], max: [2.0, 1.2], size: 0.05}
+```
+
+| Key of a box | Meaning |
+|---|---|
+| `min`, `max` | Low and high corner, 2 numbers for `triangle` and 3 for `tetra` |
+| `size` | Target edge length in the box |
+
+- The target size at a point is the smallest of `mesh_size`, the size from the obstacles and the size from each box. A box never makes a cell larger.
+- Outside a box, its size grows by `grading` per unit of distance.
+- Edges in a box are mostly shorter than `size`. In the tests, the median edge is between 0.55 and 1.0 times `size`.
+- With boundary layers, a box does not change the layer heights. It can make the columns closer together along the wall.
+- With [extrusion](#extrusion-of-a-2-d-mesh), the box has 2 numbers for each corner and applies over the whole span. The step along z does not change.
+- A box can reach past the domain. It does not wrap around a periodic side.
+- Without the key, the writer makes the same mesh as before.
 
 ## Output files
 

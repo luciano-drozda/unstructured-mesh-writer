@@ -113,7 +113,9 @@ function run_mode()
     parity = parity_check(PARAMS["small"])
     name = PARAMS["case"]
     m = case_mesh(name)
+    GC.gc()
     ch = HillFlow(gpu_run(), m; dt = PARAMS["dt"], verbose = true)
+    say("host memory peak after setup ", round(Sys.maxrss() / 2^30; digits = 1), " GiB")
     state = joinpath(STORE, name * "_" * PARAMS["tag"] * ".state")
     extra = (fsum = 0.0, fn = 0, history = Vector{Vector{Float64}}())
     if isfile(state)
@@ -165,7 +167,7 @@ function run_mode()
                            "nsum" => ch.nsum, "force_samples" => fn, "t_stats" => tstats,
                            "max_dihedral" => m.quality["max_dihedral_deg"], "steps_this_job" => ch.step - start_step,
                            "s_per_step" => (time() - tloop) / max(1, ch.step - start_step),
-                           "history" => history[1:stride:end])
+                           "history" => history[1:stride:end], "host_gb_peak" => Sys.maxrss() / 2^30)
     if ch.nsum > 0 && isempty(failed)
         res["force_mean"] = fsum / fn
         res["profiles"] = hill_profiles(sp, ch.run.host(ch.sums), ch.nsum)

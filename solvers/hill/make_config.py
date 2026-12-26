@@ -37,8 +37,11 @@ def outline(step, ymin=0.004):
     return [(4.5 - FOOT, 0.0)] + left + right + [(4.5 + FOOT, 0.0)]
 
 
-def write(name, title, mesh_size, hill_size, first, growth, layers, cells):
+def write(name, title, mesh_size, hill_size, first, growth, layers, cells, box=None):
+    """box: (xmin, xmax, ymin, ymax, size) of one size box, or None."""
     points = ", ".join(f"[{x:.6f}, {y:.6f}]" for x, y in outline(hill_size))
+    boxes = "" if box is None else (f"size_boxes:\n  - {{min: [{box[0]}, {box[2]}], max: [{box[1]}, {box[3]}], "
+                                    f"size: {box[4]}}}\n")
     text = f"""# {title}
 # Periodic hill of height 1, crest at x = 4.5. Made by solvers/hill/make_config.py.
 mesh_type: triangle
@@ -47,7 +50,7 @@ periodic: [true, false]
 mesh_options:
   mesh_size: {mesh_size}
   mesh_size_obstacle: {hill_size}
-obstacles:
+{boxes}obstacles:
   - shape: polygon
     points: [{points}]
 boundary_layers:
@@ -67,4 +70,7 @@ extrude:
 
 if __name__ == "__main__":
     write("hill5600", "Periodic hill at Re = 5600, production mesh.", 0.07, 0.05, 0.003, 1.2, 13, 128)
+    # The shear layer behind the hill top, where the first run missed its limits: x/h from 0 to 2.
+    write("hill5600_box", "Periodic hill at Re = 5600, production mesh with a size box behind the hill top.",
+          0.07, 0.05, 0.003, 1.2, 13, 128, box=(4.5, 6.5, 0.55, 1.25, 0.035))
     write("hill5600_small", "Periodic hill, small mesh for tests and the CPU against GPU check.", 0.25, 0.15, 0.012, 1.4, 6, 12)

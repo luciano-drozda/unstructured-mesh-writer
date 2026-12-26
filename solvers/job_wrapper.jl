@@ -30,6 +30,9 @@ logtext = isfile(logf) ? read(logf, String) : ""
 outtext = isfile(outf) ? read(outf, String) : ""
 lines = filter(!isempty, split(outtext, "\n"))
 last = isempty(lines) ? "" : String(lines[end])
-println("{\"finished\": ", finished, ", \"seconds\": ", round(time() - t0; digits = 1),
+# A process that the system kills (for example out of memory) leaves no message. The signal tells it.
+code = finished ? proc.exitcode : -1
+sig = finished ? proc.termsignal : 0
+println("{\"finished\": ", finished, ", \"exit_code\": ", code, ", \"signal\": ", sig, ", \"seconds\": ", round(time() - t0; digits = 1),
         ", \"log\": ", jesc(tail(logtext, 5000)), ", \"stdout_lines\": ", length(lines),
         ", \"child_json\": ", jesc(last), "}")

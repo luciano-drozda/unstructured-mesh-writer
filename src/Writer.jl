@@ -33,6 +33,7 @@ Keys in the YAML file:
     stretching_first_height  gridsplit and kuhn. Error.
     boundary_layers     Error.                  Optional.
     obstacles           Error if not empty.     Optional.
+    size_boxes          Error.                  Optional.
     mesh_options        Error.                  Required.
     step                Optional. Not for       Optional.
                         equilateral.
@@ -119,6 +120,13 @@ them. The z direction is periodic. The markers become the 3-D markers.
 A vertex takes the marker 5 or 6 only when it has no other marker.
 An obstacle keeps its 2-D shape name and gets the attribute
 extruded_length. A hierarchy works with boundary frozen only.
+
+The key size_boxes makes the cells smaller in parts of the domain. It is
+a list of boxes. Each box has the keys min and max (2 numbers for
+triangle, 3 for tetra) and size, the target edge length in the box. The
+target size at a point is the smallest of mesh_size, the size from the
+obstacles and the size from each box. Outside a box its size grows by
+grading per unit of distance. A box does not wrap around a periodic side.
 
 Keys in mesh_options:
     mesh_size           Target edge length far from obstacles. Required.
@@ -1129,6 +1137,37 @@ function size_field_2d_kernel(px, py, n, obsKind, obsCx, obsCy, obsHx, obsHy, po
     return nothing
 end
 
+# size_box_2d_kernel(px, py, n, boxLo, boxHi, boxSize, nBox, grading, h)
+#
+# Lower the target size at each query point with the size boxes. Inside a
+# box the target size is not above the size of the box. Outside the box this
+# limit grows with the distance to the box. The kernel never raises a size.
+#
+# px: x coordinate of each query point
+# py: y coordinate of each query point
+# n: number of query points
+# boxLo: nBox by 2 array, the low corner of each box
+# boxHi: nBox by 2 array, the high corner of each box
+# boxSize: target size in each box
+# nBox: number of boxes
+# grading: growth of the target size per unit of distance
+# h: length-n array of target sizes, lowered in place
+function size_box_2d_kernel(px, py, n, boxLo, boxHi, boxSize, nBox, grading, h)
+    for i = 1:n
+        x = px[i]
+        y = py[i]
+        s = h[i]
+        # The loop over boxes carries a running minimum.
+        for k = 1:nBox
+            ox = max(max(boxLo[k, 1] - x, x - boxHi[k, 1]), 0.0)
+            oy = max(max(boxLo[k, 2] - y, y - boxHi[k, 2]), 0.0)
+            s = min(s, boxSize[k] + grading * sqrt(ox * ox + oy * oy))
+        end
+        h[i] = s
+    end
+    return nothing
+end
+
 # box_side_vertices_kernel(nx, ny, px, py, vx, vy)
 #
 # Fill the vertices on the four box sides. The order is counterclockwise.
@@ -1725,6 +1764,39 @@ function size_field_3d_kernel(px, py, pz, n, obsKind, obsCx, obsCy, obsCz, obsHx
             d = min(d, sqrt(sx * sx + sy * sy))
         end
         h[i] = min(hMax, hObs + grading * d)
+    end
+    return nothing
+end
+
+# size_box_3d_kernel(px, py, pz, n, boxLo, boxHi, boxSize, nBox, grading, h)
+#
+# The 3-D form of size_box_2d_kernel. Lower the target size at each query
+# point with the size boxes. The kernel never raises a size.
+#
+# px: x coordinate of each query point
+# py: y coordinate of each query point
+# pz: z coordinate of each query point
+# n: number of query points
+# boxLo: nBox by 3 array, the low corner of each box
+# boxHi: nBox by 3 array, the high corner of each box
+# boxSize: target size in each box
+# nBox: number of boxes
+# grading: growth of the target size per unit of distance
+# h: length-n array of target sizes, lowered in place
+function size_box_3d_kernel(px, py, pz, n, boxLo, boxHi, boxSize, nBox, grading, h)
+    for i = 1:n
+        x = px[i]
+        y = py[i]
+        z = pz[i]
+        s = h[i]
+        # The loop over boxes carries a running minimum.
+        for k = 1:nBox
+            ox = max(max(boxLo[k, 1] - x, x - boxHi[k, 1]), 0.0)
+            oy = max(max(boxLo[k, 2] - y, y - boxHi[k, 2]), 0.0)
+            oz = max(max(boxLo[k, 3] - z, z - boxHi[k, 3]), 0.0)
+            s = min(s, boxSize[k] + grading * sqrt(ox * ox + oy * oy + oz * oz))
+        end
+        h[i] = s
     end
     return nothing
 end
@@ -4220,6 +4292,9 @@ function _new_mesher2(capV::Int, capC::Int, capS::Int, maxVertices::Int)
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        boxLo = Ref{Matrix{Float64}}(zeros(0, 2)),
+        boxHi = Ref{Matrix{Float64}}(zeros(0, 2)),
+        boxSize = Ref{Vector{Float64}}(Float64[]),
         stepL = Ref{Float64}(0.0),
         stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
@@ -4632,6 +4707,9 @@ function _bad_cells2!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccx, M.ccy, M.ccR)
     size_field_2d_kernel(M.ccx, M.ccy, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsHx[], M.obsHy[],
                          M.polyStart[], M.polyX[], M.polyY[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+    if !isempty(M.boxSize[])
+        size_box_2d_kernel(M.ccx, M.ccy, n, M.boxLo[], M.boxHi[], M.boxSize[], length(M.boxSize[]), M.grading[], M.hAt)
+    end
     cell_quality_2d_kernel(M.cellV[], M.vx, M.vy, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     hasApex = !isempty(M.apexList[])
@@ -5000,6 +5078,57 @@ function _resolve_mesh_options2(raw)
     (maxVertices >= 100 && maxVertices == floor(maxVertices)) || error("mesh_options['max_vertices'] must be a whole number, 100 or more")
     return (meshSize = meshSize, meshSizeObstacle = meshSizeObs, grading = grading,
             minAngle = minAngle, smoothingSweeps = Int(sweeps), maxVertices = Int(maxVertices))
+end
+
+# Check the config value of the key size_boxes. L is the box of the domain. Return a NamedTuple
+# with the low corners, the high corners and the sizes, or nothing when the list is empty.
+function _resolve_size_boxes(raw, L::Tuple)
+    raw isa AbstractVector || error("'size_boxes' must be a list of boxes, each with the keys min, max and size")
+    isempty(raw) && return nothing
+    dim = length(L)
+    lo = zeros(Float64, length(raw), dim)
+    hi = zeros(Float64, length(raw), dim)
+    sz = zeros(Float64, length(raw))
+    finite(v) = v isa Real && !(v isa Bool) && isfinite(v)
+    for (i, box) in enumerate(raw)
+        box isa AbstractDict || error("size_boxes[$i] must be a mapping with the keys min, max and size")
+        for k in keys(box)
+            k in ("min", "max", "size") || error("size_boxes[$i]: unknown key '$k'. Valid keys: min, max, size")
+        end
+        for k in ("min", "max", "size")
+            haskey(box, k) || error("size_boxes[$i]: '$k' is required")
+        end
+        for (key, out) in (("min", lo), ("max", hi))
+            v = box[key]
+            (v isa AbstractVector && length(v) == dim && all(finite, v)) ||
+                error("size_boxes[$i]: '$key' needs $dim numbers, got $(repr(v))")
+            for d in 1:dim
+                out[i, d] = v[d]
+            end
+        end
+        v = box["size"]
+        (finite(v) && v > 0) || error("size_boxes[$i]: 'size' must be a number greater than 0, got $(repr(v))")
+        sz[i] = v
+        for d in 1:dim
+            lo[i, d] < hi[i, d] || error("size_boxes[$i]: 'min' must be below 'max' on every axis")
+            (lo[i, d] < L[d] && hi[i, d] > 0) || error("size_boxes[$i]: the box does not overlap the domain")
+        end
+    end
+    return (lo = lo, hi = hi, size = sz)
+end
+
+# Return the size boxes of a config in the coordinates of the mesher, or nothing. The mesher
+# coordinates are the config coordinates minus shift.
+function _size_boxes(cfg, shift)
+    haskey(cfg, "size_boxes") || return nothing
+    B = cfg["size_boxes"]
+    lo = copy(B.lo)
+    hi = copy(B.hi)
+    for i in axes(lo, 1), d in axes(lo, 2)
+        lo[i, d] -= shift[d]
+        hi[i, d] -= shift[d]
+    end
+    return (lo = lo, hi = hi, size = copy(B.size))
 end
 
 # ── Polygon bodies in 2-D ───────────────────────────────────────────────
@@ -5776,7 +5905,8 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
                              stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                              polyStart::Vector{Int} = ones(Int, length(obsKind) + 1),
                              polyX::Vector{Float64} = Float64[], polyY::Vector{Float64} = Float64[],
-                             touch::Vector{Int} = zeros(Int, length(obsKind)))
+                             touch::Vector{Int} = zeros(Int, length(obsKind)),
+                             sizeBoxes = nothing)
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (perX || perY) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -5870,6 +6000,9 @@ function _triangulate_domain2(logBuf::IOBuffer, Lx::Float64, Ly::Float64, perX::
     M.obsTouch[] = touch
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading
     M.stepL[] = stepL; M.stepH[] = stepH
+    if sizeBoxes !== nothing
+        M.boxLo[] = sizeBoxes.lo; M.boxHi[] = sizeBoxes.hi; M.boxSize[] = sizeBoxes.size
+    end
     M.ratioBound[] = 1.0 / (2.0 * sind(minAngle))
     ccx = 0.5 * Lx
     ccy = 0.5 * Ly
@@ -6145,6 +6278,9 @@ function _new_mesher3(capV::Int, capC::Int, capS::Int, capSF::Int, maxVertices::
         nObs = Ref{Int}(0),
         hMax = Ref{Float64}(1.0),
         hObs = Ref{Float64}(1.0),
+        boxLo = Ref{Matrix{Float64}}(zeros(0, 3)),
+        boxHi = Ref{Matrix{Float64}}(zeros(0, 3)),
+        boxSize = Ref{Vector{Float64}}(Float64[]),
         stepL = Ref{Float64}(0.0),
         stepH = Ref{Float64}(0.0),
         grading = Ref{Float64}(0.0),
@@ -8160,6 +8296,9 @@ function _bad_cells3!(M::NamedTuple, n::Int, push::Bool)
     cell_circumcenter_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccx, M.ccy, M.ccz, M.ccR)
     size_field_3d_kernel(M.ccx, M.ccy, M.ccz, n, M.obsKind[], M.obsCx[], M.obsCy[], M.obsCz[],
                          M.obsHx[], M.obsHy[], M.obsHz[], M.nObs[], M.stepL[], M.stepH[], M.hMax[], M.hObs[], M.grading[], M.hAt)
+    if !isempty(M.boxSize[])
+        size_box_3d_kernel(M.ccx, M.ccy, M.ccz, n, M.boxLo[], M.boxHi[], M.boxSize[], length(M.boxSize[]), M.grading[], M.hAt)
+    end
     cell_quality_3d_kernel(M.cellV[], M.vx, M.vy, M.vz, M.wCell, n, M.ccR, M.hAt, M.ratio, M.sizeRatio)
     nBad = 0
     for k in 1:n
@@ -9221,7 +9360,8 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                               touch::Vector{Int} = zeros(Int, length(obsKind)),
-                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)),
+                              sizeBoxes = nothing)
     nTry = any(!=(0), touch) ? 6 : 1
     try
         for t in 0:nTry - 1
@@ -9229,7 +9369,7 @@ function _triangulate_domain3(logBuf::IOBuffer, L::NTuple{3,Float64}, per::NTupl
             try
                 return _triangulate_domain3_once(logBuf, L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
                                                  hMax, hObs, grading, ratioBound, sweeps, maxVertices, minDihedral, maxDihedral,
-                                                 stepL, stepH, touch, obsOff)
+                                                 stepL, stepH, touch, obsOff, sizeBoxes)
             catch err
                 msg = err isa ErrorException ? err.msg : ""
                 retry = startswith(msg, "internal error") || startswith(msg, "two vertices coincide")
@@ -9251,7 +9391,8 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
                               sweeps::Int, maxVertices::Int, minDihedral::Float64 = 0.0, maxDihedral::Float64 = 0.0,
                               stepL::Float64 = 0.0, stepH::Float64 = 0.0,
                               touch::Vector{Int} = zeros(Int, length(obsKind)),
-                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)))
+                              obsOff::Vector{Float64} = zeros(Float64, length(obsKind)),
+                              sizeBoxes = nothing)
     nObs = length(obsKind)
     hasStep = stepL > 0.0
     hasStep && (per[1] || per[2]) && error("internal error: a step needs a domain that is not periodic along x and y")
@@ -9263,6 +9404,9 @@ function _triangulate_domain3_once(logBuf::IOBuffer, L::NTuple{3,Float64}, per::
     M.nObs[] = nObs
     M.hMax[] = hMax; M.hObs[] = hObsUsed; M.grading[] = grading; M.ratioBound[] = ratioBound
     M.stepL[] = stepL; M.stepH[] = stepH
+    if sizeBoxes !== nothing
+        M.boxLo[] = sizeBoxes.lo; M.boxHi[] = sizeBoxes.hi; M.boxSize[] = sizeBoxes.size
+    end
     # The lattice quantum and the fine quantum are powers of two.
     e = ceil(Int, log2(max(L[1], L[2], L[3])))
     qLat = 2.0^(e - 38)
@@ -11073,7 +11217,7 @@ function _build_triangle_layers(logBuf::IOBuffer, cfg::Dict)
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
         red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height,
-        polyStart, polyX, polyY, touch)
+        polyStart, polyX, polyY, touch, _size_boxes(cfg, red.shift))
     nR = size(ptsR2, 1)
     ptsR = zeros(Float64, nR, 3)
     ptsR[:, 1] = ptsR2[:, 1] .+ red.shift[1]
@@ -11492,7 +11636,7 @@ function _build_triangle(logBuf::IOBuffer, cfg::Dict)
         opts.meshSize, hObs, opts.grading, opts.minAngle,
         opts.smoothingSweeps, opts.maxVertices,
         step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height,
-        polyStart, polyX, polyY, touch)
+        polyStart, polyX, polyY, touch, _size_boxes(cfg, (0.0, 0.0)))
     _log(logBuf, "  triangle: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  smallest cell angle: $(round(info.minAngleDeg, digits = 2)) degrees")
     _log(logBuf, "  smoothing sweeps kept: $(info.sweepsDone) of $(opts.smoothingSweeps)")
@@ -12386,7 +12530,8 @@ function _build_tetra_layers(logBuf::IOBuffer, cfg::Dict)
         red.box, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR)
+        red.step === nothing ? 0.0 : red.step.length, red.step === nothing ? 0.0 : red.step.height, touchR, obsOffR,
+        _size_boxes(cfg, red.shift))
     nR = size(ptsR0, 1)
     ptsR = zeros(Float64, nR, 3)
     for a in 1:3
@@ -12622,7 +12767,8 @@ function _build_tetra(logBuf::IOBuffer, cfg::Dict)
         L, per, obsKind, obsCx, obsCy, obsCz, obsHx, obsHy, obsHz,
         opts.meshSize, hObs, opts.grading, opts.radiusEdgeBound,
         opts.smoothingSweeps, opts.maxVertices, opts.minDihedral, opts.maxDihedral,
-        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch)
+        step === nothing ? 0.0 : step.length, step === nothing ? 0.0 : step.height, touch,
+        zeros(Float64, length(obsKind)), _size_boxes(cfg, (0.0, 0.0, 0.0)))
     _log(logBuf, "  tetra: $(info.nVertices) vertices, $(info.nCells) cells")
     _log(logBuf, "  dihedral angles: smallest $(round(info.minDihedralDeg, digits = 2)), largest $(round(info.maxDihedralDeg, digits = 2)) degrees")
     _log(logBuf, "  cells with a dihedral angle below $(info.goalDeg) degrees: $(info.nBelowStart) before the flips, $(info.nBelowGoal) at the end ($(info.flipsDone) flips)")
@@ -13851,6 +13997,17 @@ function _check_config(cfg)
             error("hierarchy: 'boundary: projected' does not work with 'extrude' yet. Use frozen.")
     else
         delete!(cfg, "extrude")
+    end
+    # ---- Size boxes. A config without the key stays without it.
+    boxes = nothing
+    if get(cfg, "size_boxes", nothing) !== nothing
+        structured && error("'size_boxes' is not valid for mesh_type='$mt'. A structured grid has no mesher.")
+        boxes = _resolve_size_boxes(cfg["size_boxes"], cfg["box_length"])
+    end
+    if boxes === nothing
+        delete!(cfg, "size_boxes")
+    else
+        cfg["size_boxes"] = boxes
     end
     cfg["mesh_type"] = mt
     cfg["dim"] = dim

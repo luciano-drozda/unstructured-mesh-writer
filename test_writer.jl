@@ -6032,3 +6032,94 @@ end
 println()
 println("passed: $nPass   failed: $nFail")
 exit(nFail == 0 ? 0 : 1)
+
+println("Size boxes")
+let
+    sbDir = mktempdir()
+    base(cfg) = W._check_config(W.YAML.load(cfg))
+    tri = "mesh_type: triangle\nbox_length: [4.0, 2.0]\nperiodic: [true, false]\nmesh_options: {mesh_size: 0.2}\n"
+    box = "size_boxes:\n  - {min: [1.0, 0.5], max: [2.0, 1.2], size: 0.05}\n"
+
+    # The config check.
+    B = base(tri * box)["size_boxes"]
+    check("size_boxes: a good config keeps the corners and the size", B.lo == [1.0 0.5] && B.hi == [2.0 1.2] && B.size == [0.05])
+    check("size_boxes: a config without the key gets no key", !haskey(base(tri), "size_boxes"))
+    check("size_boxes: an empty key and an empty list are the same as no key",
+          !haskey(base(tri * "size_boxes:\n"), "size_boxes") && !haskey(base(tri * "size_boxes: []\n"), "size_boxes"))
+    for (bad, word) in (("3", "list of boxes"), ("[3]", "mapping"), ("[{min: [0, 0], max: [1, 1]}]", "'size' is required"),
+                        ("[{min: [0, 0], max: [1, 1], size: 0.1, level: 2}]", "unknown key"),
+                        ("[{min: [0], max: [1, 1], size: 0.1}]", "needs 2 numbers"),
+                        ("[{min: [0, 0], max: [1, 1], size: 0}]", "greater than 0"),
+                        ("[{min: [1, 0], max: [1, 1], size: 0.1}]", "below 'max'"),
+                        ("[{min: [5, 0], max: [6, 1], size: 0.1}]", "does not overlap"))
+        msg = errmsg(() -> base(tri * "size_boxes: $bad\n"))
+        check("size_boxes: the value $bad is an error that says $word", msg !== nothing && occursin(word, msg))
+    end
+    msg = errmsg(() -> base("mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nn_divisions: [2, 2]\n" * box))
+    check("size_boxes: a grid type is an error", msg !== nothing && occursin("no mesher", msg))
+
+    # The kernels: the size of a box applies inside it, grows outside it, and never raises a size.
+    px = [1.5, 3.0, 1.5]; py = [1.0, 1.0, 1.0]; h = [0.2, 0.2, 0.01]
+    W.size_box_2d_kernel(px, py, 3, [1.0 0.5], [2.0 1.2], [0.05], 1, 0.1, h)
+    check("size_boxes: the 2-D kernel", h[1] == 0.05 && isapprox(h[2], 0.15; atol = 1e-15) && h[3] == 0.01)
+    h = [0.5, 0.5]
+    W.size_box_3d_kernel([0.5, 2.0], [0.5, 1.0], [0.5, 3.0], 2, [0.0 0.0 0.0; 0.0 0.0 0.0], [1.0 1.0 1.0; 2.0 1.0 1.0], [0.3, 0.2], 2, 0.1, h)
+    check("size_boxes: the 3-D kernel takes the smallest box", h[1] == 0.2 && isapprox(h[2], 0.4; atol = 1e-15))
+
+    # Meshes. The lengths are the edge lengths of the cells whose midpoint lies in a region.
+    function make(name, text)
+        path = joinpath(sbDir, "$name.yaml")
+        write(path, text)
+        redirect_stdout(() -> genmain(path), devnull)
+        return W.load_mesh(joinpath(sbDir, "$name.h5"))
+    end
+    function lengths(m, lo, hi)
+        d = length(lo)
+        out = Float64[]
+        P, C = m.pts, m.cells
+        for c in axes(C, 1), a in 1:size(C, 2), b in a + 1:size(C, 2)
+            i, j = C[c, a], C[c, b]
+            len = sqrt(sum((P[i, k] - P[j, k])^2 for k in 1:d))
+            len > 0 && all(lo[k] <= (P[i, k] + P[j, k]) / 2 <= hi[k] for k in 1:d) && push!(out, len)
+        end
+        return sort(out)
+    end
+    med(v) = v[div(length(v) + 1, 2)]
+    q95(v) = v[ceil(Int, 0.95 * length(v))]
+    same(a, b) = a.pts == b.pts && a.cells == b.cells && a.edges == b.edges && a.ptMk == b.ptMk
+    function near(name, v, size)
+        check("size_boxes $name: the edges in the box are near the target (median $(round(med(v) / size, digits = 2)), 95 percent $(round(q95(v) / size, digits = 2)) of it)",
+              0.55 <= med(v) / size <= 1.0 && q95(v) / size <= 1.15)
+    end
+
+    plain = make("plain", tri)
+    fine = make("fine", tri * box)
+    near("2-D", lengths(fine, (1.0, 0.5), (2.0, 1.2)), 0.05)
+    check("size_boxes 2-D: the mesh far from the box stays coarse", med(lengths(fine, (3.2, 0.0), (4.0, 2.0))) > 0.08)
+    check("size_boxes 2-D: the periodic sides still match", size(fine.perPairs["x"], 1) > 0 && fine.periodic == (true, false))
+    check("size_boxes 2-D: a box with a size above mesh_size changes nothing",
+          same(plain, make("big", tri * "size_boxes: [{min: [1.0, 0.5], max: [2.0, 1.2], size: 5.0}]\n")))
+    check("size_boxes 2-D: an empty list changes nothing", same(plain, make("empty", tri * "size_boxes: []\n")))
+
+    # With layers on the floor the mesher works in a smaller box, and the size box moves with it.
+    flat = "mesh_type: triangle\nbox_length: [3.0, 2.0]\nperiodic: [true, false]\nmesh_options: {mesh_size: 0.2}\n" *
+           "boundary_layers:\n  - {walls: [1], first_height: 0.02, growth: 1.3, layers: 6}\n"
+    layered = make("layered", flat * "size_boxes: [{min: [1.0, 1.0], max: [2.0, 1.3], size: 0.05}]\n" * "extrude: {length: 0.4, cells: 2}\n")
+    m2d = make("layered2d", flat * "size_boxes: [{min: [1.0, 1.0], max: [2.0, 1.3], size: 0.05}]\n")
+    near("with layers", lengths(m2d, (1.0, 1.0), (2.0, 1.3)), 0.05)
+    check("size_boxes with layers: the box has not moved with the layers",
+          med(lengths(m2d, (1.0, 1.55), (2.0, 1.8))) > 1.5 * med(lengths(m2d, (1.0, 1.05), (2.0, 1.25))))
+    check("size_boxes with extrude: the 3-D mesh holds the refined 2-D mesh",
+          size(layered.pts, 1) == 3 * size(m2d.pts, 1) && size(layered.cells, 1) == 6 * size(m2d.cells, 1))
+
+    tet = "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nmesh_options: {mesh_size: 0.3}\n"
+    fine3 = make("fine3", tet * "size_boxes: [{min: [0.5, 0.25, 0.25], max: [1.0, 0.75, 0.75], size: 0.1}]\n")
+    near("3-D", lengths(fine3, (0.5, 0.25, 0.25), (1.0, 0.75, 0.75)), 0.1)
+    check("size_boxes 3-D: a box with a size above mesh_size changes nothing",
+          same(make("plain3", tet), make("big3", tet * "size_boxes: [{min: [0.5, 0.25, 0.25], max: [1.0, 0.75, 0.75], size: 5.0}]\n")))
+    ball = "mesh_type: tetra\nbox_length: [2.0, 1.0, 1.0]\nmesh_options: {mesh_size: 0.3, mesh_size_obstacle: 0.2}\n" *
+           "obstacles:\n  - {shape: sphere, center: [0.6, 0.5, 0.5], radius: 0.2}\n" *
+           "boundary_layers:\n  - {walls: [3, 100], first_height: 0.01, growth: 1.3, layers: 4}\n"
+    fine4 = make("ball", ball * "size_boxes: [{min: [1.0, 0.25, 0.25], max: [1.5, 0.75, 0.75], size: 0.1}]\n")
+    near("3-D with layers", lengths(fine4, (1.0, 0.25, 0.25), (1.5, 0.75, 0.75)), 0.1)
+end
