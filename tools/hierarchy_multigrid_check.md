@@ -8,7 +8,7 @@ Run it from the root folder of the repository:
 julia --project=. tools/hierarchy_multigrid_check.jl [NAME ...]
 ```
 
-Without a name, the script runs all 18 test hierarchies. It exits with code 1 if a check fails.
+Without a name, the script runs all 19 test hierarchies. It exits with code 1 if a check fails.
 
 If a name is unknown, the script prints it with the list of known names. Then it exits with code 1 and runs no check.
 
@@ -38,7 +38,7 @@ In check 5, the smoother is a Gauss-Seidel sweep: 2 forward sweeps before the co
 
 ## Results
 
-These results are from v0.0.100. The run took 5 min 25 s on 2 CPU cores. All checks passed.
+These results are from v0.0.100. The run took 5 min 25 s on 2 CPU cores. All checks passed. The row `extruded_layers` is later. It comes from a run of that hierarchy alone, with all checks passed, and the table above the factors does not include it.
 
 | Check | Largest value on all levels of all hierarchies |
 |---|---|
@@ -70,13 +70,14 @@ The V-cycle factors are in the next table. The column heading is the number of l
 | `triangle_step_layers` | 2 | none | 3872 | 0.38 | 0.55 | | |
 | `tetra_layers` | 3 | x, z | 151808 | 0.38 | 0.56 | | |
 | `tetra_step_layers` | 3 | z | 70784 | 0.42 | 0.66 | | |
+| `extruded_layers` | 3 | x, z | 173568 | 0.44 | 0.55 | | |
 
 ## Limits of the V-cycle
 
 The Gauss-Seidel sweep is a point smoother. Its factor depends on the mesh quality, and it can grow with the number of levels on unstructured 3-D meshes.
 
-The last 4 hierarchies of the table have boundary layers. The aspect ratio of the layer cells does not change from one level to the next, and a point smoother converges more slowly when the aspect ratio is high. In an earlier test, `triangle_step_layers` had a first height of 0.02 on level 0. It gave the factor 0.73 with 3 levels, which is a failure. The config now uses 0.06. A solver for thin layers needs a line smoother or semi-coarsening.
+The last 5 hierarchies of the table have boundary layers. The aspect ratio of the layer cells does not change from one level to the next, and a point smoother converges more slowly when the aspect ratio is high. In an earlier test, `triangle_step_layers` had a first height of 0.02 on level 0. It gave the factor 0.73 with 3 levels, which is a failure. The config now uses 0.06. A solver for thin layers needs a line smoother or semi-coarsening.
 
 ## In the test suite
 
-`test_writer.jl` runs the script on 10 of the hierarchies: `kuhn_box`, `gridsplit_stretched`, `gridsplit_step`, `kuhn_step`, `triangle_step`, `tetra_step`, `tetra_step_periodic`, `kuhn_periodic`, `triangle_periodic` and `kuhn_fully_periodic`.
+`test_writer.jl` runs the script on 11 of the hierarchies: `kuhn_box`, `gridsplit_stretched`, `gridsplit_step`, `kuhn_step`, `triangle_step`, `tetra_step`, `tetra_step_periodic`, `kuhn_periodic`, `triangle_periodic`, `kuhn_fully_periodic` and `extruded_layers`. The last one is an [extruded mesh](../README.md#extrusion-of-a-2-d-mesh) with boundary layers.

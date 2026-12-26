@@ -44,7 +44,23 @@ boundary_layers:
     layers: 4
 """
 
-meshes = ["kuhn" => make_mesh("kuhn", kuhn((8, 16, 8), 0.04)), "layers" => make_mesh("layers", layers)]
+# A 2-D mesh with boundary layers, extruded along z. The span step is 25 times the first height.
+extruded = """
+mesh_type: triangle
+box_length: [2.0, 2.0]
+periodic: [true, false]
+mesh_options:
+  mesh_size: 0.2
+boundary_layers:
+  - walls: [1, 3]
+    first_height: 0.01
+    growth: 1.3
+    layers: 6
+extrude: {length: 1.0, cells: 4}
+"""
+
+meshes = ["kuhn" => make_mesh("kuhn", kuhn((8, 16, 8), 0.04)), "layers" => make_mesh("layers", layers),
+          "extruded" => make_mesh("extruded", extruded)]
 
 for (name, m) in meshes
     @testset "$name" begin

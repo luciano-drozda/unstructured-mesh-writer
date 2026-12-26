@@ -1,6 +1,6 @@
 # unstructured-mesh-writer
 
-A Julia package, `Writer`, that makes 2-D triangle meshes and 3-D tetrahedron meshes of a box. The box can hold obstacles and a backward-facing step. The package needs no mesher library, because it has its own Delaunay refinement.
+A Julia package, `Writer`, that makes 2-D triangle meshes and 3-D tetrahedron meshes of a box. The box can hold obstacles and a backward-facing step. A 2-D mesh can be extruded into a 3-D mesh. The package needs no mesher library, because it has its own Delaunay refinement.
 
 The writer is a code generator. For each YAML config file, it writes a standalone mesh program and a derivative file. On request, it also writes GPU versions of both.
 
@@ -12,7 +12,7 @@ The writer is a code generator. For each YAML config file, it writes a standalon
 | `kuhn` | 3-D | Grid of boxes with 6 tetrahedra in each box |
 | `tetra` | 3-D | Delaunay refinement (Shewchuk), with obstacles |
 
-**Contents:** [Gallery](#gallery) · [Install](#install) · [Quick start](#quick-start) · [Config file](#config-file) · [Output files](#output-files) · [Mesh checks](#mesh-checks) · [Obstacles](#obstacles) · [Bodies on a wall](#bodies-on-a-wall) · [Boundary layers](#wall-grading-and-boundary-layers) · [Backward-facing step](#backward-facing-step) · [Mesh hierarchies](#mesh-hierarchies) · [Mesh quality](#mesh-quality) · [Derivatives and GPU](#generated-programs-derivatives-and-gpu-code) · [Old meshes](#notes-for-old-meshes)
+**Contents:** [Gallery](#gallery) · [Install](#install) · [Quick start](#quick-start) · [Config file](#config-file) · [Output files](#output-files) · [Mesh checks](#mesh-checks) · [Obstacles](#obstacles) · [Bodies on a wall](#bodies-on-a-wall) · [Boundary layers](#wall-grading-and-boundary-layers) · [Backward-facing step](#backward-facing-step) · [Extrusion](#extrusion-of-a-2-d-mesh) · [Mesh hierarchies](#mesh-hierarchies) · [Mesh quality](#mesh-quality) · [Derivatives and GPU](#generated-programs-derivatives-and-gpu-code) · [Old meshes](#notes-for-old-meshes)
 
 ## Gallery
 
@@ -137,6 +137,7 @@ obstacles:
 | `boundary_layers` | `triangle`, `tetra` | Layers of thin cells next to walls. |
 | `step` | all except `equilateral` | Backward-facing step. |
 | `hierarchy` | all | Nested meshes for multigrid. |
+| `extrude` | 2-D types | 3-D mesh from the 2-D mesh. See [Extrusion](#extrusion-of-a-2-d-mesh). |
 | `diff_mode` | all | `adjoint` (default) or `tangent`. |
 | `gpu_backend` | all | `cuda`, `amdgpu`, `metal` or `jacc`. Without it, the writer makes no GPU code. |
 | `hdf5_deflate` | all | Compression level from 0 to 9. Default: 2. |
@@ -217,7 +218,7 @@ A marker is a whole number that names a part of the boundary. The marker 0 means
 | Obstacle number i, counted from 0 | 10 + i | 100 + i |
 
 - A face has the marker of the boundary part that holds its 3 vertices.
-- A vertex has only one marker. At a corner or a shared edge, the lowest number wins.
+- A vertex has only one marker. At a corner or a shared edge, the lowest number wins. An [extruded mesh](#extrusion-of-a-2-d-mesh) has one exception.
 - A periodic side keeps the marker of its box side. Read the attributes `periodic_x`, `periodic_y` and `periodic_z` before you treat markers 1 to 6 as walls.
 - The boundary faces are in the order of their cells.
 
@@ -581,6 +582,54 @@ mesh_options:
 - With layers, put the body and its wall in one record. If a step wall is in a record, the other step wall is in it too.
 - In 3-D, a body on the front or back side can cross the line of one step wall. On one side, one round body cannot cross the line of a step wall while another crosses the other line.
 
+## Extrusion of a 2-D mesh
+
+`extrude` makes a 3-D mesh of tetrahedra from a 2-D mesh. Use it for a body or a floor with the same cross-section over the whole span, such as a cylinder, an airfoil section or a backward-facing step. It works with the three 2-D mesh types, with or without boundary layers.
+
+```yaml
+mesh_type: triangle
+box_length: [2.2, 0.41]
+periodic: [false, false]
+obstacles:
+  - {shape: circle, center: [0.2, 0.2], radius: 0.05}
+mesh_options: {mesh_size: 0.05, mesh_size_obstacle: 0.01}
+boundary_layers:
+  - {walls: [1, 3], first_height: 0.004, growth: 1.3, layers: 3}
+  - {walls: [10], first_height: 0.001, growth: 1.25, layers: 5}
+extrude:
+  length: 0.1   # span along z
+  cells: 8      # equal steps, 2 or more
+```
+
+All other keys describe the 2-D mesh and keep their 2-D numbers. For example, `walls: [10]` is the first obstacle. The writer builds the 2-D mesh, copies its vertices to `cells + 1` levels along z, and splits each prism into 3 tetrahedra. The 3-D mesh has 3 x (triangles) x (`cells`) cells.
+
+The result is a 3-D mesh:
+
+- The z direction is always periodic. The x and y directions keep their 2-D setting.
+- The markers follow the 3-D column of the [marker table](#markers). The box sides 4, 2, 1 and 3 become the faces 1, 2, 3 and 4. The z faces are 5 and 6. Step markers 5 and 6 become 7 and 8. Obstacle 10 + i becomes 100 + i.
+- A vertex on a z face takes the marker 5 or 6 only when it has no other marker. So a vertex of a body or of a step keeps its marker there. This differs from the rule for the other 3-D meshes, where the lowest number wins. The face markers of the z faces are 5 and 6.
+- A record of `boundary_layers` in the file holds the 3-D marker numbers in `walls`.
+- The wall distance does not depend on z. A tetrahedron has the `cell_layer` of its triangle.
+- An obstacle keeps its 2-D shape name. Its center and half extents have 3 entries, and it has the attribute `extruded_length`. `load_mesh` gives it as `extrudedLength`. The outline points are in x and y.
+- The derivative file is for the tetrahedron volumes (`root_tetra_volumes`).
+
+Limits:
+
+- The steps along z are equal.
+- A body cannot end inside the span.
+- A periodic x or y axis needs at least 2 cells across it.
+- A hierarchy works with `boundary: frozen` only. Level 0 is the extruded mesh, and each refinement also halves the step along z.
+
+### Angles of thin cells
+
+A layer cell is thin in the wall-normal direction and much longer along z. The order in which a prism is cut then decides the angles of its tetrahedra. The writer cuts the prisms so that each wall-normal column stays together. A layered cylinder with a first height of 0.002 had these largest dihedral angles:
+
+| Step along z / first height | 5 | 25 | 50 | 125 |
+|---|---|---|---|---|
+| Largest dihedral angle | 113 | 135 | 137 | 138 |
+
+A cut in the order of the vertex numbers gave 178.7 degrees at the ratio 50. The smallest dihedral angle of such a mesh is below 1 degree, because the cells are thin.
+
 ## Mesh hierarchies
 
 `hierarchy` makes nested meshes for geometric multigrid. You give the coarsest mesh and the number of levels. The writer refines the mesh again and again. It does not build transfer operators. It writes the relation between two levels as two integer arrays.
@@ -785,6 +834,7 @@ Each config gets the derivative of one root kernel. It maps the mesh parameters 
 - The adjoint file has `root_..._b` and `initstacks_root_..._b`. The tangent file has `root_..._d`.
 - The derivative files have no `push!` or `pop!`. The init function makes the stacks as arrays, so the GPU version runs on the device.
 - The derivative is not defined at exact ties of a minimum or maximum.
+- With `extrude`, the root kernel is `root_tetra_volumes`.
 - For `triangle` and `tetra`, the root kernel scales the points of a finished mesh. It does not differentiate the Delaunay process.
 
 ### GPU code

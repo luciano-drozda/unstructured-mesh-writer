@@ -4170,13 +4170,13 @@ begin
         script = joinpath(repoRoot, "tools", "hierarchy_multigrid_check.jl")
         if isfile(script)
             outFile = joinpath(hierDir, "mg_check.out")
-            proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot $script kuhn_box gridsplit_stretched gridsplit_step kuhn_step triangle_step tetra_step tetra_step_periodic kuhn_periodic triangle_periodic kuhn_fully_periodic`);
+            proc = run(pipeline(ignorestatus(`$(Base.julia_cmd()) --project=$repoRoot $script kuhn_box gridsplit_stretched gridsplit_step kuhn_step triangle_step tetra_step tetra_step_periodic kuhn_periodic triangle_periodic kuhn_fully_periodic extruded_layers`);
                                 stdout = outFile, stderr = devnull))
             text = read(outFile, String)
             check("multigrid check: the script exits with code 0", proc.exitcode == 0)
             check("multigrid check: the script reports that all checks passed", occursin("All checks passed.", text))
-            check("multigrid check: the script ran all 10 hierarchies",
-                  all(n -> occursin("== $n:", text), ("kuhn_box", "gridsplit_stretched", "gridsplit_step", "kuhn_step", "triangle_step", "tetra_step", "tetra_step_periodic", "kuhn_periodic", "triangle_periodic", "kuhn_fully_periodic")))
+            check("multigrid check: the script ran all 11 hierarchies",
+                  all(n -> occursin("== $n:", text), ("kuhn_box", "gridsplit_stretched", "gridsplit_step", "kuhn_step", "triangle_step", "tetra_step", "tetra_step_periodic", "kuhn_periodic", "triangle_periodic", "kuhn_fully_periodic", "extruded_layers")))
             check("multigrid check: the periodic hierarchies were checked for periodic images", count("periodic images", text) >= 3)
             # one good and one wrong name: nothing runs
             errFile = joinpath(hierDir, "mg_check.err")
@@ -5831,6 +5831,202 @@ let
     measT = zeros(1)
     WCore.signed_measure_3d_kernel(cellsT, stay, 1, measT)
     check("damping: a child that is not flipped needs 0 rounds", W._damp_flipped_children3!(stay, straight, cellsT, 3, measT, measS) == 0 && stay == straight)
+end
+
+println("Extrusion of 2-D meshes")
+let
+    exDir = mktempdir()
+    base(cfg) = W._check_config(W.YAML.load(cfg))
+    # The vertex markers from the face markers: the lowest one, and 5 and 6 only where no other marker is.
+    function vertexRule(m)
+        rank(mk) = mk in (5, 6) ? 10^6 + mk : Int(mk)
+        best = fill(typemax(Int), size(m.pts, 1))
+        for i in 1:size(m.faceVerts, 1), v in m.faceVerts[i, :]
+            best[v] = min(best[v], rank(m.faceMk[i]))
+        end
+        return Int32[b == typemax(Int) ? 0 : (b > 10^6 ? b - 10^6 : b) for b in best]
+    end
+    circle = "mesh_type: triangle\nbox_length: [1.5, 1.0]\nobstacles:\n  - {shape: circle, center: [0.5, 0.5], radius: 0.1}\n" *
+             "mesh_options: {mesh_size: 0.2, mesh_size_obstacle: 0.05}\n"
+
+    # The config check.
+    ex = "extrude: {length: 0.5, cells: 4}\n"
+    check("extrude: a good config keeps the key", base(circle * ex)["extrude"] == (length = 0.5, cells = 4))
+    check("extrude: an empty key is the same as no key", !haskey(base(circle * "extrude:\n"), "extrude"))
+    check("extrude: a config without the key gets no key", !haskey(base(circle), "extrude"))
+    for (bad, word) in (("extrude: 3\n", "mapping"), ("extrude: {length: 0.5}\n", "'cells' is required"),
+                        ("extrude: {cells: 4}\n", "'length' is required"), ("extrude: {length: 0.0, cells: 4}\n", "greater than 0"),
+                        ("extrude: {length: 0.5, cells: 1}\n", "from 2"), ("extrude: {length: 0.5, cells: 2.5}\n", "whole number"),
+                        ("extrude: {length: 0.5, cells: 4, axis: z}\n", "unknown key"),
+                        (ex * "hierarchy: {levels: 2, boundary: projected}\n", "projected"))
+        msg = errmsg(() -> base(circle * bad))
+        check("extrude: the config $(strip(bad)) is an error that says $word", msg !== nothing && occursin(word, msg))
+    end
+    msg = errmsg(() -> base("mesh_type: kuhn\nbox_length: [1, 1, 1]\nn_divisions: [2, 2, 2]\n" * ex))
+    check("extrude: a 3-D mesh type is an error", msg !== nothing && occursin("2-D mesh", msg))
+    check("extrude: the markers of the 2-D sides become the markers of the box faces",
+          [W._extrude_marker(m) for m in (0, 4, 2, 1, 3, 5, 6, 10, 12)] == [0, 1, 2, 3, 4, 7, 8, 100, 102])
+
+    # Each case: name, 2-D config, span, steps, largest dihedral angle that the mesh may have.
+    cases = [
+        ("circle", circle, 0.5, 5, 145.0),
+        ("circle_layers", "periodic: [true, false]\n" * circle *
+             "boundary_layers:\n  - {walls: [1, 3, 10], first_height: 0.002, growth: 1.25, layers: 5}\n", 0.5, 5, 145.0),
+        ("naca", "mesh_type: triangle\nbox_length: [2.2, 0.41]\nobstacles:\n  - {shape: naca4, code: \"0012\", chord: 0.2, center: [0.6, 0.2], transform: {rotate: -5.0}}\n" *
+             "mesh_options: {mesh_size: 0.12, mesh_size_obstacle: 0.02}\nboundary_layers:\n  - {walls: [10], first_height: 0.002, growth: 1.25, layers: 5}\n", 0.1, 4, 155.0),
+        ("step_polygon", "mesh_type: triangle\nbox_length: [2.0, 1.0]\nstep: {length: 0.5, height: 0.3}\nobstacles:\n" *
+             "  - {shape: polygon, points: [[1.0, 0.0], [1.3, 0.0], [1.15, 0.2]]}\nmesh_options: {mesh_size: 0.15, mesh_size_obstacle: 0.08}\n", 0.4, 3, 145.0),
+        ("wall_bodies", "mesh_type: triangle\nbox_length: [2.0, 1.0]\nobstacles:\n  - {shape: circle, center: [0.6, 0.0], radius: 0.15}\n" *
+             "  - {shape: rectangle, center: [1.4, 0.15], half_extents: [0.1, 0.15]}\nmesh_options: {mesh_size: 0.15, mesh_size_obstacle: 0.05}\n" *
+             "boundary_layers:\n  - {walls: [1, 10, 11], first_height: 0.004, growth: 1.25, layers: 4}\n", 0.3, 3, 160.0),
+        ("naca_plain", "mesh_type: triangle\nbox_length: [2.2, 0.41]\nobstacles:\n  - {shape: naca4, code: \"0012\", chord: 0.2, center: [0.6, 0.2], transform: {rotate: -5.0}}\n" *
+             "mesh_options: {mesh_size: 0.12, mesh_size_obstacle: 0.02}\n", 0.1, 3, 160.0),
+        ("polygon_layers", "mesh_type: triangle\nbox_length: [2.0, 1.0]\nobstacles:\n  - {shape: polygon, points: [[0.5, 0.4], [0.8, 0.5], [0.5, 0.6]]}\n" *
+             "mesh_options: {mesh_size: 0.15, mesh_size_obstacle: 0.05}\nboundary_layers:\n  - {walls: [10], first_height: 0.004, growth: 1.25, layers: 4}\n", 0.3, 3, 160.0),
+        ("graded_grid", "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nperiodic: [true, true]\nn_divisions: [4, 6]\ndiagonal: alternate\n" *
+             "stretching_first_height: [0.0, 0.02]\nstretching_symmetric: [false, true]\n", 0.5, 3, 120.0),
+        ("equilateral", "mesh_type: equilateral\nbox_length: [2.0, 1.0]\nperiodic: [true, false]\nn_divisions: [8, 4]\n", 0.5, 2, 125.0)]
+    for (name, flat, Lz, nz, bound) in cases
+        flatPath = joinpath(exDir, "$(name)_2d.yaml")
+        path = joinpath(exDir, "$name.yaml")
+        write(flatPath, flat)
+        write(path, flat * "extrude: {length: $Lz, cells: $nz}\n")
+        redirect_stdout(devnull) do
+            genmain(flatPath)
+            genmain(path)
+        end
+        m2 = W.load_mesh(joinpath(exDir, "$(name)_2d.h5"))
+        m = W.load_mesh(joinpath(exDir, "$name.h5"))
+        nV = size(m2.pts, 1)
+        nC = size(m2.cells, 1)
+        check("extrude $name: the file is a mesh of tetrahedra", m.dim == 3 && m.meshType == "tetra" && m.boxLength == [m2.boxLength; Lz])
+        check("extrude $name: the counts", size(m.pts, 1) == nV * (nz + 1) && size(m.cells, 1) == 3 * nC * nz)
+        check("extrude $name: each level holds the 2-D points at its height",
+              all(m.pts[k * nV .+ (1:nV), 1:2] == m2.pts[:, 1:2] && all(isapprox.(m.pts[k * nV .+ (1:nV), 3], Lz * k / nz; atol = 1e-14)) for k in 0:nz))
+        P, C = m.pts, m.cells
+        signed = [dot(cross(P[C[c, 2], :] - P[C[c, 1], :], P[C[c, 3], :] - P[C[c, 1], :]), P[C[c, 4], :] - P[C[c, 1], :]) / 6 for c in 1:size(C, 1)]
+        check("extrude $name: every tetrahedron has a positive volume", all(>(0), signed))
+        check("extrude $name: the volume is the 2-D area times the span", isapprox(sum(signed), sum(m2.cellVol) * Lz; rtol = 1e-12))
+        check("extrude $name: the three cells of each prism fill it",
+              all(isapprox(signed[3 * (k * nC + c) - 2] + signed[3 * (k * nC + c) - 1] + signed[3 * (k * nC + c)], m2.cellVol[c] * Lz / nz; rtol = 1e-10) for c in 1:nC, k in 0:nz - 1))
+
+        # The faces from the cells: a face is in one cell (boundary) or in two.
+        count = Dict{NTuple{3,Int},Int}()
+        for c in 1:size(C, 1), f in ((1, 2, 3), (1, 2, 4), (1, 3, 4), (2, 3, 4))
+            key = Tuple(sort([C[c, f[1]], C[c, f[2]], C[c, f[3]]]))
+            count[key] = get(count, key, 0) + 1
+        end
+        outer = Set(k for (k, v) in count if v == 1)
+        listed = Set(Tuple(sort(m.faceVerts[i, :])) for i in 1:size(m.faceVerts, 1))
+        check("extrude $name: no face is in more than two cells and the boundary faces are listed", all(<=(2), values(count)) && outer == listed)
+
+        # The marker of each face, from the 2-D mesh alone.
+        edgeOf = Dict{Tuple{Int,Int},Int}()
+        for e in 1:size(m2.edges, 1)
+            edgeOf[minmax(m2.edges[e, 1], m2.edges[e, 2])] = Int(m2.edgeMk[e])
+        end
+        wanted = map(1:size(m.faceVerts, 1)) do i
+            levels = [div(v - 1, nV) for v in m.faceVerts[i, :]]
+            all(==(0), levels) && return 5
+            all(==(nz), levels) && return 6
+            columns = unique(mod(v - 1, nV) + 1 for v in m.faceVerts[i, :])
+            length(columns) == 2 ? W._extrude_marker(get(edgeOf, minmax(columns...), 0)) : 0
+        end
+        check("extrude $name: every boundary face has the marker of its side", all(>(0), wanted) && wanted == m.faceMk)
+        nBnd = sum(>(0), m2.edgeMk)
+        check("extrude $name: the number of boundary faces", size(m.faceVerts, 1) == 2 * nC + 2 * nBnd * nz)
+        check("extrude $name: a vertex has the lowest marker of its boundary faces, and 5 or 6 only with no other", vertexRule(m) == m.ptMk)
+        check("extrude $name: every vertex of a body face has a marker other than 5 and 6",
+              all(!(m.ptMk[v] in (0, 5, 6)) for i in 1:size(m.faceVerts, 1) if m.faceMk[i] >= 100 for v in m.faceVerts[i, :]))
+
+        # Periodic sides: z always, x and y as in the 2-D mesh.
+        check("extrude $name: the periodic axes", m.periodic == (m2.periodic..., true))
+        check("extrude $name: the z pairs", size(m.perPairs["z"], 1) == nV && size(m.perFacePairs["z"], 1) == nC)
+        for (axis, lowMk) in (("x", 1), ("y", 3))
+            haskey(m2.perPairs, axis) || continue
+            n = sum(==(lowMk), m.faceMk)
+            check("extrude $name: every face of the low $axis side has a partner",
+                  size(m.perFacePairs[axis], 1) == n && sum(==(lowMk + 1), m.faceMk) == n &&
+                  size(m.perPairs[axis], 1) == size(m2.perPairs[axis], 1) * (nz + 1))
+        end
+
+        check("extrude $name: the largest dihedral angle is below $bound degrees (it is $(round(m.quality["max_dihedral_deg"], digits = 1)))",
+              m.quality["max_dihedral_deg"] < bound)
+
+        if m2.layers !== nothing
+            check("extrude $name: the wall distance does not depend on z",
+                  all(all(isapprox.(m.layers.wallDistance[k * nV .+ (1:nV)], m2.layers.wallDistance; atol = 1e-12)) for k in 0:nz))
+            cen = [sum(P[C[c, i], d] for i in 1:4) / 4 for c in 1:size(C, 1), d in 1:3]
+            check("extrude $name: the wall distance of the cells", all(>=(0), m.layers.wallDistanceCell) && maximum(m.layers.wallDistanceCell) <= maximum(m.layers.wallDistance) + 1e-12)
+        end
+        if m2.layers !== nothing && m2.layers.kind == "boundary_layers"
+            check("extrude $name: a cell has the layer number of its triangle",
+                  m.layers.cellLayer == [m2.layers.cellLayer[mod(div(i - 1, 3), nC) + 1] for i in 1:3 * nC * nz])
+            check("extrude $name: the walls of the records have 3-D marker numbers",
+                  [r.walls for r in m.layers.records] == [W._extrude_marker.(r.walls) for r in m2.layers.records])
+        end
+        check("extrude $name: the obstacles", length(m.obstacles) == length(m2.obstacles) &&
+              all(o.marker == p.marker + 90 && o.shape == p.shape && o.extrudedLength == Lz && o.center == [p.center; Lz / 2]
+                  for (o, p) in zip(m.obstacles, m2.obstacles)))
+        check("extrude $name: the step", m.step == m2.step)
+    end
+
+    # The order of the columns keeps each wall-normal column together. A grid that is graded along y has
+    # short edges along y. In the number order of its vertices a column does not stay together.
+    xs = [0.0, 1.0, 2.0]; ys = [0.0, 0.01, 0.03]
+    pts2 = [repeat(xs, 3) repeat(ys, inner = 3)]
+    edges = [1 2; 2 3; 4 5; 5 6; 7 8; 8 9; 1 4; 4 7; 2 5; 5 8; 3 6; 6 9; 1 5; 2 6; 4 8; 5 9]
+    place = W._extrude_order(pts2, edges, collect(1:9))
+    check("extrude: the order is a numbering of the vertices", sort(place) == 1:9)
+    check("extrude: the order keeps each column of a graded grid together",
+          all(maximum(place[[i, i + 3, i + 6]]) - minimum(place[[i, i + 3, i + 6]]) == 2 for i in 1:3))
+    both = W._extrude_order(pts2, edges, [1, 2, 1, 4, 5, 4, 7, 8, 7])
+    check("extrude: periodic partners have the same place", both[[1, 4, 7]] == both[[3, 6, 9]] && sort(unique(both)) == 1:6)
+
+    # One cell across a periodic axis cannot be split.
+    narrow = joinpath(exDir, "narrow.yaml")
+    write(narrow, "mesh_type: gridsplit\nbox_length: [1.0, 1.0]\nperiodic: [true, false]\nn_divisions: [1, 3]\nextrude: {length: 0.5, cells: 2}\n")
+    msg = errmsg(() -> redirect_stdout(() -> genmain(narrow), devnull))
+    check("extrude: a periodic axis of one cell is an error", msg !== nothing && occursin("only one cell wide", msg))
+
+    # A hierarchy: the extruded mesh is level 0, and the 3-D refinement makes the other levels.
+    hier = joinpath(exDir, "hier.yaml")
+    write(hier, "periodic: [true, false]\n" * replace(circle, "mesh_size: 0.2, mesh_size_obstacle: 0.05" => "mesh_size: 0.25, mesh_size_obstacle: 0.06") *
+                "boundary_layers:\n  - {walls: [1, 3, 10], first_height: 0.004, growth: 1.25, layers: 4}\nhierarchy: {levels: 3}\nextrude: {length: 0.5, cells: 3}\n")
+    redirect_stdout(devnull) do
+        genmain(hier)
+    end
+    lv = W.load_hierarchy(hier)
+    check("extrude hierarchy: 3 levels, each with 8 times the cells", length(lv) == 3 && all(size(lv[k + 1].cells, 1) == 8 * size(lv[k].cells, 1) for k in 1:2))
+    check("extrude hierarchy: the volume is the same on every level", all(isapprox(sum(m.cellVol), sum(lv[1].cellVol); rtol = 1e-12) for m in lv))
+    check("extrude hierarchy: the children fill their parent",
+          all(begin
+                  s = zeros(size(lv[k].cells, 1))
+                  for c in 1:size(lv[k + 1].cells, 1)
+                      s[lv[k + 1].hierarchy.cellParent[c]] += lv[k + 1].cellVol[c]
+                  end
+                  maximum(abs.(s .- lv[k].cellVol) ./ lv[k].cellVol) < 1e-10
+              end for k in 1:2))
+    check("extrude hierarchy: the vertex markers follow the same rule on every level", all(vertexRule(m) == m.ptMk for m in lv))
+    check("extrude hierarchy: the markers of the box faces and of the body are on every level",
+          all(sort(unique(m.faceMk)) == [1, 2, 3, 4, 5, 6, 100] for m in lv))
+    check("extrude hierarchy: each marker has 4 times the faces on the next level",
+          all(count(==(mk), lv[k + 1].faceMk) == 4 * count(==(mk), lv[k].faceMk) for k in 1:2, mk in (1, 2, 3, 4, 5, 6, 100)))
+    check("extrude hierarchy: every face of a periodic side has a partner on every level",
+          all(size(m.perFacePairs["x"], 1) == count(==(1), m.faceMk) && size(m.perFacePairs["z"], 1) == count(==(5), m.faceMk) for m in lv))
+
+    # The derivative file and the GPU kernels of an extruded config.
+    gpu = joinpath(exDir, "gpu.yaml")
+    write(gpu, circle * "gpu_backend: cuda\nextrude: {length: 0.5, cells: 3}\n")
+    program = redirect_stdout(() -> Writer.writer_file(gpu), devnull)
+    gen = joinpath(exDir, "gpu-writer-gen")
+    ported = read(joinpath(gen, "gpu_kernels_cuda.jl"), String)
+    check("extrude: STADE ports the extrusion kernels", all(occursin(n, ported) for n in ("extrude_points_kernel", "extrude_cells_kernel", "extrude_markers_kernel")))
+    check("extrude: the program holds the extrusion step", occursin("res, cfg = _extrude_mesh(logBuf, cfg, res)", read(program, String)))
+    check("extrude: the derivative file is for the tetrahedron volumes",
+          isfile(joinpath(gen, "root_tetra_volumes.jl")) && isfile(joinpath(gen, "gpu_adjoint.jl")) && !isfile(joinpath(gen, "root_triangle_areas.jl")))
+    flatProgram = read(joinpath(exDir, "circle_2d-writer-gen", "circle_2d.jl"), String)
+    check("extrude: the program of a config without the key has no extrusion code", !occursin("_extrude_mesh", flatProgram) && !occursin("extrude_cells_kernel", flatProgram))
 end
 
 println()

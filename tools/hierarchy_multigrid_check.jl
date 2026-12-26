@@ -654,6 +654,28 @@ boundary_layers:
 hierarchy:
   levels: 3
 """),
+    ("extruded_layers", """
+mesh_type: triangle
+box_length: [2.0, 1.0]
+periodic: [true, false]
+obstacles:
+  - shape: circle
+    center: [0.7, 0.5]
+    radius: 0.12
+mesh_options:
+  mesh_size: 0.4
+  mesh_size_obstacle: 0.1
+boundary_layers:
+  - walls: [1, 3, 10]
+    first_height: 0.008
+    growth: 1.3
+    layers: 3
+hierarchy:
+  levels: 3
+extrude:
+  length: 0.5
+  cells: 2
+"""),
     ]
 end
 

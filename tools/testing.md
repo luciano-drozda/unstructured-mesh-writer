@@ -6,7 +6,7 @@ Run every command from the root folder of the repository.
 
 `julia --project=. test_writer.jl` runs the unit, config, end-to-end and gallery tests of the package `Writer`.
 With `WRITER_REF_DIR=<folder>` it also compares the output with stored reference outputs bit by bit.
-Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4734 checks and no failure (v0.0.100, 118 parts, 82 outputs compared, on 2 cores in about 99 minutes). See `tools/README.md` for the other tools.
+Make such a folder with `tools/run_writer_on_configs.sh <folder>`. It holds 82 outputs: 51 plain meshes and 31 hierarchy levels. The last full run had 4931 checks and no failure (2026-12-25, with the key `extrude`, 119 parts, 82 outputs compared, on 2 cores in about 67 minutes). See `tools/README.md` for the other tools.
 
 The whole suite took 61 to 99 minutes on 2 cores in the full runs of v0.0.98 to v0.0.100. To run it in parallel, split it into parts. Each part holds the sections that depend on each other, and the parts run as separate Julia processes:
 
@@ -17,9 +17,9 @@ WRITER_REF_DIR=<folder> tools/run_parts.sh parts 8
 
 The runner prints the counts of each part and the total `passed: N   failed: M`. The total equals the total of `test_writer.jl`.
 
-The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 118 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`).
+The split is made again from the test file each time, so a new test needs no change in the tools. The suite makes 119 parts. Two sections are split below the level of a section: "Hierarchy" item by item, and "Bodies on a wall (3-D)" by the statements of its block. The regression runs in 6 slices (`WRITER_REF_SLICE=i/6`).
 
-On 2 cores the parts took about 99 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2140762, v0.0.100) all 118 parts took 790 s (13 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (784 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.100 has 4736 checks, and the sandbox run has 4734.
+On 2 cores the parts of v0.0.100 took about 99 minutes together. On a node of the partition `gpu` of the cluster (`cpu_parallel_v100`, 36 cores, job 2140762, v0.0.100) all 118 parts took 790 s (13 minutes) from the start of the first part to the end of the last, with no failure and 82 outputs compared. The longest part is "Bodies on a wall (2-D)" (784 s there). `tools/cluster_suite.py` makes the payload of that job. The cluster run skips 10 checks that need a second Julia with the project of the repo. The random tests count 12 more checks with Julia 1.11 than with Julia 1.10. So the cluster run of v0.0.100 has 4736 checks, and the sandbox run has 4734.
 
 One rule is fixed in `tools/split_suite.jl`: the section "Generator" reads files of the section "End-to-end tests", so both are in one part. A part that fails for another missing file shows a link of this kind, and the list `FORCED` in the tool takes it.
 
