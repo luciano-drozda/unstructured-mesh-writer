@@ -102,7 +102,6 @@ function check_mode()
         say("dt ", dt, ": failed at step ", failed, " (0 = bounded), ", step_s, " s per step")
         if res["cells"] > 0 && dt == PARAMS["dts"][end]
             t = time(); hill_sampling(m); res["sampling_s"] = time() - t
-            REHEARSAL || (res["gpu_gb_used"] = (CUDA.totalmem(CUDA.device()) - CUDA.available_memory()) / 2^30)
         end
         ch = nothing; GC.gc(); REHEARSAL || CUDA.reclaim()
     end
@@ -130,8 +129,14 @@ function run_mode()
     dt = ch.dt
     start_step = ch.step
     tloop = time()
+    failed = ""           # why the run stopped early, when the flow is no longer bounded
     while ch.t < tend - dt / 2 && time() - T0 < PARAMS["wall"]
-        step!(ch)
+        try
+            step!(ch)
+        catch e
+            failed = sprint(showerror, e)
+            break
+        end
         if ch.t > tstats
             fsum += ch.force; fn += 1
             if ch.step % PARAMS["sample_every"] == 0
@@ -145,19 +150,23 @@ function run_mode()
             say("step ", ch.step, " t ", round(ch.t; digits = 3), " force ", round(ch.force; digits = 5), " cfl ",
                 round(d.cfl; digits = 3), " wrms ", round(d.wrms; digits = 4), " its ", ch.its,
                 " s/step ", round((time() - tloop) / (ch.step - start_step); digits = 3))
-            d.cfl < 2.0 || error("run_mode: the CFL estimate is $(d.cfl)")
+            if !(d.cfl < 2.0)
+                failed = "the CFL estimate is $(d.cfl)"
+                break
+            end
         end
         ch.step % 4000 == 0 && save_state(state, ch, (fsum = fsum, fn = fn, history = history))
     end
-    save_state(state, ch, (fsum = fsum, fn = fn, history = history))
-    stride = max(1, cld(length(history), 60))
+    # a broken state is not saved, so that the last good one stays
+    isempty(failed) && save_state(state, ch, (fsum = fsum, fn = fn, history = history))
+    stride = max(1, cld(length(history), 90))
     res = Dict{String,Any}("parity" => parity, "case" => name, "step" => ch.step, "t" => ch.t,
-                           "done" => ch.t >= tend - dt / 2, "dt" => dt, "dofs" => ch.n, "cells" => ch.nc,
+                           "done" => ch.t >= tend - dt / 2, "failed" => failed, "dt" => dt, "dofs" => ch.n, "cells" => ch.nc,
                            "nsum" => ch.nsum, "force_samples" => fn, "t_stats" => tstats,
                            "max_dihedral" => m.quality["max_dihedral_deg"], "steps_this_job" => ch.step - start_step,
                            "s_per_step" => (time() - tloop) / max(1, ch.step - start_step),
                            "history" => history[1:stride:end])
-    if ch.nsum > 0
+    if ch.nsum > 0 && isempty(failed)
         res["force_mean"] = fsum / fn
         res["profiles"] = hill_profiles(sp, ch.run.host(ch.sums), ch.nsum)
     end

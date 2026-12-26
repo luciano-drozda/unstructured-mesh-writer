@@ -137,6 +137,38 @@ The same solver, box, limits, times and DNS, on 2-D triangle meshes with layers 
 - GPU parity: on a small extruded mesh, ten steps on the CPU and on the A30 differ by less than 1e-15 in velocity and 2e-13 in pressure.
 - Jobs 2142674 and 2142676.
 
+## Periodic hill at Re = 5600 (2026-12-26)
+
+The solver of `hill/` (see `hill/README.md`) on one extruded mesh, against the DNS of Xiao et al. (2020). The pass limits were committed before the first cluster run. The writer needed no change: the hill is a polygon that stands on the floor, with the crest moved to the middle of the box.
+
+| | |
+|---|---|
+| Mesh | `hill5600`: 11.54 M tetrahedra, 1.95 M unknowns, 128 cells along z, layers on floor, hill and top |
+| First layer, core size, span step (in hill heights) | 0.003, 0.07, 0.035 |
+| Largest dihedral angle | 142 deg |
+| Time step / steps | 0.005 / 90 000, to t = 450. Statistics from t = 90, that is 40 passes of the flow |
+| Time on the A30 | 0.056 s per step, 87 minutes for the job |
+
+| Quantity | Run | Reference | Error | Limit |
+|---|---|---|---|---|
+| U, worst profile, root mean square | 0.041 | DNS | 0.041 | 0.05 |
+| Peak u'u' | 0.131 | 0.108 | **+21 %** | 15 % |
+| Peak v'v' | 0.072 | 0.056 | **+29 %** | 15 % |
+| Peak w'w' | 0.077 | 0.081 | -4 % | 15 % |
+| Peak -u'v' | 0.051 | 0.039 | **+31 %** | 15 % |
+| Reattachment x/h | 4.50 | 4.83 (measured) | -7 % | 10 % |
+| Separation x/h (not graded) | 0.29 | 0.27 (DNS) | | |
+
+The reattachment of the DNS, found in the same way as in the run, is at 4.56. The LES of Breuer et al. (2009) gives 5.09.
+
+- Three quantities meet their limits and three do not. The three misses are peaks in the shear layer just after the hill top.
+- At x/h = 0.5, v'v' is 75 % above the DNS and -u'v' is 47 % above it. From x/h = 4 on, u'u', v'v' and -u'v' are within 7 % at each profile.
+- A likely cause is the mesh there. The shear layer leaves the wall layers, which are 0.15 thick, and enters a core with a size of 0.07. This was not tested.
+- The DNS uses an immersed boundary on a Cartesian grid. On the windward side near the hill top, its velocity next to the wall is jagged, and the run gives about twice its value there. It is not known which is closer.
+- The statistical error of the averages was not estimated. The mean force of the two halves of the averaging window differs by 3 %.
+- GPU parity on the small mesh: ten steps differ by less than 4e-15 in velocity and 5e-13 in pressure.
+- Raw result: `results/hill5600.json`. Jobs 2142684 (stopped by a call that the cluster CUDA lacks, after the parity check and one time step probe), 2142685 and 2142686.
+
 ## T18: large Poisson solve on the A30
 
 Hierarchy of a sphere in a box, with layers. Smooth-solution error against the interpolated exact solution.
