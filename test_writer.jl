@@ -3756,12 +3756,14 @@ begin
 
     # The stored folder gallery/ holds one YAML config and one PNG per
     # gallery case. The names that start with step_ or hier_ belong to the step
-    # and hierarchy examples, which the tests below check. Every other config
-    # must load, and the names must match the cases above.
+    # and hierarchy examples, which the tests below check. The names that start
+    # with layers_, size_box_ or extrude_ are built and checked after the loop
+    # below. Every other config must load, and the names must match the cases
+    # above.
     storedDir = joinpath(repoRoot, "gallery")
     if isdir(storedDir)
         storedNames = sort([splitext(f)[1] for f in readdir(storedDir)
-                            if endswith(f, ".yaml") && !startswith(f, "step_") && !startswith(f, "hier_") && !startswith(f, "layers_")])
+                            if endswith(f, ".yaml") && !any(p -> startswith(f, p), ("step_", "hier_", "layers_", "size_box_", "extrude_"))])
         check("gallery: the YAML names are the gallery case names", storedNames == sort([c[1] for c in galleryCases]))
         check("gallery: every YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedNames))
         loads(n) = try
@@ -3791,6 +3793,34 @@ begin
                   abs(size(m.pts, 1) - nV) <= 0.1nV && abs(size(m.cells, 1) - nC) <= 0.1nC)
             check("gallery $name: the file has the layers group and the cell volumes are positive",
                   m.layers !== nothing && m.layers.kind == "boundary_layers" && all(>(0), m.cellVol) && any(>(0), m.layers.cellLayer))
+        end
+        # The examples of size boxes and of extrusion.
+        moreCases = [("extrude_cylinder", 3, 3054, 13725), ("size_box_wake", 2, 1511, 2908)]
+        storedMore = sort([splitext(f)[1] for f in readdir(storedDir)
+                           if endswith(f, ".yaml") && (startswith(f, "size_box_") || startswith(f, "extrude_"))])
+        check("gallery: the size_box_ and extrude_ YAML names are the case names", storedMore == [c[1] for c in moreCases])
+        check("gallery: every size_box_ and extrude_ YAML has a PNG", all(n -> isfile(joinpath(storedDir, "$n.png")), storedMore))
+        for (name, dimM, nV, nC) in moreCases
+            yf = joinpath(layGal, name * ".yaml")
+            cp(joinpath(storedDir, name * ".yaml"), yf; force = true)
+            redirect_stdout(devnull) do
+                genmain(yf)
+            end
+            m = W.load_mesh(joinpath(layGal, name * ".h5"))
+            check("gallery $name: the counts are within 10 percent of $nV and $nC",
+                  m.dim == dimM && abs(size(m.pts, 1) - nV) <= 0.1nV && abs(size(m.cells, 1) - nC) <= 0.1nC)
+            check("gallery $name: the cell volumes are positive", all(>(0), m.cellVol))
+            if name == "size_box_wake"
+                text = read(yf, String)
+                bare = joinpath(layGal, "no_box.yaml")
+                write(bare, text[1:findfirst("size_boxes:", text).start - 1])
+                redirect_stdout(() -> genmain(bare), devnull)
+                nBare = size(W.load_mesh(joinpath(layGal, "no_box.h5")).cells, 1)
+                check("gallery $name: the box adds cells", size(m.cells, 1) > 1.5 * nBare)
+            else
+                check("gallery $name: the span is periodic and the body is extruded",
+                      m.periodic[3] && m.obstacles[1].extrudedLength == 0.5)
+            end
         end
     end
 
