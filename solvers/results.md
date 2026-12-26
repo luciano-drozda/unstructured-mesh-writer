@@ -139,7 +139,7 @@ The same solver, box, limits, times and DNS, on 2-D triangle meshes with layers 
 
 ## Periodic hill at Re = 5600 (2026-12-26)
 
-The solver of `hill/` (see `hill/README.md`) on one extruded mesh, against the DNS of Xiao et al. (2020). The pass limits were committed before the first cluster run. The writer needed no change: the hill is a polygon that stands on the floor, with the crest moved to the middle of the box.
+The solver of `hill/` (see `hill/README.md`) on one extruded mesh, against the DNS of Xiao et al. (2020). The pass limits were committed before the first cluster run. The writer needed no change for the first run: the hill is a polygon that stands on the floor, with the crest moved to the middle of the box. A second run with a size box is at the end of this section, and it meets all limits.
 
 | | |
 |---|---|
@@ -163,11 +163,41 @@ The reattachment of the DNS, found in the same way as in the run, is at 4.56. Th
 
 - Three quantities meet their limits and three do not. The three misses are peaks in the shear layer just after the hill top.
 - At x/h = 0.5, v'v' is 75 % above the DNS and -u'v' is 47 % above it. From x/h = 4 on, u'u', v'v' and -u'v' are within 7 % at each profile.
-- A likely cause is the mesh there. The shear layer leaves the wall layers, which are 0.15 thick, and enters a core with a size of 0.07. This was not tested.
+- A likely cause is the mesh there. The shear layer leaves the wall layers, which are 0.15 thick, and enters a core with a size of 0.07. The second run tests this.
 - The DNS uses an immersed boundary on a Cartesian grid. On the windward side near the hill top, its velocity next to the wall is jagged, and the run gives about twice its value there. It is not known which is closer.
 - The statistical error of the averages was not estimated. The mean force of the two halves of the averaging window differs by 3 %.
 - GPU parity on the small mesh: ten steps differ by less than 4e-15 in velocity and 5e-13 in pressure.
 - Raw result: `results/hill5600.json`. Jobs 2142684 (stopped by a call that the cluster CUDA lacks, after the parity check and one time step probe), 2142685 and 2142686.
+
+### Second run: a size box behind the hill top
+
+The config `hill5600_box` adds one size box (key `size_boxes`) from x/h = 0 to 2 and y = 0.55 to 1.25, with a target size of 0.035. The solver, the time step, the averaging window, the script `compare.py` and the pass limits are those of the first run. The median core edge in the box fell from 0.052 to 0.026 (2-D mesh).
+
+| | First run | With the box |
+|---|---|---|
+| Tetrahedra | 11.54 M | 12.70 M (+10 %) |
+| Largest dihedral angle | 142 deg | 147 deg |
+| Time on the A30 | 0.056 s per step, 87 minutes | 0.061 s per step, 94 minutes |
+
+| Quantity | Reference | First run | With the box | Limit |
+|---|---|---|---|---|
+| U, worst profile, root mean square | DNS | 0.041 | 0.030 | 0.05 |
+| Peak u'u' | 0.108 | +21 % | +11 % | 15 % |
+| Peak v'v' | 0.056 | +29 % | +14 % | 15 % |
+| Peak w'w' | 0.081 | -4 % | -2 % | 15 % |
+| Peak -u'v' | 0.039 | +31 % | +10 % | 15 % |
+| Reattachment x/h | 4.83 (measured) | 4.50 | 4.52 | 10 % |
+| Separation x/h (not graded) | 0.27 (DNS) | 0.29 | 0.27 | |
+
+All limits are met. These facts limit what the result shows:
+
+- The limits grade the largest value over all profiles. Some profiles are still further off. At x/h = 0.5, v'v' is 35 % above the DNS and -u'v' is 23 % above it. At x/h = 2, v'v' is 21 % and w'w' is 19 % above it.
+- The peak of v'v' is 14.2 % high, so it meets its limit by a small margin. The statistical error of the averages was not estimated.
+- Some profiles became worse. v'v' at x/h = 2 went from +10 % to +21 %, and w'w' at x/h = 6 to 8 rose by up to 11 %.
+- This is one change on one mesh, not a grid convergence study.
+- The mean force is 0.01071, 5 % above the first run. The two halves of the averaging window differ by 1 %.
+- GPU parity on the small mesh: ten steps differ by less than 4e-15 in velocity and 9e-14 in pressure.
+- Raw result: `results/hill5600_box.json`. Jobs 2142697 (check of the time step) and 2142715 (run). Job 2142697 ended without a result after its second time step probe. The likely cause is host memory, which was not confirmed.
 
 ## T18: large Poisson solve on the A30
 
