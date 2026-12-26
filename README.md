@@ -43,6 +43,12 @@ Each mesh in this gallery has its YAML config in [`gallery/`](gallery/).
 | ![step_gridsplit](gallery/step_gridsplit.png)<br><b>step_gridsplit</b> | ![step_triangle](gallery/step_triangle.png)<br><b>step_triangle</b> |
 | ![step_kuhn](gallery/step_kuhn.png)<br><b>step_kuhn</b> | ![step_tetra](gallery/step_tetra.png)<br><b>step_tetra</b> |
 
+### Size boxes and extrusion
+
+| | |
+|---|---|
+| ![size_box_wake](gallery/size_box_wake.png)<br><b>size_box_wake</b>: a circle with a [size box](#size-boxes) in its wake | ![extrude_cylinder](gallery/extrude_cylinder.png)<br><b>extrude_cylinder</b>: a circle with layers, [extruded](#extrusion-of-a-2-d-mesh) to 3-D |
+
 ### Hierarchy levels
 
 Each row shows levels 0, 1 and 2 of one hierarchy. `hier_gridsplit_stretched` also has a [level 3 image](gallery/hier_gridsplit_stretched_L3.png).
@@ -68,7 +74,7 @@ pvbatch --force-offscreen-rendering render.py gallery/
 - `--clip-z` cuts a 3-D mesh at the middle z plane and keeps the lower half.
 - `--line-width=W` sets the edge width in pixels. The default is 3.
 
-The second command draws every mesh with the default options. The `layers_*` images use thinner lines: width 2 for `layers_channel` and `layers_cylinder`, width 1 for the other two. For example:
+The second command draws every mesh with the default options. The `layers_*` images use thinner lines: width 2 for `layers_channel` and `layers_cylinder`, width 1 for the other two. `size_box_wake` and `extrude_cylinder` use width 2. For example:
 
 ```bash
 pvbatch --force-offscreen-rendering render.py gallery/layers_tetra_sphere.xdmf 1600 1000 --clip-z --line-width=1
